@@ -10,6 +10,7 @@ The reason to run Bypassarr is latency - how long a challenge takes to solve - a
 
 | Setup | Median solve | p95 solve | Success rate | Image size | What makes up the size |
 | --- | --- | --- | --- | --- | --- |
+| Bypassarr | 18 ms | 31 ms | 100% | 1.18 GB | Debian + Python 3.13 + Google Chrome + nodriver (no Selenium) |
 | FlareSolverr | 1305 ms | 1443 ms | 100% | 1.07 GB | Debian + Python 3.11 + a full Chromium 152 + Selenium |
 | Byparr | 2994 ms | 3237 ms | 100% | 3.62 GB | Python + a patched Firefox (invisible-playwright) |
 | ObscuraSolverr | 127 ms | 142 ms | 100% | 265 MB | A Rust binary with a V8 headless browser - no Chrome or Firefox |
@@ -18,6 +19,8 @@ The reason to run Bypassarr is latency - how long a challenge takes to solve - a
 > **Measured locally on 2026-12-17** (Windows, Docker Desktop): each solver in its own container on port `18191`, 20 timed requests after 3 warm-ups against `https://example.com` with `bench/bench.ps1`; the direct baseline is 10 plain `curl` requests. `example.com` is not challenge-protected, so this measures solver overhead, not challenge-solving ability. Your host, target site and network will move these numbers.
 >
 > Compare only runs on the same host, target and concurrency: a solver that fails fast can look quick. **Success rate** is the share of requests that returned a solved page (`"status": "ok"`), not an error or a fresh challenge.
+>
+> Bypassarr's 18 ms is mostly fast-path overhead: it only launches the browser when a challenge is actually detected. When one is, the browser solve dominates - a real Cloudflare demo challenge took 12.7 s end-to-end inside the container on this host.
 >
 > Re-run the comparison with `pwsh bench/run-local.ps1` (one solver at a time) and `wrk -t4 -c16 -d60s -s bench/solve.lua` for concurrency. `bench/upstream/` has the challenge-target and stress benches shipped with the source.
 
