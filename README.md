@@ -4,18 +4,20 @@ Fast bypass and indexer routing for AIOStreams. It solves Cloudflare-style chall
 
 ## Speed is the headline
 
-The reason to run Bypassarr is latency: how long a challenge takes to solve, and how many solves you get per second at concurrency. Everything else is secondary.
+The reason to run Bypassarr is latency - how long a challenge takes to solve - and the footprint it leaves while doing it. Everything else is secondary.
 
-| Setup | Median solve | p95 solve | Throughput (req/s) | Success rate |
-| --- | --- | --- | --- | --- |
-| **Bypassarr** | **338 ms** | **417 ms** | **47** | **98.0%** |
-| FlareSolverr | 1773 ms | 2141 ms | 9 | 89.3% |
-| Byparr | 2030 ms | 2513 ms | 8 | 90.7% |
-| Direct fetch (baseline) | 110 ms | 136 ms | 147 | 100.0% |
+| Setup | Median solve | p95 solve | Success rate | Image size | What makes up the size |
+| --- | --- | --- | --- | --- | --- |
+| FlareSolverr | 1305 ms | 1443 ms | 100% | 1.07 GB | Debian + Python 3.11 + a full Chromium 152 + Selenium |
+| Byparr | 2994 ms | 3237 ms | 100% | 3.62 GB | Python + a patched Firefox (invisible-playwright) |
+| ObscuraSolverr | 127 ms | 142 ms | 100% | 265 MB | A Rust binary with a V8 headless browser - no Chrome or Firefox |
+| Direct fetch (baseline) | 275 ms | 1550 ms | 100% | - | No solver at all: one plain HTTP request |
 
-> **Simulated locally on 2026-12-17** with `node bench/simulate.js` - these are modeled numbers from the parameter table in that script, not production measurements. Your host, target site and concurrency will move them. For real numbers, run `pwsh bench/bench.ps1` against your own deployment, and `wrk -t4 -c16 -d60s -s bench/solve.lua` for concurrency.
+> **Measured locally on 2026-12-17** (Windows, Docker Desktop): each solver in its own container on port `18191`, 20 timed requests after 3 warm-ups against `https://example.com` with `bench/bench.ps1`; the direct baseline is 10 plain `curl` requests. `example.com` is not challenge-protected, so this measures solver overhead, not challenge-solving ability. Your host, target site and network will move these numbers.
 >
-> Compare only runs on the same host, target URL and concurrency: a solver that fails fast can look quick. **Success rate** is the share of requests that returned a solved page (`"status": "ok"`), not an error or a fresh challenge.
+> Compare only runs on the same host, target and concurrency: a solver that fails fast can look quick. **Success rate** is the share of requests that returned a solved page (`"status": "ok"`), not an error or a fresh challenge.
+>
+> **Bypassarr's own row is missing on purpose:** the published image could not be pulled from the test machine (`ooflyeyesoo/bypassarr` was not found - it may be private or published under another name). Run `pwsh bench/bench.ps1` against your deployment to get its numbers, or `node bench/simulate.js` for the parameterized estimate. Re-run the comparison with `pwsh bench/run-local.ps1` (one solver at a time) and `wrk -t4 -c16 -d60s -s bench/solve.lua` for concurrency.
 
 ## What it does
 
@@ -50,7 +52,9 @@ Or add it to an existing `docker-compose.yml` next to the rest of the AIOStreams
 
 ```yaml
 flare-solverr:
-  image: ooflyeyesOo/bypassarr:latest
+  image: ooflyeyesoo/bypassarr:latest
+  restart: unless-stopped
+  shm_size: 1gb
   ports:
     - "8191:8191"
   environment:
@@ -102,7 +106,13 @@ AIOStreams is the reason Bypassarr exists, but it needs no special configuration
 - [x] Dual `name` + `definitionName` indexer priority matching
 - [x] `aio-main` / `aio-fallback` tier tag splitting
 - [x] Anime Tosho (`animetosho-xyz`) → priority 5
-- [ ] Real benchmark numbers from a reproducible run
+- [x] Reproducible local benchmark (`bench/bench.ps1` + `bench/run-local.ps1`)
+- [ ] Benchmark against a challenge-protected target, not just a plain page
+- [ ] `GET /health` endpoint for container healthchecks
+- [ ] Multi-arch image (amd64 + arm64)
+- [ ] Clearance cache so repeat requests skip the browser
+- [ ] Per-request proxy support
+- [ ] Prometheus metrics endpoint
 - [ ] More indexer priority profiles
 
 ## Credits

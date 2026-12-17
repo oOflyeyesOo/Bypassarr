@@ -1,7 +1,8 @@
 services:
   flare-solverr:
-    image: ooflyeyesOo/bypassarr:latest
+    image: ooflyeyesoo/bypassarr:latest
     restart: unless-stopped
+    shm_size: 1gb
     ports:
       - "8191:8191"
     environment:

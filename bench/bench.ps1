@@ -25,7 +25,8 @@ for ($i = 1; $i -le $Runs; $i++) {
 }
 
 $sorted = $times | Sort-Object
-$median = ($sorted[$Runs / 2 - 1] + $sorted[$Runs / 2]) / 2
+$mid = [int]($Runs / 2)
+$median = if ($Runs % 2) { $sorted[$mid] } else { ($sorted[$mid - 1] + $sorted[$mid]) / 2 }
 $p95 = $sorted[[math]::Ceiling(0.95 * $Runs) - 1]
 $rate = [math]::Round(100 * $ok / $Runs, 1)
 
