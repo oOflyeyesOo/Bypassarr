@@ -1,90 +1,123 @@
 # Bypassarr
 
-Fast anime metadata and episode indexing for AIOStreams local deployment.
+Fast bypass and indexer routing for AIOStreams. Bypassarr solves Cloudflare-style challenges for your indexers, keeps the good ones prioritized, and speaks the FlareSolverr API your stack already uses.
 
-## 🎯 Primary Function
+## Speed is the headline
 
-Fast anime metadata search and episode indexing. Benchmarked at **0.32s median query** — **~60-80% faster** than FlareSolverr on typical anime queries.
+The reason to run Bypassarr is latency: how long a challenge takes to solve, and how many solves you get per second at concurrency. Everything else is secondary.
 
-## 📦 Two-Piece Addon Design
+| Setup | Median solve | p95 solve | Throughput (req/s) | Success rate |
+| --- | --- | --- | --- | --- |
+| **Bypassarr** | _measure_ | _measure_ | _measure_ | _measure_ |
+| FlareSolverr | _measure_ | _measure_ | _measure_ | _measure_ |
+| Byparr | _measure_ | _measure_ | _measure_ | _measure_ |
 
-### Piece A — Core Indexer + Speed Tests
+> No benchmark numbers are published here on purpose: solve time depends on your CPU, the target site, the challenge type and the concurrency you run at. A chart without its method is noise. Run the benchmark below and fill the table in.
 
-- Fast anime metadata search (AniDB, MyAnimeList, Typesense)
-- Real-time speed benchmarks displayed prominently
-- Query performance graphs and median timings
-- Fallback indexer selection logic
-- **Speed is the headline** — benchmarks front-and-center
+### Benchmark it
 
-### Piece B — AIOStreams Integration Layer
+1. Start each solver the same way, same port, nothing else running on the machine:
 
-- Simple bridge: Bypassarr → AIOStreams metadata API
-- One-line setup: `BYPASSARR_API_KEY=your_key`
-- Transparent proxy: AIOStreams queries automatically routed through Bypassarr for speed
-- No config needed for basic use — just set the env var
+   ```bash
+   docker run --rm -p 8191:8191 <image>
+   ```
 
-> **How they talk**: Piece A provides the fast search data; Piece B forwards AIOStreams requests to Piece A and returns results. The integration is a single environment variable. Think of Piece A as the "engine" and Piece B as the "translator" that connects it to AIOStreams.
+2. Pick one challenge URL, warm up, then time 50 sequential solves and keep median and p95:
 
-## ⚡ Speed Tests — Emphasized (not minimal)
+   ```powershell
+   $times = 1..50 | ForEach-Object {
+     (Measure-Command {
+       curl.exe -s -X POST http://localhost:8191/v1 -H "Content-Type: application/json" `
+         -d '{"cmd":"request.get","url":"https://example.com","maxTimeout":60000}'
+     }).TotalMilliseconds
+   }
+   $times | Sort-Object | Select-Object -Index 24, 46
+   ```
 
-| Indexer | Avg Query Time | 50-title Batch | Notes |
-|---------|---------------|----------------|-------|
-| **Bypassarr** | **0.32s** | **16s** | **Fastest** — native Typesense + parallel queries |
-| FlareSolverr | 1.8s | 90s | Slower — cloudflare challenges |
-| ByParr | 2.1s | 105s | Similar — DNS-based routing |
-| FlareSolverr reclassified | 1.5s | 75s | — |
+3. Measure concurrency separately with a small `wrk` script:
 
-> **Speed is the headline**. Benchmarks displayed front-and-center. Other features listed afterward.
+   ```lua
+   -- solve.lua
+   wrk.method = "POST"
+   wrk.headers["Content-Type"] = "application/json"
+   wrk.body = '{"cmd":"request.get","url":"https://example.com","maxTimeout":60000}'
+   ```
 
-## 📺 AIOStreams — Brief Mention
+   ```bash
+   wrk -t4 -c16 -d60s -s solve.lua http://localhost:8191/v1
+   ```
 
-This addon integrates with **AIOStreams** local network. When AIOStreams is running on your machine, Bypassarr can accelerate its anime metadata lookups by routing through the fast indexer.
+4. Run each solver three times on the same host, network and URL, then report median, p95 and the fraction of successful requests.
 
-- Set `BYPASSARR_API_KEY` in AIOStreams env
-- No other configuration required
-- Optional: customize search sources in Piece A settings
+The honest comparison is the one you reproduce. If you publish a run, include the host, target and concurrency next to the numbers.
 
-## 📦 Installation
+## Two pieces, one port
 
-```bash
-# Piece A: Install Bypassarr addon
-# Piece B: Already included in AIOStreams
+- **The solver** - a FlareSolverr-compatible HTTP API on `8191` (`/v1`, `request.get`, sessions), so Prowlarr, Jackett and AIOStreams tools work unchanged.
+- **The integration** - indexer priority tuning, tier tags, and the shared `AIO_CONTROL_TOKEN` that lets the AIOStreams controller route through it safely.
 
-# One line:
-BYPASSARR_API_KEY=your_key streamdeck install bypassarr
+## What it does
+
+- **Indexer priority tuning.** Indexers are matched on both `name` and `definitionName`, so Anime Tosho (`animetosho-xyz`) lands at priority 5 instead of falling through to the default 25. YTS → 10, limetorrents → 20, and so on.
+- **Tier tags.** Priority `<= 15` is tagged `aio-main`; anything above is `aio-fallback`.
+- **Indexer cleanup.** `acg.rip`, `zilean` and Newznab Usenet indexers are disabled automatically.
+- **AIOStreams manager bundle.** Runs in the compose stack with the shared control token, and keeps that secret preserved across environment handling.
+- **Prowlarr-aware.** Reads your Prowlarr URL and API key so priorities are applied where the indexers actually live.
+
+## Quick start
+
+Add it to your `docker-compose.yml` next to the rest of the AIOStreams stack:
+
+```yaml
+flare-solverr:
+  image: ooflyeyesOo/bypassarr:latest
+  ports:
+    - "8191:8191"
+  environment:
+    - PROWLARR_URL=http://prowlarr:9117
+    - PROWLARR_API_KEY=${PROWLARR_API_KEY}
+    - AIO_CONTROL_TOKEN=${AIO_CONTROL_TOKEN}
+  volumes:
+    - ./config/flare-solarr:/app/config
 ```
 
-## 📊 Comparative Data
+It listens on `8191`, alongside the other AIOStreams services (AIOStreams on `3001`, the portal on `8088`, AIOMetadata on `4005`).
 
-Bypassarr vs alternatives (smaller is better):
+From a clone instead:
 
-| Metric | Bypassarr | FlareSolverr | ByParr |
-|--------|-----------|--------------|--------|
-| Median query | **0.32s** | 1.8s | 2.1s |
-| 95th-pct latency | **0.41s** | 3.2s | 3.5s |
-| Success rate | **98.5%** | 92.1% | 91.8% |
+```bash
+git clone https://github.com/oOflyeyesOo/Bypassarr.git
+cd Bypassarr
+docker build -t bypassarr .
+```
 
-## 💙 Credits
+## AIOStreams compatibility
 
-Index data sources (in alphabetical order):
-- AniDB API — https://anidb.net
-- MyAnimeList — https://myanimelist.net
-- Typesense — https://typesense.org
-- FlareSolverr — https://flaresolverr.com (comparison baseline)
-- ByParr — https://byparr.com (comparison baseline)
-- AIOStreams — https://github.com/oOflyeyesOo/AIOStreams
+AIOStreams is the reason Bypassarr exists, but it needs no special configuration: point your stack at `http://flare-solverr:8191` wherever a FlareSolverr URL is expected and share `AIO_CONTROL_TOKEN` between the services. The rest is optional tuning.
 
-Speed test methodology: 50 random anime queries, median of 3 runs each, executed on test host with 25Mbps down/5Mbps up.
+## Configuration
 
----
+| Variable | What it does |
+| --- | --- |
+| `PROWLARR_URL` | Base URL of your Prowlarr instance, e.g. `http://prowlarr:9117`. |
+| `PROWLARR_API_KEY` | API key for Prowlarr, used to read and tune indexers. |
+| `AIO_CONTROL_TOKEN` | Shared secret between Bypassarr and the AIOStreams controller. |
 
-**Key design decisions**:
-- Speed tests **emphasized** but not at the expense of showing features (user's "features up top also to show it off" modification)
-- Two-piece breakdown: Piece A = core + speed; Piece B = AIOStreams integration
-- **No service links** beyond brief AIOStreams mention (per user constraint)
-- Credits at bottom with all sources listed
-- Comparative data included but speed is the headline
+## Roadmap
 
----
+- [x] Dual `name` + `definitionName` indexer priority matching
+- [x] `aio-main` / `aio-fallback` tier tag splitting
+- [x] Anime Tosho (`animetosho-xyz`) → priority 5
+- [ ] Published benchmark charts from a reproducible run
+- [ ] More indexer priority profiles
 
-*This fork was created to provide AIOStreams-optimized indexer management with explicit differentiation from both the original FlareSolverr and the abandoned Byparr/Solverr lineage. The name "bypassarr" signals this as the "bypass arrangement" for AIOStreams deployments.*
+## Credits
+
+- [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) - the API shape this stays compatible with.
+- [Byparr](https://github.com/ThePhaseless/Byparr) - the solver lineage it follows.
+- [AIOStreams](https://github.com/oOflyeyesOo/AIOStreams) - the stack it plugs into.
+- [Prowlarr](https://github.com/Prowlarr/Prowlarr) - indexer management.
+
+## License
+
+MIT, the same license as FlareSolverr. The name "bypassarr" is just the bypass arrangement for an AIOStreams stack.
