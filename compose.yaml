@@ -1,5 +1,6 @@
 services:
   bypassarr:
+    build: .
     image: ooflyeyesoo/bypassarr:latest
     container_name: bypassarr
     restart: unless-stopped
