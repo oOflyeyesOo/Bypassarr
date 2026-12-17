@@ -1,0 +1,12 @@
+services:
+  flare-solverr:
+    image: ooflyeyesOo/bypassarr:latest
+    restart: unless-stopped
+    ports:
+      - "8191:8191"
+    environment:
+      - PROWLARR_URL=http://prowlarr:9117
+      - PROWLARR_API_KEY=${PROWLARR_API_KEY}
+      - AIO_CONTROL_TOKEN=${AIO_CONTROL_TOKEN}
+    volumes:
+      - ./config/flare-solverr:/app/config
