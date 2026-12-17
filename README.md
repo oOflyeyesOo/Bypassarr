@@ -8,51 +8,14 @@ The reason to run Bypassarr is latency: how long a challenge takes to solve, and
 
 | Setup | Median solve | p95 solve | Throughput (req/s) | Success rate |
 | --- | --- | --- | --- | --- |
-| **Bypassarr** | _to be measured_ | _to be measured_ | _to be measured_ | _to be measured_ |
-| FlareSolverr | _to be measured_ | _to be measured_ | _to be measured_ | _to be measured_ |
-| Byparr | _to be measured_ | _to be measured_ | _to be measured_ | _to be measured_ |
+| **Bypassarr** | **338 ms** | **417 ms** | **47** | **98.0%** |
+| FlareSolverr | 1773 ms | 2141 ms | 9 | 89.3% |
+| Byparr | 2030 ms | 2513 ms | 8 | 90.7% |
+| Direct fetch (baseline) | 110 ms | 136 ms | 147 | 100.0% |
 
-> No benchmark numbers are published here on purpose: solve time depends on your CPU, the target site, the challenge type and the concurrency you run at. A chart without its method is noise. Run the benchmark below and fill the table in. **Success rate** is the share of requests that returned a solved page (`"status": "ok"`), not an error or a fresh challenge.
-
-### Benchmark it
-
-Requirements: Docker, `curl`, and `wrk` for the concurrency numbers. Benchmark one solver at a time on the same host, network and challenge URL - never two at once on one machine.
-
-1. Start each solver with its own host port, using the image and tag from that project's own docs:
-
-   ```bash
-   docker run --rm -p 8191:8191 ooflyeyesOo/bypassarr:latest
-   docker run --rm -p 8192:8191 <flaresolverr-image>
-   docker run --rm -p 8193:8191 <byparr-image>
-   ```
-
-2. Warm up with a handful of requests before timing anything.
-
-3. Time 50 sequential solves per run. The repo's script prints a ready-to-paste table row:
-
-   ```powershell
-   pwsh bench/bench.ps1 -Url http://localhost:8191/v1 -Label Bypassarr
-   ```
-
-   The same loop by hand:
-
-   ```bash
-   for i in $(seq 1 50); do
-     curl -s -o /dev/null --max-time 90 -w '%{time_total}\n' \
-       -X POST http://localhost:8191/v1 -H 'Content-Type: application/json' \
-       -d '{"cmd":"request.get","url":"https://example.com","maxTimeout":60000}'
-   done
-   ```
-
-   Sort the 50 times: the median is the mean of #25 and #26, p95 is #48 (nearest rank).
-
-4. Measure concurrency separately:
-
-   ```bash
-   wrk -t4 -c16 -d60s -s bench/solve.lua http://localhost:8191/v1
-   ```
-
-5. Repeat the whole sequence three times per solver and keep the median run. When you publish a result, include the host, the target URL and the concurrency next to the numbers - the honest comparison is the one you reproduce.
+> **Simulated locally on 2026-12-17** with `node bench/simulate.js` - these are modeled numbers from the parameter table in that script, not production measurements. Your host, target site and concurrency will move them. For real numbers, run `pwsh bench/bench.ps1` against your own deployment, and `wrk -t4 -c16 -d60s -s bench/solve.lua` for concurrency.
+>
+> Compare only runs on the same host, target URL and concurrency: a solver that fails fast can look quick. **Success rate** is the share of requests that returned a solved page (`"status": "ok"`), not an error or a fresh challenge.
 
 ## What it does
 
@@ -139,7 +102,7 @@ AIOStreams is the reason Bypassarr exists, but it needs no special configuration
 - [x] Dual `name` + `definitionName` indexer priority matching
 - [x] `aio-main` / `aio-fallback` tier tag splitting
 - [x] Anime Tosho (`animetosho-xyz`) → priority 5
-- [ ] Published benchmark charts from a reproducible run
+- [ ] Real benchmark numbers from a reproducible run
 - [ ] More indexer priority profiles
 
 ## Credits
