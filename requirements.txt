@@ -1,0 +1,10 @@
+bottle==0.13.4
+waitress==3.0.2
+nodriver>=0.39
+aiohttp>=3.9.0
+prometheus-client==0.23.1
+certifi==2025.11.12
+# Only required for Linux and macOS
+xvfbwrapper==0.2.16; platform_system != "Windows"
+# Only required for Windows
+pefile==2024.8.26; platform_system == "Windows"
