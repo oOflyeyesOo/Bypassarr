@@ -1,0 +1,29 @@
+name: Docker smoke test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker compose config --quiet
+      - run: docker compose build
+      - run: docker compose up -d --no-build --wait --wait-timeout 120
+      - name: Verify non-root runtime and FlareSolverr API
+        run: |
+          set -euo pipefail
+          test "$(docker compose exec -T bypassarr id -u)" != 0
+          curl -fsS --max-time 10 http://127.0.0.1:8191/health | jq -e '.status == "ok"'
+          curl -fsS --max-time 10 http://127.0.0.1:8191/v1 \
+            -H 'Content-Type: application/json' -d '{"cmd":"sessions.list"}' |
+            jq -e '.status == "ok" and (.sessions | type == "array")'
+      - name: Test cache isolation and log redaction offline
+        run: |
+          docker compose exec -T bypassarr python - < tests/test_cookie_cache.py
+          docker compose exec -T bypassarr python - < tests/test_log_redact.py
+      - name: Require both same-host requests to return the requested page
+        run: docker compose exec -T bypassarr python - < tests/docker_pages.py

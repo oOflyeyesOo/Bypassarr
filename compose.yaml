@@ -1,21 +1,32 @@
 services:
   bypassarr:
     build: .
-    image: ooflyeyesoo/bypassarr:latest
-    container_name: bypassarr
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     shm_size: 1gb
     ports:
-      - "8191:8191"
+      - "${BYPASSARR_BIND:-127.0.0.1}:${BYPASSARR_PORT:-8191}:8191"
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-info}
-      - LOG_FILE=${LOG_FILE:-none}
+      - LOG_FILE=${LOG_FILE:-}
+      - HEADLESS=${HEADLESS:-true}
+      - DISABLE_MEDIA=${DISABLE_MEDIA:-false}
+      - SOLVE_WAIT=${SOLVE_WAIT:-0}
+      - PROXY_URL
+      - PROXY_USERNAME
+      - PROXY_PASSWORD
       - LOG_HTML=${LOG_HTML:-false}
       - CAPTCHA_SOLVER=${CAPTCHA_SOLVER:-none}
       - CAPTCHA_API_KEY=${CAPTCHA_API_KEY:-}
       - COOKIE_CACHE_TTL=${COOKIE_CACHE_TTL:-1800}
-      - MAX_CONCURRENT_SOLVES=${MAX_CONCURRENT_SOLVES:-0}
+      - MAX_CONCURRENT_SOLVES
       - PROMETHEUS_ENABLED=${PROMETHEUS_ENABLED:-false}
+      - PROMETHEUS_PORT=${PROMETHEUS_PORT:-8192}
       - TZ=${TZ:-UTC}
     volumes:
-      - ./config:/config
+      - config:/config
+
+volumes:
+  config:

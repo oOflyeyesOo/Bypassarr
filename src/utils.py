@@ -12,6 +12,8 @@ import urllib.parse
 
 import nodriver
 
+import log_redact
+
 FLARESOLVERR_VERSION = None
 PLATFORM_VERSION = None
 CHROME_EXE_PATH = None
@@ -107,7 +109,18 @@ def create_proxy_extension(proxy: dict) -> str:
     parsed_url = urllib.parse.urlparse(proxy['url'])
     scheme = parsed_url.scheme
     host = parsed_url.hostname
-    port = parsed_url.port
+    try:
+        port = parsed_url.port
+    except ValueError:
+        raise Exception('Invalid port in proxy URL: %s'
+                        % log_redact.redact_url(proxy['url']))
+    if not scheme or not host:
+        raise Exception('Proxy URL must include a scheme and a host.')
+    if port is None:
+        # The extension config needs an explicit port; without one the
+        # old code died with `TypeError: %d format: a number is required`.
+        raise Exception('Proxy URL must include a port when username/password '
+                        'are set (for example http://proxy.example.com:8080).')
     username = proxy['username']
     password = proxy['password']
     manifest_json = """
@@ -162,11 +175,15 @@ def create_proxy_extension(proxy: dict) -> str:
         ['blocking']
     );
     """ % (
-        scheme,
-        host,
+        # json.dumps gives us a valid JS string literal even when the
+        # credentials contain a quote or a backslash (a raw "%s" broke
+        # out of the generated background.js and silently disabled
+        # proxy authentication).
+        json.dumps(scheme),
+        json.dumps(host),
         port,
-        username,
-        password
+        json.dumps(username),
+        json.dumps(password)
     )
 
     proxy_extension_dir = tempfile.mkdtemp()
@@ -213,7 +230,8 @@ async def get_browser(proxy: dict = None):
         browser_args.append("--load-extension=%s" % os.path.abspath(proxy_extension_dir))
     elif proxy and 'url' in proxy:
         proxy_url = proxy['url']
-        logging.debug("Using proxy: %s", proxy_url)
+        logging.debug("Using proxy: %s",
+                      log_redact.redact_proxy_url(proxy_url))
         browser_args.append('--proxy-server=%s' % proxy_url)
 
     # Headless handling

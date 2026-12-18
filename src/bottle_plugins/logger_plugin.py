@@ -1,6 +1,8 @@
 from bottle import request, response
 import logging
 
+import log_redact
+
 
 def logger_plugin(callback):
     """
@@ -16,7 +18,7 @@ def logger_plugin(callback):
         if not request.url.endswith("/health"):
             logging.info('%s %s %s %s' % (request.remote_addr,
                                           request.method,
-                                          request.url,
+                                          log_redact.redact_url(request.url),
                                           response.status))
         return actual_response
 

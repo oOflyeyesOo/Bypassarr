@@ -1,6 +1,8 @@
 from bottle import response
 import logging
 
+import log_redact
+
 
 def error_plugin(callback):
     """
@@ -12,7 +14,9 @@ def error_plugin(callback):
         try:
             actual_response = callback(*args, **kwargs)
         except Exception as e:
-            logging.error(str(e))
+            # The response keeps the raw message (FlareSolverr contract);
+            # only the log line is scrubbed of URLs and inline secrets.
+            logging.error("%s", log_redact.redact_text(str(e)))
             actual_response = {
                 "error": str(e)
             }

@@ -1,5 +1,7 @@
-.git/
-.github/
-.idea/
-html_samples/
-resources/
+**
+!requirements.txt
+!package.json
+!src/
+!src/**/*.py
+src/tests*.py
+src/build_package.py

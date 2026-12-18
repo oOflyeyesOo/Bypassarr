@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 import os
 import platform
@@ -14,6 +15,7 @@ import nodriver.cdp.page as cdp_page
 import nodriver.cdp.storage as cdp_storage
 from nodriver.cdp.network import CookieParam
 
+import log_redact
 import utils
 from captcha_solvers import get_solver
 from dtos import (STATUS_ERROR, STATUS_OK, ChallengeResolutionResultT,
@@ -72,9 +74,27 @@ CHALLENGE_TYPE_JS = 'js'
 CHALLENGE_TYPE_TURNSTILE = 'turnstile'
 CHALLENGE_TYPE_DDOS_GUARD = 'ddos_guard'
 
-# Cookie cache
-cookie_cache = {}  # { domain: { cookies, timestamp, user_agent } }
+# Cookie cache.
+#
+# Shared, best-effort speed-up for the cookie-only GET that Prowlarr-style
+# callers issue.  Hard rules, enforced by _cache_read_allowed /
+# _cache_write_allowed and covered by tests/test_cookie_cache.py:
+#   * an entry may only ever be served for an explicit, literal-boolean
+#     returnOnlyCookies GET that carries no identity of its own;
+#   * a full GET and every POST are always executed for real - the cache
+#     never replaces their payload and never suppresses them;
+#   * entries are keyed by exact origin (scheme://host:port), URLs with
+#     userinfo are never cached at all, and only cf_clearance cookies
+#     that belong to that host are stored, so nothing crosses an origin
+#     and no private session cookie is ever shared;
+#   * a request with a session, proxy, cookies, headers or userAgent
+#     neither reads nor writes the cache, so one caller's identity is never
+#     reused for another and personalized requests never populate it.
+cookie_cache = {}  # { origin: { cookies, timestamp, user_agent, host } }
 CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
+# Guards the cookie cache AND every _metrics counter, so get_stats()
+# can snapshot cache_size and the counters as one consistent view.
+_cache_lock = threading.Lock()
 
 # Concurrency cap: how many real browser solves may run at once. Excess requests
 # wait (up to their own maxTimeout) for a free slot instead of all launching Chrome
@@ -84,7 +104,6 @@ CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
 _cpu = os.cpu_count() or 3
 MAX_CONCURRENT_SOLVES = int(os.environ.get('MAX_CONCURRENT_SOLVES', str(max(1, _cpu // 3))))
 _solve_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_SOLVES) if MAX_CONCURRENT_SOLVES > 0 else None
-_concurrency_lock = threading.Lock()
 
 # Lightweight in-memory metrics for the /stats dashboard (reset on restart).
 _MAX_RECENT_FAILURES = 25
@@ -131,51 +150,64 @@ def _extract_failure_reason(message: str) -> str:
 def record_outcome(res, url: str = None) -> None:
     """Classify a /v1 response for the stats dashboard. Never raises."""
     try:
-        _metrics['requests'] += 1
-        status = getattr(res, 'status', None)
-        message = (getattr(res, 'message', '') or '')
-        low = message.lower()
-        if status != STATUS_OK:
-            _metrics['failed'] += 1
-            reason = _extract_failure_reason(message)
-            _metrics['failure_reasons'][reason] = _metrics['failure_reasons'].get(reason, 0) + 1
-            _metrics['recent_failures'].insert(0, {
-                'time': int(time.time()),
-                'url': url or '',
-                'reason': reason,
-                'message': message[:200],
-            })
-            del _metrics['recent_failures'][_MAX_RECENT_FAILURES:]
-        elif '(cached)' in low:
-            _metrics['cache_hits'] += 1
-        elif 'solved' in low:
-            _metrics['solved'] += 1
-        else:
-            _metrics['no_challenge'] += 1
+        # Same lock as the cookie cache: one lock guards every _metrics
+        # counter so get_stats() can never snapshot half-updated values.
+        with _cache_lock:
+            _metrics['requests'] += 1
+            status = getattr(res, 'status', None)
+            message = (getattr(res, 'message', '') or '')
+            low = message.lower()
+            if status != STATUS_OK:
+                _metrics['failed'] += 1
+                reason = _extract_failure_reason(message)
+                _metrics['failure_reasons'][reason] = _metrics['failure_reasons'].get(reason, 0) + 1
+                # /stats has no authentication, so a stored entry must never
+                # carry query strings, tokens or other secrets from the target.
+                _metrics['recent_failures'].insert(0, {
+                    'time': int(time.time()),
+                    'url': log_redact.redact_url(url or ''),
+                    'reason': reason,
+                    'message': log_redact.redact_text(message)[:200],
+                })
+                del _metrics['recent_failures'][_MAX_RECENT_FAILURES:]
+            elif '(cached)' in low:
+                _metrics['cache_hits'] += 1
+            elif 'solved' in low:
+                _metrics['solved'] += 1
+            else:
+                _metrics['no_challenge'] += 1
     except Exception:
         pass
 
 
 def get_stats() -> dict:
     """Snapshot of metrics + versions for the dashboard."""
-    return {
+    # Version probes may shell out; never hold the lock while they run.
+    versions = {
         'flaresolverr_version': utils.get_flaresolverr_version(),
         'chrome_version': utils.get_chrome_version(),
         'nodriver_version': utils.get_nodriver_version(),
-        'uptime_seconds': int(time.time() - _metrics['started_at']),
-        'cache_size': len(cookie_cache),
-        'cache_ttl_seconds': CACHE_TTL,
-        'max_concurrent': MAX_CONCURRENT_SOLVES,
-        'active_solves': _metrics['active_solves'],
-        'peak_concurrent': _metrics['peak_concurrent'],
-        'requests': _metrics['requests'],
-        'cache_hits': _metrics['cache_hits'],
-        'solved': _metrics['solved'],
-        'no_challenge': _metrics['no_challenge'],
-        'failed': _metrics['failed'],
-        'failure_reasons': dict(_metrics['failure_reasons']),
-        'recent_failures': list(_metrics['recent_failures'][:15]),
     }
+    # Same lock as the cookie cache: cache_size and every counter come
+    # from one consistent snapshot, never half-updated.
+    with _cache_lock:
+        snapshot = {
+            'uptime_seconds': int(time.time() - _metrics['started_at']),
+            'cache_size': len(cookie_cache),
+            'cache_ttl_seconds': CACHE_TTL,
+            'max_concurrent': MAX_CONCURRENT_SOLVES,
+            'active_solves': _metrics['active_solves'],
+            'peak_concurrent': _metrics['peak_concurrent'],
+            'requests': _metrics['requests'],
+            'cache_hits': _metrics['cache_hits'],
+            'solved': _metrics['solved'],
+            'no_challenge': _metrics['no_challenge'],
+            'failed': _metrics['failed'],
+            'failure_reasons': dict(_metrics['failure_reasons']),
+            'recent_failures': list(_metrics['recent_failures'][:15]),
+        }
+    versions.update(snapshot)
+    return versions
 
 _captcha_solver = None
 
@@ -187,21 +219,144 @@ def _get_captcha_solver():
     return _captcha_solver
 
 
+def _origin_and_host(url):
+    """Exact origin (scheme://host:port) and host of a target URL.
+
+    Returns (None, None) for an unusable URL; nothing is cached or served
+    under an unusable key.  Including scheme and port is what stops an
+    entry for one origin being handed out for another.
+
+    A URL carrying userinfo (user:pass@host) is unusable too: credentials
+    in the target mean the solve may mint cookies bound to a signed-in
+    identity, and those must never enter the shared cache.
+    """
+    if not isinstance(url, str) or not url:
+        return None, None
+    try:
+        parts = urlparse(url)
+        scheme = (parts.scheme or '').lower()
+        host = (parts.hostname or '').lower()
+        if not scheme or not host:
+            return None, None
+        if (parts.username is not None or parts.password is not None
+                or '@' in (parts.netloc or '')):
+            # Credentials in the target URL: never a shared cache key.
+            return None, None
+        try:
+            port = parts.port
+        except ValueError:
+            return None, None
+    except Exception:
+        return None, None
+    if port is None:
+        if scheme == 'https':
+            port = 443
+        elif scheme == 'http':
+            port = 80
+    origin = '%s://%s%s' % (scheme, host, '' if port is None else ':%d' % port)
+    return origin, host
+
+
+def _cookies_for_host(cookies, host):
+    """Keep only cookies that are safe to share for the given host.
+
+    Two filters, both required for a *shared* cache:
+
+      * the cookie's domain must match the host, so nothing crosses an
+        origin;
+      * only Cloudflare's ``cf_clearance`` is kept.  An anonymous GET can
+        still carry URL credentials or a signed link and come back with
+        private session cookies; those identify one caller and must
+        never be served to another.
+    """
+    if not isinstance(cookies, list) or not host:
+        return []
+    host = host.lower()
+    out = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        if str(cookie.get('name') or '').lower() != 'cf_clearance':
+            continue
+        domain = str(cookie.get('domain') or '').lower().lstrip('.')
+        if not domain:
+            continue
+        if host == domain or host.endswith('.' + domain):
+            out.append(cookie)
+    return out
+
+
+def _is_anonymous_request(req: V1RequestBase) -> bool:
+    """True when the caller supplied no identity of its own.
+
+    Session, proxy, cookies, headers and userAgent all make the outcome
+    caller-specific (Cloudflare clearance is bound to the IP a proxy used),
+    so such requests must neither read nor write the shared cache.
+    """
+    return (not req.session and not req.proxy and not req.cookies
+            and not req.headers and not req.userAgent)
+
+
+def _cache_read_allowed(req: V1RequestBase) -> bool:
+    """Whether a cached entry may stand in for the work of this request.
+
+    Only an explicit, identity-free cookie-only GET.  A full GET must
+    always return the page, and a screenshot cannot come from the cache.
+
+    ``returnOnlyCookies`` must be the literal boolean ``true``: a truthy
+    string such as ``"true"`` or ``1`` from a sloppy client is not an
+    explicit cookie-only request and must run for real.
+    """
+    return (req.returnOnlyCookies is True and not req.returnScreenshot
+            and _is_anonymous_request(req))
+
+
+def _cache_write_allowed(req: V1RequestBase) -> bool:
+    """Whether this request's result may populate the cache.
+
+    Only anonymous GETs: personalized requests and POSTs (whose response
+    is usually the result of a login or other state change) never
+    populate it.
+    """
+    return _is_anonymous_request(req)
+
+
 def _get_cached_cookies(url):
-    domain = urlparse(url).netloc
-    entry = cookie_cache.get(domain)
-    if entry and time.time() - entry['timestamp'] < CACHE_TTL:
-        return entry
+    origin, host = _origin_and_host(url)
+    if origin is None:
+        return None
+    with _cache_lock:
+        entry = cookie_cache.get(origin)
+        if entry and time.time() - entry['timestamp'] < CACHE_TTL:
+            # Deep copy out: callers must not be able to mutate the shared
+            # entry, including any nested structure inside a cookie.
+            return {
+                'cookies': copy.deepcopy(entry.get('cookies') or []),
+                'user_agent': entry.get('user_agent'),
+                'timestamp': entry.get('timestamp'),
+                'host': entry.get('host') or host,
+            }
     return None
 
 
 def _cache_cookies(url, cookies, user_agent):
-    domain = urlparse(url).netloc
-    cookie_cache[domain] = {
-        'cookies': cookies,
-        'user_agent': user_agent,
-        'timestamp': time.time()
-    }
+    origin, host = _origin_and_host(url)
+    if origin is None:
+        return
+    scoped = _cookies_for_host(cookies, host)
+    if not scoped:
+        # Nothing this host may read: caching an empty entry would let it
+        # short-circuit a real solve and report 'cached' for no gain.
+        return
+    with _cache_lock:
+        cookie_cache[origin] = {
+            # Deep copy: the browser jar and the caller's request must
+            # not be able to mutate a stored entry after the fact.
+            'cookies': copy.deepcopy(scoped),
+            'user_agent': user_agent,
+            'timestamp': time.time(),
+            'host': host,
+        }
 
 
 def test_browser_installation():
@@ -236,7 +391,8 @@ def health_endpoint() -> HealthResponse:
 
 def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
     start_ts = int(time.time() * 1000)
-    logging.info(f"Incoming request => POST /v1 body: {utils.object_to_dict(req)}")
+    logging.info("Incoming request => POST /v1 body: %s",
+                 log_redact.sanitize_request(utils.object_to_dict(req)))
     res: V1ResponseBase
     try:
         res = _controller_v1_handler(req)
@@ -245,12 +401,13 @@ def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
         res.__error_500__ = True
         res.status = STATUS_ERROR
         res.message = "Error: " + str(e)
-        logging.error(res.message)
+        logging.error("%s", log_redact.redact_text(res.message))
 
     res.startTimestamp = start_ts
     res.endTimestamp = int(time.time() * 1000)
     res.version = utils.get_flaresolverr_version()
-    logging.debug(f"Response => POST /v1 body: {utils.object_to_dict(res)}")
+    logging.debug("Response => POST /v1 body: %s",
+                  log_redact.sanitize_response(utils.object_to_dict(res)))
     logging.info(f"Response in {(res.endTimestamp - res.startTimestamp) / 1000} s")
     return res
 
@@ -297,20 +454,24 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     if req.download is not None:
         logging.warning("Request parameter 'download' was removed in FlareSolverr v2.")
 
-    # Check cookie cache
-    cached = _get_cached_cookies(req.url)
-    if cached and not req.session:
-        logging.info("Returning cached cookies for %s", urlparse(req.url).netloc)
-        res = V1ResponseBase({})
-        res.status = STATUS_OK
-        res.message = "Challenge not detected! (cached)"
-        challenge_res = ChallengeResolutionResultT({})
-        challenge_res.url = req.url
-        challenge_res.status = 200
-        challenge_res.cookies = cached['cookies']
-        challenge_res.userAgent = cached['user_agent']
-        res.solution = challenge_res
-        return res
+    # Cookie cache: only an explicit, identity-free cookie-only GET may be
+    # served from it.  A full GET always runs for real - cached cookies must
+    # never stand in for the page the caller asked for.
+    if _cache_read_allowed(req):
+        cached = _get_cached_cookies(req.url)
+        if cached:
+            logging.info("Returning cached cookies for %s",
+                         _origin_and_host(req.url)[0] or '')
+            res = V1ResponseBase({})
+            res.status = STATUS_OK
+            res.message = "Challenge not detected! (cached)"
+            challenge_res = ChallengeResolutionResultT({})
+            challenge_res.url = req.url
+            challenge_res.status = 200
+            challenge_res.cookies = cached['cookies']
+            challenge_res.userAgent = cached['user_agent']
+            res.solution = challenge_res
+            return res
 
     challenge_res = _resolve_challenge(req, 'GET')
     res = V1ResponseBase({})
@@ -318,8 +479,9 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     res.message = challenge_res.message
     res.solution = challenge_res.result
 
-    # Cache cookies on success
-    if challenge_res.status == STATUS_OK and challenge_res.result:
+    # Populate the cache from anonymous, successful GETs only.
+    if (challenge_res.status == STATUS_OK and challenge_res.result
+            and _cache_write_allowed(req)):
         _cache_cookies(req.url, challenge_res.result.cookies, challenge_res.result.userAgent)
 
     return res
@@ -334,30 +496,14 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
     if req.download is not None:
         logging.warning("Request parameter 'download' was removed in FlareSolverr v2.")
 
-    # Check cookie cache
-    cached = _get_cached_cookies(req.url)
-    if cached and not req.session:
-        logging.info("Returning cached cookies for %s", urlparse(req.url).netloc)
-        res = V1ResponseBase({})
-        res.status = STATUS_OK
-        res.message = "Challenge not detected! (cached)"
-        challenge_res = ChallengeResolutionResultT({})
-        challenge_res.url = req.url
-        challenge_res.status = 200
-        challenge_res.cookies = cached['cookies']
-        challenge_res.userAgent = cached['user_agent']
-        res.solution = challenge_res
-        return res
-
+    # The cookie cache is GET-only.  A POST is state-changing and its
+    # response usually carries the caller's own session, so it is never
+    # served from the cache and never populates it.
     challenge_res = _resolve_challenge(req, 'POST')
     res = V1ResponseBase({})
     res.status = challenge_res.status
     res.message = challenge_res.message
     res.solution = challenge_res.result
-
-    # Cache cookies on success
-    if challenge_res.status == STATUS_OK and challenge_res.result:
-        _cache_cookies(req.url, challenge_res.result.cookies, challenge_res.result.userAgent)
 
     return res
 
@@ -417,7 +563,7 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
                 '[busy] Solver at capacity (MAX_CONCURRENT_SOLVES=%d); no free slot '
                 'within the request budget. Raise the cap or add CPU if this recurs.'
                 % MAX_CONCURRENT_SOLVES)
-    with _concurrency_lock:
+    with _cache_lock:
         _metrics['active_solves'] += 1
         if _metrics['active_solves'] > _metrics['peak_concurrent']:
             _metrics['peak_concurrent'] = _metrics['active_solves']
@@ -449,7 +595,7 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         if not req.session and browser is not None:
             utils.run_async(utils.close_browser(browser))
             logging.debug('A used browser instance has been destroyed')
-        with _concurrency_lock:
+        with _cache_lock:
             _metrics['active_solves'] -= 1
         if _solve_semaphore is not None:
             _solve_semaphore.release()
@@ -507,7 +653,8 @@ async def _get_turnstile_token_async(tab, tabs: int):
             "document.querySelector(\"input[name='cf-turnstile-response']\")?.value || ''"
         )
         if token_value and token_value != current_value:
-            logging.info(f"Turnstile token: {token_value}")
+            logging.debug("Turnstile token acquired (%d chars)",
+                           len(token_value or ""))
             return token_value
 
         logging.debug("Failed to extract token, possibly click failed")
@@ -554,7 +701,8 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
 
     # Fall back to click-based solving
     if req.tabs_till_verify is not None:
-        logging.debug(f'Navigating to... {req.url} in order to pass the turnstile challenge')
+        logging.debug('Navigating to... %s in order to pass the turnstile challenge',
+                     log_redact.redact_url(req.url))
         await tab.get(req.url)
 
         turnstile_challenge_found = False
@@ -635,7 +783,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             logging.debug("Network.setBlockedURLs failed or unsupported")
 
     # Navigate to the page
-    logging.debug(f"Navigating to... {req.url}")
+    logging.debug("Navigating to... %s", log_redact.redact_url(req.url))
     turnstile_token = None
 
     if method == "POST":
@@ -840,8 +988,16 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     return res
 
 
-async def _post_request_async(req: V1RequestBase, tab):
-    post_form = f'<form id="hackForm" action="{req.url}" method="POST">'
+def _build_post_form_html(req: V1RequestBase) -> str:
+    """Build the auto-submitting form page used to perform a POST.
+
+    The target URL comes from the caller, so it is HTML-escaped before it
+    is dropped into the ``action`` attribute: an unescaped quote would
+    break out of the attribute and let the caller inject markup into the
+    page rendered in our own browser.  Field values stay percent-encoded
+    (unchanged behaviour) so ``&`` and ``"`` survive the round trip.
+    """
+    post_form = '<form id="hackForm" action="%s" method="POST">' % escape(req.url or '', quote=True)
     query_string = req.postData if req.postData and req.postData[0] != '?' else req.postData[1:] if req.postData else ''
     pairs = query_string.split('&')
     for pair in pairs:
@@ -867,4 +1023,18 @@ async def _post_request_async(req: V1RequestBase, tab):
             <script>document.getElementById('hackForm').submit();</script>
         </body>
         </html>"""
-    await tab.get("data:text/html;charset=utf-8,{html_content}".format(html_content=html_content))
+    return html_content
+
+
+def _post_data_url(req: V1RequestBase) -> str:
+    """Percent-encode the generated page as a ``data:`` URL.
+
+    Left unencoded, a raw ``#`` in the target URL or body truncates the
+    data URL at the fragment and a raw ``%xx`` gets decoded twice by the
+    browser, corrupting the POST body.
+    """
+    return 'data:text/html;charset=utf-8,' + quote(_build_post_form_html(req), safe='')
+
+
+async def _post_request_async(req: V1RequestBase, tab):
+    await tab.get(_post_data_url(req))
