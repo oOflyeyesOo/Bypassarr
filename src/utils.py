@@ -210,6 +210,7 @@ async def get_browser(proxy: dict = None):
         '--no-zygote',
         '--ignore-certificate-errors',
         '--ignore-ssl-errors',
+        '--disable-blink-features=AutomationControlled',
     ]
 
     IS_ARMARCH = platform.machine().startswith(('arm', 'aarch'))
@@ -331,7 +332,7 @@ def start_xvfb_display():
     global XVFB_DISPLAY
     if XVFB_DISPLAY is None:
         from xvfbwrapper import Xvfb
-        XVFB_DISPLAY = Xvfb()
+        XVFB_DISPLAY = Xvfb(width=1920, height=1080, colordepth=24)
         XVFB_DISPLAY.start()
 
 

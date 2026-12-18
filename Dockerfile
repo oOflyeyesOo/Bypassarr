@@ -11,7 +11,7 @@ WORKDIR /app
 ARG TARGETARCH
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends xvfb dumb-init \
+    && apt-get install -y --no-install-recommends xvfb xdotool dumb-init \
         procps curl xauth gnupg ca-certificates \
     # Browser: real Google Chrome on amd64 for the freshest fingerprint;
     # Debian chromium on arm64 (Google ships no official arm64 Chrome).

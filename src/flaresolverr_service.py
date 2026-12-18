@@ -1,8 +1,12 @@
 import asyncio
 import copy
+import json
 import logging
 import os
 import platform
+import random
+import shutil
+import subprocess
 import threading
 import time
 from datetime import timedelta
@@ -608,19 +612,44 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
     the cross-origin widget; a mouse click at the checkbox is far more reliable.
     """
     try:
-        rect = await tab.evaluate("""(() => {
-            const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-            if (!f) return null;
-            f.scrollIntoView({block: 'center'});
-            const r = f.getBoundingClientRect();
-            if (!r.width || !r.height) return null;
-            return {x: r.x, y: r.y, w: r.width, h: r.height};
-        })()""")
+        rect = None
+        # The widget iframe loads asynchronously; poll briefly instead of
+        # assuming it exists the moment the response input appears.
+        deadline = time.time() + 2
+        while time.time() < deadline and not rect:
+            raw = await tab.evaluate("""(() => {
+                const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                if (!f) return null;
+                f.scrollIntoView({block: 'center'});
+                const r = f.getBoundingClientRect();
+                if (!r.width || !r.height) return null;
+                return JSON.stringify({x: r.x, y: r.y, w: r.width, h: r.height,
+                        sx: window.screenX, sy: window.screenY,
+                        dx: window.outerWidth - window.innerWidth,
+                        dy: window.outerHeight - window.innerHeight});
+            })()""")
+            rect = json.loads(raw) if raw else None
+            if not rect:
+                await asyncio.sleep(0.5)
         if not rect:
             return False
         # The checkbox sits at the left edge, vertically centered.
-        x = float(rect['x']) + 30
-        y = float(rect['y']) + float(rect['h']) / 2
+        x = float(rect['x']) + 30 + random.uniform(-2, 2)
+        y = float(rect['y']) + float(rect['h']) / 2 + random.uniform(-1, 1)
+        # Prefer a real OS-level click: CDP-dispatched clicks carry
+        # iframe-relative screenX/screenY, which Turnstile treats as a bot
+        # signal. xdotool sends real X11 events with true screen coordinates.
+        if os.environ.get('DISPLAY') and shutil.which('xdotool'):
+            try:
+                sx = int(float(rect['sx']) + float(rect['dx']) + x)
+                sy = int(float(rect['sy']) + float(rect['dy']) + y)
+                subprocess.run(['xdotool', 'mousemove', str(sx), str(sy)],
+                               timeout=3, capture_output=True, check=False)
+                subprocess.run(['xdotool', 'click', '1'],
+                               timeout=3, capture_output=True, check=False)
+                return True
+            except Exception:
+                pass
         await tab.send(cdp_input.dispatch_mouse_event(type_='mouseMoved', x=x, y=y))
         await tab.send(cdp_input.dispatch_mouse_event(
             type_='mousePressed', x=x, y=y, button=cdp_input.MouseButton.LEFT, click_count=1))
