@@ -601,32 +601,66 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
             _solve_semaphore.release()
 
 
-async def click_verify_async(tab, num_tabs: int = 1):
+async def _click_turnstile_checkbox_async(tab) -> bool:
+    """Click the Turnstile checkbox by the iframe's on-screen position.
+
+    The keyboard fallback below only works when focus happens to land inside
+    the cross-origin widget; a mouse click at the checkbox is far more reliable.
+    """
     try:
-        logging.debug("Try to find the Cloudflare verify checkbox...")
-        await asyncio.sleep(5)
-        for _ in range(num_tabs):
-            await tab.send(cdp_input.dispatch_key_event(
-                type_="keyDown", key="Tab", code="Tab",
-                windows_virtual_key_code=9, native_virtual_key_code=9
-            ))
-            await tab.send(cdp_input.dispatch_key_event(
-                type_="keyUp", key="Tab", code="Tab",
-                windows_virtual_key_code=9, native_virtual_key_code=9
-            ))
-            await asyncio.sleep(0.1)
-        await asyncio.sleep(1)
-        await tab.send(cdp_input.dispatch_key_event(
-            type_="keyDown", key=" ", code="Space",
-            windows_virtual_key_code=32, native_virtual_key_code=32
-        ))
-        await tab.send(cdp_input.dispatch_key_event(
-            type_="keyUp", key=" ", code="Space",
-            windows_virtual_key_code=32, native_virtual_key_code=32
-        ))
-        logging.debug(f"Cloudflare verify checkbox clicked after {num_tabs} tabs!")
+        rect = await tab.evaluate("""(() => {
+            const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+            if (!f) return null;
+            f.scrollIntoView({block: 'center'});
+            const r = f.getBoundingClientRect();
+            if (!r.width || !r.height) return null;
+            return {x: r.x, y: r.y, w: r.width, h: r.height};
+        })()""")
+        if not rect:
+            return False
+        # The checkbox sits at the left edge, vertically centered.
+        x = float(rect['x']) + 30
+        y = float(rect['y']) + float(rect['h']) / 2
+        await tab.send(cdp_input.dispatch_mouse_event(type_='mouseMoved', x=x, y=y))
+        await tab.send(cdp_input.dispatch_mouse_event(
+            type_='mousePressed', x=x, y=y, button=cdp_input.MouseButton.LEFT, click_count=1))
+        await tab.send(cdp_input.dispatch_mouse_event(
+            type_='mouseReleased', x=x, y=y, button=cdp_input.MouseButton.LEFT, click_count=1))
+        return True
     except Exception:
-        logging.debug("Cloudflare verify checkbox not found on the page.")
+        return False
+
+
+async def click_verify_async(tab, num_tabs: int = 1):
+    clicked = await _click_turnstile_checkbox_async(tab)
+    if clicked:
+        logging.debug("Cloudflare Turnstile checkbox clicked by mouse position.")
+    else:
+        try:
+            logging.debug("Try to find the Cloudflare verify checkbox...")
+            await asyncio.sleep(5)
+            for _ in range(num_tabs):
+                await tab.send(cdp_input.dispatch_key_event(
+                    type_="keyDown", key="Tab", code="Tab",
+                    windows_virtual_key_code=9, native_virtual_key_code=9
+                ))
+                await tab.send(cdp_input.dispatch_key_event(
+                    type_="keyUp", key="Tab", code="Tab",
+                    windows_virtual_key_code=9, native_virtual_key_code=9
+                ))
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(1)
+            await tab.send(cdp_input.dispatch_key_event(
+                type_="keyDown", key=" ", code="Space",
+                windows_virtual_key_code=32, native_virtual_key_code=32
+            ))
+            await tab.send(cdp_input.dispatch_key_event(
+                type_="keyUp", key=" ", code="Space",
+                windows_virtual_key_code=32, native_virtual_key_code=32
+            ))
+            logging.debug(f"Cloudflare verify checkbox clicked after {num_tabs} tabs!")
+        except Exception:
+            logging.debug("Cloudflare verify checkbox not found on the page.")
 
     # Try to find and click the "Verify you are human" button
     try:
@@ -706,15 +740,21 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
         await tab.get(req.url)
 
         turnstile_challenge_found = False
-        for selector in TURNSTILE_SELECTORS:
-            try:
-                el = await tab.query_selector(selector)
-                if el:
-                    turnstile_challenge_found = True
-                    logging.info("Turnstile challenge detected. Selector found: " + selector)
-                    break
-            except Exception:
-                continue
+        # The widget script loads asynchronously; poll briefly instead of
+        # checking once right after navigation.
+        deadline = time.time() + 10
+        while time.time() < deadline and not turnstile_challenge_found:
+            for selector in TURNSTILE_SELECTORS:
+                try:
+                    el = await tab.query_selector(selector)
+                    if el:
+                        turnstile_challenge_found = True
+                        logging.info("Turnstile challenge detected. Selector found: " + selector)
+                        break
+                except Exception:
+                    continue
+            if not turnstile_challenge_found:
+                await asyncio.sleep(0.5)
 
         if turnstile_challenge_found:
             turnstile_token = await _get_turnstile_token_async(tab=tab, tabs=req.tabs_till_verify)
