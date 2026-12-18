@@ -25,6 +25,17 @@ RUN apt-get update \
        else \
          apt-get install -y --no-install-recommends chromium chromium-common; \
        fi \
+    # gnupg was only needed to trust the Chrome repo at build time.
+    && apt-get purge -y --auto-remove gnupg \
+    # Drop what challenge solving never uses: non-English locale packs,
+    # the DRM module, the optimization-guide model and the GTK icon
+    # theme (~130 MB together).
+    && if [ -d /opt/google/chrome ]; then \
+         find /opt/google/chrome/locales -name '*.pak' ! -name 'en-US.pak' -delete \
+         && rm -rf /opt/google/chrome/WidevineCdm \
+         && rm -f /opt/google/chrome/liboptimization_guide_internal.so; \
+       fi \
+    && rm -rf /usr/share/icons/Adwaita \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin flaresolverr \
     # Create config dir
@@ -33,7 +44,11 @@ RUN apt-get update \
 
 # Install Python dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && pip check
+RUN pip install --no-cache-dir -r requirements.txt && pip check \
+    # pip is a build-time tool only; drop it from the runtime image.
+    && rm -rf /usr/local/lib/python3.13/site-packages/pip \
+              /usr/local/lib/python3.13/site-packages/pip-*.dist-info \
+              /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.13
 
 USER flaresolverr
 

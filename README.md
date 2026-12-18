@@ -74,6 +74,34 @@ AIOStreams can reach Bypassarr at `http://bypassarr:8191` wherever it configures
 - **Observability** - the `/stats` dashboard (`?format=json` for JSON) and a Prometheus endpoint on `8192` when `PROMETHEUS_ENABLED=true`.
 - **Multi-arch** - Google Chrome on amd64, Debian Chromium on arm64.
 
+## Footprint
+
+Image sizes measured 2026-12-17 from local amd64 images (`docker image ls`). They move with the Chrome release baked in, so treat them as a snapshot, not a guarantee.
+
+| Solver | Image size | What it runs |
+| --- | --- | --- |
+| Bypassarr (this checkout) | 1.20 GB | Google Chrome + nodriver, Python 3.13 |
+| FlareSolverr | 1.07 GB | Debian Chromium + Selenium, Python 3.11 |
+| Reclassified | 1.18 GB | Google Chrome + nodriver, Python 3.13 |
+| Byparr | 3.62 GB | patched Firefox + Playwright, Python 3.14 |
+| ObscuraSolverr | 265 MB | one Rust binary, own V8-based engine, no Chrome/Firefox |
+
+Byparr is several times larger because it bundles a patched Firefox plus the Playwright stack. ObscuraSolverr is the smallest because it ships no browser binaries at all - but its own README says it does not yet solve Cloudflare managed challenges (Turnstile interstitials), so small does not mean it works everywhere. Bypassarr drives a real Chrome, which is what the challenge pages are built to run in.
+
+## Local latency
+
+Warm local fixture (a cookie-setting page served on loopback, no Cloudflare challenge), 2026-12-17, one container per solver, 11 requests, median of the last 10 in ms. "Session" reuses one named browser session; "no session" lets the service do whatever it does per request.
+
+| Solver | No session | Reused session |
+| --- | --- | --- |
+| Bypassarr | 439 | 46 |
+| FlareSolverr | 1021 | 122 |
+| Byparr | 2248 | 2215 |
+| Reclassified | fails on the 2nd request | 48 |
+| ObscuraSolverr | 12 | session create fails (HTTP 502) |
+
+An older Bypassarr build from before the same-host fix failed on the 2nd request exactly like Reclassified. These are local fixture numbers, not live-solve numbers: on a real challenge the Cloudflare wait dominates, which is why the live table above is much closer between solvers. ObscuraSolverr's 12 ms is real but it does not solve managed challenges.
+
 ## API
 
 ```bash
