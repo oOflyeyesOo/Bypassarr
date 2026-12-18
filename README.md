@@ -120,6 +120,7 @@ The response is FlareSolverr's JSON: `status`, `message` and a `solution` with t
 | `LOG_LEVEL` / `LOG_FILE` / `LOG_HTML` | `info` / none / `false` | Log verbosity, optional log file, dump challenge HTML. |
 | `HEADLESS` / `DISABLE_MEDIA` | `true` / `false` | Run Chrome headless; skip images and media. |
 | `COOKIE_CACHE_TTL` | `1800` | Seconds `cf_clearance` is reused per origin for eligible anonymous cookie-only reads. |
+| `TURNSTILE_CACHE_TTL` | `240` | Seconds a solved Turnstile token is reused for the same sitekey and origin; `0` disables. Tokens are single-use, so a cached one only helps callers that have not consumed it yet. |
 | `MAX_CONCURRENT_SOLVES` | ~1 per 3 cores | Cap on simultaneous browser solves; `0` disables the cap. |
 | `SOLVE_WAIT` | `0` | Extra seconds to wait after a challenge clears. |
 | `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | - | Outbound proxy for every request (a per-request `proxy` object overrides it). |

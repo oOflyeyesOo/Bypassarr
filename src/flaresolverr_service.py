@@ -100,6 +100,47 @@ CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
 # can snapshot cache_size and the counters as one consistent view.
 _cache_lock = threading.Lock()
 
+# Turnstile token cache.
+#
+# Best-effort speed-up for repeat Turnstile solves of the same widget.
+# Tokens are short-lived (~5 min) and single-use wherever the site verifies
+# them, so a cached token only helps callers that have not consumed it yet
+# (repeat probes, demo/test keys). Keyed by sitekey and exact origin; TTL via
+# TURNSTILE_CACHE_TTL (default 240 s).
+TURNSTILE_CACHE_TTL = int(os.environ.get('TURNSTILE_CACHE_TTL', '240'))
+_turnstile_tokens = {}  # { (sitekey, origin): (token, expires_at) }
+
+
+def _origin_of(url: str) -> str:
+    try:
+        p = urlparse(url or '')
+        return f'{p.scheme}://{p.netloc}' if p.scheme and p.netloc else (url or '')
+    except Exception:
+        return url or ''
+
+
+def _turnstile_cache_get(sitekey: str, url: str):
+    if not sitekey:
+        return None
+    key = (sitekey, _origin_of(url))
+    with _cache_lock:
+        entry = _turnstile_tokens.get(key)
+        if entry is None:
+            return None
+        token, expires_at = entry
+        if time.time() >= expires_at:
+            _turnstile_tokens.pop(key, None)
+            return None
+        return token
+
+
+def _turnstile_cache_put(sitekey: str, url: str, token: str):
+    if not sitekey or not token:
+        return
+    key = (sitekey, _origin_of(url))
+    with _cache_lock:
+        _turnstile_tokens[key] = (token, time.time() + TURNSTILE_CACHE_TTL)
+
 # Concurrency cap: how many real browser solves may run at once. Excess requests
 # wait (up to their own maxTimeout) for a free slot instead of all launching Chrome
 # and starving each other into timeouts. A solve uses ~3 cores + ~0.5 GB, so the
@@ -704,7 +745,19 @@ async def click_verify_async(tab, num_tabs: int = 1):
     await asyncio.sleep(2)
 
 
-async def _get_turnstile_token_async(tab, tabs: int):
+async def _get_turnstile_token_async(tab, tabs: int, url: str = ''):
+    sitekey = await tab.evaluate(
+        "document.querySelector('.cf-turnstile')?.getAttribute('data-sitekey') || "
+        "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
+    )
+    cached = _turnstile_cache_get(sitekey, url)
+    if cached:
+        logging.debug("Turnstile token served from cache")
+        await tab.evaluate(
+            "document.querySelector(\"input[name='cf-turnstile-response']\").value = %s"
+            % json.dumps(cached))
+        return cached
+
     token_value = await tab.evaluate(
         "document.querySelector(\"input[name='cf-turnstile-response']\")?.value || ''"
     )
@@ -718,6 +771,7 @@ async def _get_turnstile_token_async(tab, tabs: int):
         if token_value and token_value != current_value:
             logging.debug("Turnstile token acquired (%d chars)",
                            len(token_value or ""))
+            _turnstile_cache_put(sitekey, url, token_value)
             return token_value
 
         logging.debug("Failed to extract token, possibly click failed")
@@ -746,9 +800,14 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
                 "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
             )
             if sitekey:
-                logging.info("Attempting API-based Turnstile solve with sitekey: %s", sitekey)
-                token = await solver.solve_turnstile(sitekey, req.url)
+                token = _turnstile_cache_get(sitekey, req.url)
                 if token:
+                    logging.debug("Turnstile token served from cache")
+                else:
+                    logging.info("Attempting API-based Turnstile solve with sitekey: %s", sitekey)
+                    token = await solver.solve_turnstile(sitekey, req.url)
+                if token:
+                    _turnstile_cache_put(sitekey, req.url, token)
                     # Inject the token
                     await tab.evaluate(
                         f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
@@ -786,7 +845,7 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
                 await asyncio.sleep(0.5)
 
         if turnstile_challenge_found:
-            turnstile_token = await _get_turnstile_token_async(tab=tab, tabs=req.tabs_till_verify)
+            turnstile_token = await _get_turnstile_token_async(tab=tab, tabs=req.tabs_till_verify, url=req.url)
         else:
             logging.debug('Turnstile challenge not found')
 
@@ -984,8 +1043,13 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
                     )
                     if sitekey:
-                        token = await solver.solve_turnstile(sitekey, req.url)
+                        token = _turnstile_cache_get(sitekey, req.url)
                         if token:
+                            logging.debug("Turnstile token served from cache")
+                        else:
+                            token = await solver.solve_turnstile(sitekey, req.url)
+                        if token:
+                            _turnstile_cache_put(sitekey, req.url, token)
                             await tab.evaluate(
                                 f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
                             )
