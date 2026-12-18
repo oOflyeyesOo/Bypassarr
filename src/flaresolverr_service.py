@@ -488,6 +488,107 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
     return res
 
 
+# No-browser probe (opt-in via HTTP_PROBE_FIRST).
+#
+# A plain HTTP GET costs a fraction of a Chrome launch.  When it already
+# returns the final page and nothing looks like a Cloudflare challenge, the
+# browser would only re-fetch the same HTML.  Anything doubtful - a challenge
+# marker, an error status, a request carrying identity or asking for a
+# screenshot/session/wait - falls through to the real browser.
+HTTP_PROBE_FIRST = os.environ.get('HTTP_PROBE_FIRST', 'false').lower() == 'true'
+HTTP_PROBE_TIMEOUT = int(os.environ.get('HTTP_PROBE_TIMEOUT', '10'))
+
+_PROBE_CHALLENGE_MARKERS = (
+    'just a moment',
+    'challenge-platform',
+    'cf-challenge',
+    '_cf_chl_opt',
+    'checking your browser',
+    'attention required',
+    'cf-error-details',
+)
+
+
+def _probe_allowed(req: V1RequestBase) -> bool:
+    return not (req.session or req.proxy or req.cookies or req.headers
+                or req.userAgent or req.returnOnlyCookies or req.returnScreenshot
+                or req.waitInSeconds or req.tabs_till_verify is not None)
+
+
+def _looks_like_challenge(status: int, body: str, headers: dict) -> bool:
+    if 'challenge' in str(headers.get('cf-mitigated', '')).lower():
+        return True
+    lower = (body or '')[:200000].lower()
+    if any(marker in lower for marker in _PROBE_CHALLENGE_MARKERS):
+        return True
+    if 'cloudflare' in str(headers.get('server', '')).lower() and status in (403, 429, 503):
+        return True
+    return status >= 400
+
+
+def _probe_without_browser(req: V1RequestBase):
+    """Return a full V1 response if a plain HTTP GET already has the page, else None."""
+    try:
+        import http.cookies
+        import urllib.request
+
+        parsed = urlparse(req.url)
+        if parsed.scheme not in ('http', 'https'):
+            return None
+        probe_headers = {
+            'User-Agent': utils.get_user_agent(),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': os.environ.get('LANG', 'en-US,en;q=0.9').split('.')[0].replace('_', '-'),
+        }
+        timeout = min(HTTP_PROBE_TIMEOUT, max(1.0, int(req.maxTimeout or 60000) / 1000))
+        with urllib.request.urlopen(
+                urllib.request.Request(req.url, headers=probe_headers), timeout=timeout) as resp:
+            status = resp.status
+            charset = resp.headers.get_content_charset() or 'utf-8'
+            body = resp.read().decode(charset, 'replace')
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            final_url = resp.geturl()
+            raw_set_cookies = resp.headers.get_all('Set-Cookie') or []
+        if not body or _looks_like_challenge(status, body, resp_headers):
+            return None
+
+        cookies = []
+        for raw_cookie in raw_set_cookies:
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                continue
+            for name, morsel in jar.items():
+                cookies.append({
+                    'name': name,
+                    'value': morsel.value,
+                    'domain': morsel['domain'] or parsed.hostname or '',
+                    'path': morsel['path'] or '/',
+                    'expires': -1,
+                    'httpOnly': False,
+                    'secure': bool(morsel['secure']),
+                    'sameSite': 'None',
+                })
+
+        logging.debug('HTTP probe answered without a browser')
+        result = ChallengeResolutionResultT({})
+        result.url = final_url
+        result.status = status
+        result.headers = [f'{k}: {v}' for k, v in resp_headers.items()]
+        result.response = body
+        result.cookies = cookies
+        result.userAgent = probe_headers['User-Agent']
+        res = V1ResponseBase({})
+        res.status = STATUS_OK
+        res.message = 'Challenge not detected! (no browser needed)'
+        res.solution = result
+        return res
+    except Exception as e:
+        logging.debug('HTTP probe fell through to the browser: %s', type(e).__name__)
+        return None
+
+
 def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     # do some validations
     if req.url is None:
@@ -517,6 +618,13 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
             challenge_res.userAgent = cached['user_agent']
             res.solution = challenge_res
             return res
+
+    # Cheap no-browser probe (opt-in): if a plain HTTP GET already returns the
+    # final page with no Cloudflare challenge, skip the browser entirely.
+    if HTTP_PROBE_FIRST and _probe_allowed(req):
+        probed = _probe_without_browser(req)
+        if probed is not None:
+            return probed
 
     challenge_res = _resolve_challenge(req, 'GET')
     res = V1ResponseBase({})

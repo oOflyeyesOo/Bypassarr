@@ -123,6 +123,7 @@ The response is FlareSolverr's JSON: `status`, `message` and a `solution` with t
 | `TURNSTILE_CACHE_TTL` | `240` | Seconds a solved Turnstile token is reused for the same sitekey and origin; `0` disables. Tokens are single-use, so a cached one only helps callers that have not consumed it yet. |
 | `MAX_CONCURRENT_SOLVES` | ~1 per 3 cores | Cap on simultaneous browser solves; `0` disables the cap. |
 | `SOLVE_WAIT` | `0` | Extra seconds to wait after a challenge clears. |
+| `HTTP_PROBE_FIRST` / `HTTP_PROBE_TIMEOUT` | `false` / `10` | Try a plain HTTP GET first and skip the browser when the page has no Cloudflare challenge. Faster for static pages; the response is not JavaScript-rendered, and requests with a session, proxy, cookies, headers, wait, screenshot, `tabs_till_verify` or cookie-only mode always use the browser. |
 | `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | - | Outbound proxy for every request (a per-request `proxy` object overrides it). |
 | `CAPTCHA_SOLVER` / `CAPTCHA_API_KEY` | `none` / - | `capsolver` or `twocaptcha` when a challenge needs one. |
 | `PROMETHEUS_ENABLED` / `PROMETHEUS_PORT` | `false` / `8192` | Prometheus metrics endpoint. |
