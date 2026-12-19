@@ -414,8 +414,66 @@ class _RecordingLock(object):
         return False
 
 
+class CookieCacheExpiryTest(unittest.TestCase):
+    # Expiry uses monotonic time; wall-clock jumps must not invalidate entries.
+
+    def setUp(self):
+        self._saved_cache = dict(svc.cookie_cache)
+        svc.cookie_cache.clear()
+        self._saved_ttl = svc.CACHE_TTL
+        svc.CACHE_TTL = 10
+
+    def tearDown(self):
+        svc.cookie_cache.clear()
+        svc.cookie_cache.update(self._saved_cache)
+        svc.CACHE_TTL = self._saved_ttl
+
+    def seed(self, t=1000.0):
+        with mock.patch.object(svc.time, 'monotonic', return_value=t):
+            svc._cache_cookies(URL, CACHED_COOKIES, 'CachedUA/1.0')
+
+    def test_before_expiry_served(self):
+        self.seed(t=1000.0)
+        with mock.patch.object(svc.time, 'monotonic', return_value=1009.9):
+            entry = svc._get_cached_cookies(URL)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry['cookies'][0]['value'], 'CACHED_VALUE')
+
+    def test_exactly_at_expiry_not_served_and_deleted(self):
+        self.seed(t=1000.0)
+        with mock.patch.object(svc.time, 'monotonic', return_value=1010.0):
+            entry = svc._get_cached_cookies(URL)
+        self.assertIsNone(entry)
+        self.assertNotIn(ORIGIN, svc.cookie_cache)
+
+    def test_after_expiry_not_served_and_deleted(self):
+        self.seed(t=1000.0)
+        with mock.patch.object(svc.time, 'monotonic', return_value=1011.0):
+            entry = svc._get_cached_cookies(URL)
+        self.assertIsNone(entry)
+        self.assertNotIn(ORIGIN, svc.cookie_cache)
+
+    def test_zero_ttl_expires_immediately(self):
+        svc.CACHE_TTL = 0
+        self.seed(t=1000.0)
+        with mock.patch.object(svc.time, 'monotonic', return_value=1000.0):
+            entry = svc._get_cached_cookies(URL)
+        self.assertIsNone(entry)
+        self.assertNotIn(ORIGIN, svc.cookie_cache)
+
+    def test_wall_clock_jump_does_not_invalidate(self):
+        self.seed(t=1000.0)
+        # Wall clock jumps far forward; monotonic stays within TTL.
+        with mock.patch.object(svc.time, 'time', return_value=9999999999.0), \
+                mock.patch.object(svc.time, 'monotonic', return_value=1005.0):
+            entry = svc._get_cached_cookies(URL)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry['cookies'][0]['value'], 'CACHED_VALUE')
+        self.assertIn(ORIGIN, svc.cookie_cache)
+
+
 class StatsLockTest(unittest.TestCase):
-    """Stats and the cache must share exactly one lock."""
+    # Stats and the cache must share exactly one lock.
 
     def setUp(self):
         self._saved_cache = dict(svc.cookie_cache)

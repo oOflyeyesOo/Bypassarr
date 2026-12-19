@@ -9,3 +9,8 @@ Bypassarr's solver is imported from the Reclassified nodriver fork of FlareSolve
 
 The MIT license and all upstream copyright notices are kept in [LICENSE](../LICENSE).
 Upstream release notes are in [UPSTREAM-CHANGELOG.md](UPSTREAM-CHANGELOG.md).
+
+## Validation
+
+Bypassarr keeps the FlareSolverr-compatible API shape while adding local fixes and hardening. The offline test inventory and run commands are documented in [TESTING.md](TESTING.md). Benchmark observations and reproduction commands are documented in [../README.md](../README.md#benchmarks).
+

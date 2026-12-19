@@ -14,12 +14,9 @@ def error_plugin(callback):
         try:
             actual_response = callback(*args, **kwargs)
         except Exception as e:
-            # The response keeps the raw message (FlareSolverr contract);
-            # only the log line is scrubbed of URLs and inline secrets.
-            logging.error("%s", log_redact.redact_text(str(e)))
-            actual_response = {
-                "error": str(e)
-            }
+            message = log_redact.redact_text(str(e))
+            logging.error("%s", message)
+            actual_response = {"error": message}
             response.status = 500
         return actual_response
 

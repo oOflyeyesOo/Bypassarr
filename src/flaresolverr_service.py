@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -13,6 +14,7 @@ from datetime import timedelta
 from html import escape
 from urllib.parse import unquote, quote, urlparse
 
+import nodriver.cdp.dom as cdp_dom
 import nodriver.cdp.input_ as cdp_input
 import nodriver.cdp.network as cdp_network
 import nodriver.cdp.page as cdp_page
@@ -53,6 +55,8 @@ CHALLENGE_SELECTORS = [
     '#challenge-stage', '#challenge-body-text', 'div.cf-browser-verification',
     # Turnstile iframe
     'iframe[src*="challenges.cloudflare.com"]',
+    # Turnstile widget container (the div.cf-turnstile wrapper)
+    '.cf-turnstile',
     # Custom CloudFlare for EbookParadijs, Film-Paleis, MuziekFabriek and Puur-Hollands
     'td.info #js_info',
     # Fairlane / pararius.com
@@ -128,7 +132,7 @@ def _turnstile_cache_get(sitekey: str, url: str):
         if entry is None:
             return None
         token, expires_at = entry
-        if time.time() >= expires_at:
+        if time.monotonic() >= expires_at:
             _turnstile_tokens.pop(key, None)
             return None
         return token
@@ -139,7 +143,7 @@ def _turnstile_cache_put(sitekey: str, url: str, token: str):
         return
     key = (sitekey, _origin_of(url))
     with _cache_lock:
-        _turnstile_tokens[key] = (token, time.time() + TURNSTILE_CACHE_TTL)
+        _turnstile_tokens[key] = (token, time.monotonic() + TURNSTILE_CACHE_TTL)
 
 # Concurrency cap: how many real browser solves may run at once. Excess requests
 # wait (up to their own maxTimeout) for a free slot instead of all launching Chrome
@@ -147,7 +151,27 @@ def _turnstile_cache_put(sitekey: str, url: str, token: str):
 # default is ~1 per 3 cores (min 1). Override with MAX_CONCURRENT_SOLVES; 0 disables
 # the cap (legacy unbounded behaviour). Cache hits never consume a slot.
 _cpu = os.cpu_count() or 3
-MAX_CONCURRENT_SOLVES = int(os.environ.get('MAX_CONCURRENT_SOLVES', str(max(1, _cpu // 3))))
+
+
+def _max_concurrent_solves() -> int:
+    """Parse MAX_CONCURRENT_SOLVES; invalid values warn and fall back.
+
+    Mirrors sessions._session_max_memory_mb(): a non-numeric value never
+    aborts startup, it warns and uses the default. 0 (or a negative,
+    clamped to 0) disables the cap.
+    """
+    raw = os.environ.get('MAX_CONCURRENT_SOLVES')
+    if raw is None:
+        return max(1, _cpu // 3)
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logging.warning('Invalid MAX_CONCURRENT_SOLVES=%r; using default %d',
+                        raw, max(1, _cpu // 3))
+        return max(1, _cpu // 3)
+
+
+MAX_CONCURRENT_SOLVES = _max_concurrent_solves()
 _solve_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_SOLVES) if MAX_CONCURRENT_SOLVES > 0 else None
 
 # Lightweight in-memory metrics for the /stats dashboard (reset on restart).
@@ -185,7 +209,7 @@ def _extract_failure_reason(message: str) -> str:
     if m and m.group(1) in FAILURE_REASON_LABELS:
         return m.group(1)
     low = (message or '').lower()
-    if 'timeout' in low:
+    if 'timeout' in low or 'timed out' in low:
         return 'timeout'
     if 'banned' in low or 'blocked' in low:
         return 'ip_banned'
@@ -372,7 +396,7 @@ def _get_cached_cookies(url):
         return None
     with _cache_lock:
         entry = cookie_cache.get(origin)
-        if entry and time.time() - entry['timestamp'] < CACHE_TTL:
+        if entry and time.monotonic() - entry['timestamp'] < CACHE_TTL:
             # Deep copy out: callers must not be able to mutate the shared
             # entry, including any nested structure inside a cookie.
             return {
@@ -381,6 +405,8 @@ def _get_cached_cookies(url):
                 'timestamp': entry.get('timestamp'),
                 'host': entry.get('host') or host,
             }
+        if entry is not None:
+            cookie_cache.pop(origin, None)
     return None
 
 
@@ -399,9 +425,46 @@ def _cache_cookies(url, cookies, user_agent):
             # not be able to mutate a stored entry after the fact.
             'cookies': copy.deepcopy(scoped),
             'user_agent': user_agent,
-            'timestamp': time.time(),
+            'timestamp': time.monotonic(),
             'host': host,
         }
+
+
+# Per-origin solve locks.
+#
+# Concurrent requests for one origin queue here instead of each launching a
+# browser; a request that waited re-checks the cookie cache before solving.
+# The MAX_CONCURRENT_SOLVES semaphore still bounds solves across origins.
+_origin_locks = {}  # origin -> [lock, participants]
+_origin_locks_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _origin_solve_lock(url, timeout):
+    """Hold the origin's solve lock, or yield unlocked once the budget is spent."""
+    origin, _ = _origin_and_host(url)
+    if origin is None:
+        yield
+        return
+    with _origin_locks_guard:
+        entry = _origin_locks.setdefault(origin, [threading.Lock(), 0])
+        # Count holders *and* waiters, so the entry is only dropped when the
+        # last participant leaves.  Deleting on unlock alone would race a
+        # waiter that already holds the old lock object.
+        entry[1] += 1
+    lock = entry[0]
+    acquired = lock.acquire(timeout=max(0.0, timeout))
+    if not acquired:
+        logging.debug('Origin solve lock still busy after %ss; proceeding unlocked', timeout)
+    try:
+        yield
+    finally:
+        if acquired:
+            lock.release()
+        with _origin_locks_guard:
+            entry[1] -= 1
+            if entry[1] == 0 and _origin_locks.get(origin) is entry:
+                del _origin_locks[origin]
 
 
 def test_browser_installation():
@@ -410,7 +473,7 @@ def test_browser_installation():
 
     chrome_exe_path = utils.get_chrome_exe_path()
     if chrome_exe_path is None:
-        logging.warning("Chrome / Chromium path not detected, nodriver will attempt auto-detection.")
+        logging.warning("Chrome / Chromium path not detected, the browser engine will attempt auto-detection.")
     else:
         logging.info("Chrome / Chromium path: " + chrome_exe_path)
 
@@ -445,8 +508,8 @@ def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
         res = V1ResponseBase({})
         res.__error_500__ = True
         res.status = STATUS_ERROR
-        res.message = "Error: " + str(e)
-        logging.error("%s", log_redact.redact_text(res.message))
+        res.message = log_redact.redact_text("Error: " + str(e))
+        logging.error("%s", res.message)
 
     res.startTimestamp = start_ts
     res.endTimestamp = int(time.time() * 1000)
@@ -589,10 +652,78 @@ def _probe_without_browser(req: V1RequestBase):
         return None
 
 
+def _cached_cookie_response(req: V1RequestBase):
+    """A V1 response served from the cookie cache, or None if nothing may be."""
+    if not _cache_read_allowed(req):
+        return None
+    cached = _get_cached_cookies(req.url)
+    if not cached:
+        return None
+    logging.info("Returning cached cookies for %s",
+                 _origin_and_host(req.url)[0] or '')
+    res = V1ResponseBase({})
+    res.status = STATUS_OK
+    res.message = "Challenge not detected! (cached)"
+    challenge_res = ChallengeResolutionResultT({})
+    challenge_res.url = req.url
+    challenge_res.status = 200
+    challenge_res.cookies = cached['cookies']
+    challenge_res.userAgent = cached['user_agent']
+    res.solution = challenge_res
+    return res
+
+
+_NAVIGABLE_SCHEMES = ('http', 'https')
+_PROXY_SCHEMES = ('http', 'https', 'socks4', 'socks5')
+
+
+def _validated_url_parts(url, *, allowed_schemes, bad_url_message):
+    if not isinstance(url, str):
+        raise Exception(bad_url_message)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise Exception(bad_url_message)
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port  # force port validation
+    except ValueError:
+        raise Exception(bad_url_message)
+    authority = parsed.netloc
+    if not authority or any(ch.isspace() or ch == '\\' for ch in authority):
+        raise Exception(bad_url_message)
+    if parsed.scheme.lower() not in allowed_schemes or not parsed.hostname:
+        raise Exception(bad_url_message)
+    return parsed
+
+
+def _validate_request_url(url):
+    """Only navigate to http(s) URLs that name a host."""
+    _validated_url_parts(
+        url,
+        allowed_schemes=_NAVIGABLE_SCHEMES,
+        bad_url_message="[invalid_url] Only http and https URLs with a host are supported.",
+    )
+
+
+def _validate_proxy(proxy):
+    """Only allow proxy URLs with a scheme Chrome supports."""
+    if not proxy:
+        return
+    proxy_url = proxy.get('url') if isinstance(proxy, dict) else None
+    if not proxy_url:
+        raise Exception("[invalid_proxy] 'proxy.url' is mandatory when 'proxy' is used.")
+    _validated_url_parts(
+        proxy_url,
+        allowed_schemes=_PROXY_SCHEMES,
+        bad_url_message="[invalid_proxy] Only http, https, socks4 and socks5 proxies are supported.",
+    )
+
+
 def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     # do some validations
     if req.url is None:
         raise Exception("Request parameter 'url' is mandatory in 'request.get' command.")
+    _validate_request_url(req.url)
+    _validate_proxy(req.proxy)
     if req.postData is not None:
         raise Exception("Cannot use 'postBody' when sending a GET request.")
     if req.returnRawHtml is not None:
@@ -603,21 +734,9 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     # Cookie cache: only an explicit, identity-free cookie-only GET may be
     # served from it.  A full GET always runs for real - cached cookies must
     # never stand in for the page the caller asked for.
-    if _cache_read_allowed(req):
-        cached = _get_cached_cookies(req.url)
-        if cached:
-            logging.info("Returning cached cookies for %s",
-                         _origin_and_host(req.url)[0] or '')
-            res = V1ResponseBase({})
-            res.status = STATUS_OK
-            res.message = "Challenge not detected! (cached)"
-            challenge_res = ChallengeResolutionResultT({})
-            challenge_res.url = req.url
-            challenge_res.status = 200
-            challenge_res.cookies = cached['cookies']
-            challenge_res.userAgent = cached['user_agent']
-            res.solution = challenge_res
-            return res
+    res = _cached_cookie_response(req)
+    if res is not None:
+        return res
 
     # Cheap no-browser probe (opt-in): if a plain HTTP GET already returns the
     # final page with no Cloudflare challenge, skip the browser entirely.
@@ -626,17 +745,34 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
         if probed is not None:
             return probed
 
-    challenge_res = _resolve_challenge(req, 'GET')
+    # One solve at a time per origin: concurrent requests for the same domain
+    # queue here instead of each launching a browser.  A single monotonic
+    # deadline budgets the lock wait, the solve semaphore and the solve
+    # itself, so the total never exceeds the caller's maxTimeout.
+    timeout = int(req.maxTimeout or 60000) / 1000
+    deadline = time.monotonic() + timeout
+    with _origin_solve_lock(req.url, max(0.0, deadline - time.monotonic())):
+        # The request that held the lock may just have filled the cache.
+        res = _cached_cookie_response(req)
+        if res is not None:
+            return res
+        remaining = deadline - time.monotonic()
+        if remaining <= CHALLENGE_SOLVE_MARGIN + 1:
+            raise Exception("[busy] Request budget exhausted while waiting for an "
+                            "earlier solve for this origin.")
+        req.maxTimeout = int(remaining * 1000)
+        challenge_res = _resolve_challenge(req, 'GET')
+
+        # Populate the cache from anonymous, successful GETs only.
+        if (challenge_res.status == STATUS_OK and challenge_res.result
+                and _cache_write_allowed(req)):
+            _cache_cookies(req.url, challenge_res.result.cookies,
+                           challenge_res.result.userAgent)
+
     res = V1ResponseBase({})
     res.status = challenge_res.status
     res.message = challenge_res.message
     res.solution = challenge_res.result
-
-    # Populate the cache from anonymous, successful GETs only.
-    if (challenge_res.status == STATUS_OK and challenge_res.result
-            and _cache_write_allowed(req)):
-        _cache_cookies(req.url, challenge_res.result.cookies, challenge_res.result.userAgent)
-
     return res
 
 
@@ -644,6 +780,10 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
     # do some validations
     if req.postData is None:
         raise Exception("Request parameter 'postData' is mandatory in 'request.post' command.")
+    if req.url is None:
+        raise Exception("Request parameter 'url' is mandatory in 'request.post' command.")
+    _validate_request_url(req.url)
+    _validate_proxy(req.proxy)
     if req.returnRawHtml is not None:
         logging.warning("Request parameter 'returnRawHtml' was removed in FlareSolverr v2.")
     if req.download is not None:
@@ -652,7 +792,15 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
     # The cookie cache is GET-only.  A POST is state-changing and its
     # response usually carries the caller's own session, so it is never
     # served from the cache and never populates it.
-    challenge_res = _resolve_challenge(req, 'POST')
+    timeout = int(req.maxTimeout or 60000) / 1000
+    deadline = time.monotonic() + timeout
+    with _origin_solve_lock(req.url, max(0.0, deadline - time.monotonic())):
+        remaining = deadline - time.monotonic()
+        if remaining <= CHALLENGE_SOLVE_MARGIN + 1:
+            raise Exception("[busy] Request budget exhausted while waiting for an "
+                            "earlier solve for this origin.")
+        req.maxTimeout = int(remaining * 1000)
+        challenge_res = _resolve_challenge(req, 'POST')
     res = V1ResponseBase({})
     res.status = challenge_res.status
     res.message = challenge_res.message
@@ -664,6 +812,7 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
 def _cmd_sessions_create(req: V1RequestBase) -> V1ResponseBase:
     logging.debug("Creating new session...")
 
+    _validate_proxy(req.proxy)
     session, fresh = SESSIONS_STORAGE.create(session_id=req.session, proxy=req.proxy)
     session_id = session.session_id
 
@@ -706,52 +855,125 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
 
 def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     timeout = int(req.maxTimeout) / 1000
+    # The request budget starts here: the semaphore acquire wait, the
+    # browser startup and the solve itself share one monotonic budget.
+    started = time.monotonic()
 
     # Concurrency cap: wait up to the request's own budget for a free solve slot.
     # This keeps a burst from launching N Chromes at once and starving them all
     # into timeouts; excess requests queue, and only give up if no slot frees in time.
     if _solve_semaphore is not None:
-        if not _solve_semaphore.acquire(timeout=max(1.0, timeout)):
+        elapsed = time.monotonic() - started
+        acquire_timeout = max(0.0, min(timeout, timeout - elapsed))
+        if not _solve_semaphore.acquire(timeout=acquire_timeout):
             raise Exception(
                 '[busy] Solver at capacity (MAX_CONCURRENT_SOLVES=%d); no free slot '
                 'within the request budget. Raise the cap or add CPU if this recurs.'
                 % MAX_CONCURRENT_SOLVES)
-    with _cache_lock:
-        _metrics['active_solves'] += 1
-        if _metrics['active_solves'] > _metrics['peak_concurrent']:
-            _metrics['peak_concurrent'] = _metrics['active_solves']
-
     browser, tab = None, None
     try:
-        if req.session:
-            session_id = req.session
-            ttl = timedelta(minutes=req.session_ttl_minutes) if req.session_ttl_minutes else None
-            session, fresh = SESSIONS_STORAGE.get(session_id, ttl)
+        with _cache_lock:
+            _metrics['active_solves'] += 1
+            if _metrics['active_solves'] > _metrics['peak_concurrent']:
+                _metrics['peak_concurrent'] = _metrics['active_solves']
 
-            if fresh:
-                logging.debug(f"new session created to perform the request (session_id={session_id})")
+        def _remaining_budget():
+            return timeout - (time.monotonic() - started)
+
+        def _require_budget(step: str):
+            remaining = _remaining_budget()
+            if remaining <= 0:
+                raise Exception(f'[busy] Request budget exhausted before {step}.')
+            return remaining
+
+        try:
+            if req.session:
+                session_id = req.session
+                ttl = timedelta(minutes=req.session_ttl_minutes) if req.session_ttl_minutes else None
+                # Lock order: origin lock (outer, held by cmd handlers) -> session lock.
+                # Never acquire origin lock while holding session lock.
+                # Loop closes the gap between get() and lock acquisition so
+                # destroy()/TTL force_new cannot race a solve.
+                while True:
+                    remaining = _require_budget('acquiring session')
+                    liveness_timeout = min(5.0, remaining)
+                    # Storage.get() takes the per-session id lock internally with no timeout.
+                    session, fresh = SESSIONS_STORAGE.get(session_id, ttl, liveness_timeout=liveness_timeout)
+                    remaining = _require_budget('acquiring session lock')
+                    if not session.lock.acquire(timeout=remaining):
+                        raise Exception('[busy] Request budget exhausted while waiting for session lock.')
+                    current = SESSIONS_STORAGE.sessions.get(session_id)
+                    if current is session:
+                        break
+                    session.lock.release()
+                    # Session was replaced between get() and lock; retry.
+                try:
+                    if fresh:
+                        logging.debug(f"new session created to perform the request (session_id={session_id})")
+                    else:
+                        logging.debug(f"existing session is used to perform the request (session_id={session_id}, "
+                                      f"lifetime={str(session.lifetime())}, ttl={str(ttl)})")
+                    browser = session.browser
+                    tab = session.tab
+                    remaining = _require_budget('starting solve')
+                    return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=remaining)
+                finally:
+                    session.lock.release()
             else:
-                logging.debug(f"existing session is used to perform the request (session_id={session_id}, "
-                              f"lifetime={str(session.lifetime())}, ttl={str(ttl)})")
-
-            browser = session.browser
-            tab = session.tab
-        else:
-            browser, tab = utils.run_async(utils.get_browser(req.proxy))
-            logging.debug('New browser instance created to perform the request')
-        return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=timeout)
-    except (asyncio.TimeoutError, TimeoutError):
-        raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.')
-    except Exception as e:
-        raise Exception('Error solving the challenge. ' + str(e).replace('\n', '\\n'))
+                _require_budget('browser startup')
+                browser, tab = utils.run_async(utils.get_browser(req.proxy))
+                logging.debug('New browser instance created to perform the request')
+                remaining = _require_budget('starting solve')
+                return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError):
+            raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.')
+        except Exception as e:
+            raise Exception('Error solving the challenge. ' +
+                            log_redact.redact_text(str(e)).replace('\n', '\\n'))
     finally:
-        if not req.session and browser is not None:
-            utils.run_async(utils.close_browser(browser))
-            logging.debug('A used browser instance has been destroyed')
+        # Release the slot first: a cleanup error below must not leak it.
         with _cache_lock:
             _metrics['active_solves'] -= 1
         if _solve_semaphore is not None:
             _solve_semaphore.release()
+        # Browser cleanup last, in its own try/except: close errors must
+        # not prevent the slot release above.
+        if browser is not None and not req.session:
+            try:
+                utils.run_async(utils.close_browser(browser))
+                logging.debug('A used browser instance has been destroyed')
+            except Exception:
+                logging.debug('A used browser instance could not be closed')
+
+
+async def _turnstile_iframe_box_pierced(tab):
+    """Find the Turnstile iframe through shadow roots via the DOM domain.
+
+    document.querySelector() cannot see into closed shadow roots; a pierced
+    DOM.getDocument can.  Returns (x, y) of the checkbox or None.
+    """
+    try:
+        root = await tab.send(cdp_dom.get_document(depth=-1, pierce=True))
+        stack, iframe_id = [root], None
+        while stack and iframe_id is None:
+            node = stack.pop()
+            if node.node_name == 'IFRAME':
+                attrs = node.attributes or []
+                pairs = dict(zip(attrs[0::2], attrs[1::2]))
+                if 'challenges.cloudflare.com' in (pairs.get('src') or ''):
+                    iframe_id = node.node_id
+                    break
+            stack.extend(node.children or [])
+            for shadow in getattr(node, 'shadow_roots', None) or []:
+                stack.append(shadow)
+        if iframe_id is None:
+            return None
+        box = await tab.send(cdp_dom.get_box_model(node_id=iframe_id))
+        quad = box.content
+        xs, ys = quad[0::2], quad[1::2]
+        return min(xs) + 30, (min(ys) + max(ys)) / 2
+    except Exception:
+        return None
 
 
 async def _click_turnstile_checkbox_async(tab) -> bool:
@@ -780,15 +1002,21 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
             rect = json.loads(raw) if raw else None
             if not rect:
                 await asyncio.sleep(0.5)
-        if not rect:
-            return False
-        # The checkbox sits at the left edge, vertically centered.
-        x = float(rect['x']) + 30 + random.uniform(-2, 2)
-        y = float(rect['y']) + float(rect['h']) / 2 + random.uniform(-1, 1)
+        if rect:
+            # The checkbox sits at the left edge, vertically centered.
+            x = float(rect['x']) + 30 + random.uniform(-2, 2)
+            y = float(rect['y']) + float(rect['h']) / 2 + random.uniform(-1, 1)
+        else:
+            # The iframe may live in a closed shadow root where page JS
+            # cannot see it; walk the pierced DOM tree instead.
+            box = await _turnstile_iframe_box_pierced(tab)
+            if not box:
+                return False
+            x, y = box
         # Prefer a real OS-level click: CDP-dispatched clicks carry
         # iframe-relative screenX/screenY, which Turnstile treats as a bot
         # signal. xdotool sends real X11 events with true screen coordinates.
-        if os.environ.get('DISPLAY') and shutil.which('xdotool'):
+        if rect and os.environ.get('DISPLAY') and shutil.which('xdotool'):
             try:
                 sx = int(float(rect['sx']) + float(rect['dx']) + x)
                 sy = int(float(rect['sy']) + float(rect['dy']) + y)
@@ -799,7 +1027,19 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
                 return True
             except Exception:
                 pass
-        await tab.send(cdp_input.dispatch_mouse_event(type_='mouseMoved', x=x, y=y))
+                # Approach along a quadratic Bezier with a random control point
+        # instead of teleporting the cursor onto the checkbox.
+        start_x = x - random.uniform(40, 90)
+        start_y = y + random.uniform(-25, 25)
+        ctrl_x = (start_x + x) / 2 + random.uniform(-15, 15)
+        ctrl_y = (start_y + y) / 2 + random.uniform(-20, 20)
+        for step in range(1, 7):
+            t = step / 6
+            mx = (1 - t) ** 2 * start_x + 2 * (1 - t) * t * ctrl_x + t * t * x
+            my = (1 - t) ** 2 * start_y + 2 * (1 - t) * t * ctrl_y + t * t * y
+            await tab.send(cdp_input.dispatch_mouse_event(
+                type_='mouseMoved', x=mx, y=my))
+            await asyncio.sleep(0.03)
         await tab.send(cdp_input.dispatch_mouse_event(
             type_='mousePressed', x=x, y=y, button=cdp_input.MouseButton.LEFT, click_count=1))
         await tab.send(cdp_input.dispatch_mouse_event(
@@ -843,7 +1083,7 @@ async def click_verify_async(tab, num_tabs: int = 1):
     # Try to find and click the "Verify you are human" button
     try:
         logging.debug("Try to find the Cloudflare 'Verify you are human' button...")
-        button = await tab.find("Verify you are human", best_match=True)
+        button = await tab.find("Verify you are human", best_match=True, timeout=2)
         if button:
             await button.click()
             logging.debug("The Cloudflare 'Verify you are human' button found and clicked!")
@@ -853,7 +1093,128 @@ async def click_verify_async(tab, num_tabs: int = 1):
     await asyncio.sleep(2)
 
 
-async def _get_turnstile_token_async(tab, tabs: int, url: str = ''):
+async def _read_turnstile_token(tab) -> str:
+    return await tab.evaluate(
+        "document.querySelector(\"input[name='cf-turnstile-response']\")?.value || ''"
+    )
+
+
+async def _submit_turnstile_owner_form_async(tab, deadline_mono=None, max_wait: float = 3.0,
+                                             poll_interval: float = 0.25) -> str:
+    """After token injection, let the widget callback proceed; else submit the owning form.
+
+    Polls briefly (bounded by max_wait and deadline_mono, monotonic) for the page to
+    proceed on its own (URL changed, or the cf-turnstile-response input detached/gone/
+    cleared/consumed). If still stuck, submits only the form that CONTAINS that input
+    (input.form or closest('form')) via requestSubmit() (primary, preserves page submit
+    handlers) or a dispatched bubbling/cancelable submit event (fallback). Never submits
+    an unrelated form; never submits when no owning form exists.
+    Returns: 'proceeded' | 'submitted' | 'no-owner' | 'budget'.
+    """
+    try:
+        initial_url = await tab.evaluate("window.location.href")
+    except Exception:
+        initial_url = ''
+
+    wait_deadline = time.monotonic() + max_wait
+    if deadline_mono is not None:
+        wait_deadline = min(wait_deadline, deadline_mono)
+
+    while True:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            return 'budget'
+        try:
+            state = await tab.evaluate("""(() => {
+                const el = document.querySelector("input[name='cf-turnstile-response']");
+                if (!el) return JSON.stringify({present: false, attached: false, value: ''});
+                return JSON.stringify({present: true, attached: !!el.isConnected, value: el.value || ''});
+            })()""")
+            info = json.loads(state) if state else {}
+        except Exception:
+            # Page/input no longer reachable (navigation/detach) -> proceeded.
+            return 'proceeded'
+
+        try:
+            current_url = await tab.evaluate("window.location.href")
+        except Exception:
+            return 'proceeded'
+
+        if current_url != initial_url:
+            return 'proceeded'
+        if not info.get('present') or not info.get('attached'):
+            return 'proceeded'
+        # Token was injected then cleared/consumed by the page's own handler.
+        if not info.get('value'):
+            return 'proceeded'
+
+        if time.monotonic() >= wait_deadline:
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                return 'budget'
+            break
+        await asyncio.sleep(poll_interval)
+
+    # Still stuck: submit only the owning form.
+    if deadline_mono is not None and time.monotonic() >= deadline_mono:
+        return 'budget'
+    try:
+        result = await tab.evaluate("""(() => {
+            const el = document.querySelector("input[name='cf-turnstile-response']");
+            if (!el) return 'no-input';
+            const form = el.form || (el.closest ? el.closest('form') : null);
+            if (!form) return 'no-owner';
+            try {
+                if (typeof form.requestSubmit === 'function') {
+                    form.requestSubmit();
+                    return 'submitted';
+                }
+            } catch (e) {
+                // validation blocked or other error: fall through to submit event
+            }
+            try {
+                const ev = new Event('submit', {bubbles: true, cancelable: true});
+                const notCanceled = form.dispatchEvent(ev);
+                return notCanceled ? 'submitted-event' : 'submit-canceled';
+            } catch (e2) {
+                return 'submit-failed';
+            }
+        })()""")
+    except Exception:
+        return 'no-owner'
+
+    if result in ('submitted', 'submitted-event', 'submit-canceled'):
+        return 'submitted'
+    if result == 'no-input':
+        return 'proceeded'
+    # no-owner / submit-failed
+    return 'no-owner'
+
+
+def _turnstile_wait_js(wait_ms: int) -> str:
+    """JS promise that resolves as soon as the Turnstile input holds a token.
+
+    Polls the *live* DOM node every 200 ms and resolves with its value, or
+    with '' after wait_ms.  Re-querying matters: widget frameworks (e.g.
+    React demos) can replace the response input node, which would orphan a
+    setter hook or observer attached to the original element.  No page
+    properties are modified.
+    """
+    return """(() => new Promise((resolve) => {
+        const read = () => {
+            const el = document.querySelector("input[name='cf-turnstile-response']");
+            return el ? (el.value || '') : '';
+        };
+        const initial = read();
+        if (initial) return resolve(initial);
+        const timer = setInterval(() => {
+            const v = read();
+            if (v) { clearInterval(timer); resolve(v); }
+        }, 200);
+        setTimeout(() => { clearInterval(timer); resolve(read()); }, %d);
+    }))()""" % wait_ms
+
+
+async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: float = None):
+    """Click the Turnstile checkbox until a token appears or the deadline passes."""
     sitekey = await tab.evaluate(
         "document.querySelector('.cf-turnstile')?.getAttribute('data-sitekey') || "
         "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
@@ -866,21 +1227,43 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = ''):
             % json.dumps(cached))
         return cached
 
-    token_value = await tab.evaluate(
-        "document.querySelector(\"input[name='cf-turnstile-response']\")?.value || ''"
-    )
-    current_value = token_value
+    current_value = await _read_turnstile_token(tab)
+    verify_clicks = 0
 
     while True:
-        await click_verify_async(tab, num_tabs=tabs)
-        token_value = await tab.evaluate(
-            "document.querySelector(\"input[name='cf-turnstile-response']\")?.value || ''"
-        )
+        budget_left = None if deadline is None else deadline - time.time()
+        expired = budget_left is not None and budget_left <= 0
+        if not expired and verify_clicks < 4:
+            verify_clicks += 1
+            try:
+                if budget_left is None:
+                    await click_verify_async(tab, num_tabs=tabs)
+                else:
+                    # Never let one click cycle run past the request budget;
+                    # the outer maxTimeout would cancel us with an opaque
+                    # timeout instead of the classified error below.
+                    await asyncio.wait_for(click_verify_async(tab, num_tabs=tabs),
+                                           timeout=budget_left)
+            except asyncio.TimeoutError:
+                expired = True
+
+        # Wait for the widget to publish a token instead of reading once and
+        # sleeping a fixed second: the promise resolves the moment the
+        # response input changes, bounded by the remaining budget.
+        wait_ms = 5000
+        if deadline is not None:
+            wait_ms = max(100, min(8000, int((deadline - time.time()) * 1000)))
+        token_value = await tab.evaluate(_turnstile_wait_js(wait_ms), await_promise=True)
         if token_value and token_value != current_value:
             logging.debug("Turnstile token acquired (%d chars)",
                            len(token_value or ""))
             _turnstile_cache_put(sitekey, url, token_value)
             return token_value
+
+        if expired:
+            raise Exception(
+                "[turnstile_unsolved] Turnstile checkbox was clicked but no token was "
+                "acquired within the time budget.")
 
         logging.debug("Failed to extract token, possibly click failed")
 
@@ -893,10 +1276,10 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = ''):
             document.body.prepend(el);
             el.focus();
         """)
-        await asyncio.sleep(1)
 
 
-async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
+async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
+                                          deadline: float = None):
     turnstile_token = None
 
     # Try API-based solver first if configured
@@ -916,15 +1299,17 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
                     token = await solver.solve_turnstile(sitekey, req.url)
                 if token:
                     _turnstile_cache_put(sitekey, req.url, token)
-                    # Inject the token
+                    # Inject the token (json-encoded so any quote or
+                    # backslash in it stays inside the JS string literal)
                     await tab.evaluate(
-                        f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
+                        "document.querySelector(\"input[name='cf-turnstile-response']\").value = %s"
+                        % json.dumps(token)
                     )
-                    # Try to submit the form
-                    await tab.evaluate(
-                        "document.querySelector('form')?.submit()"
-                    )
-                    await asyncio.sleep(2)
+                    deadline_mono = None
+                    if deadline is not None:
+                        deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
+                    outcome = await _submit_turnstile_owner_form_async(tab, deadline_mono=deadline_mono)
+                    logging.debug("Turnstile owner form handoff: %s", outcome)
                     return token
         except Exception as e:
             logging.debug("API-based Turnstile solve failed: %s", str(e))
@@ -938,8 +1323,11 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
         turnstile_challenge_found = False
         # The widget script loads asynchronously; poll briefly instead of
         # checking once right after navigation.
-        deadline = time.time() + 10
-        while time.time() < deadline and not turnstile_challenge_found:
+        poll_deadline = time.time() + 10
+        if deadline is not None:
+            # Never poll past the request budget.
+            poll_deadline = min(poll_deadline, deadline)
+        while time.time() < poll_deadline and not turnstile_challenge_found:
             for selector in TURNSTILE_SELECTORS:
                 try:
                     el = await tab.query_selector(selector)
@@ -953,7 +1341,8 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
                 await asyncio.sleep(0.5)
 
         if turnstile_challenge_found:
-            turnstile_token = await _get_turnstile_token_async(tab=tab, tabs=req.tabs_till_verify, url=req.url)
+            turnstile_token = await _get_turnstile_token_async(
+                tab=tab, tabs=req.tabs_till_verify, url=req.url, deadline=deadline)
         else:
             logging.debug('Turnstile challenge not found')
 
@@ -976,6 +1365,34 @@ async def _classify_challenge(tab, page_title) -> str:
     return CHALLENGE_TYPE_JS
 
 
+async def _challenge_selector_match(tab):
+    """First CHALLENGE_SELECTORS entry present in the tab's DOM, or None.
+
+    Non-matching selectors are tolerated: query_selector returns a
+    falsy result (or raises, which is swallowed), so a normal page -
+    without any challenge selector - is never flagged by a selector
+    like '.cf-turnstile' that merely matches nothing.
+    """
+    for selector in CHALLENGE_SELECTORS:
+        try:
+            if await tab.query_selector(selector):
+                return selector
+        except Exception:
+            continue
+    return None
+
+
+async def _challenge_selectors_absent(tab) -> bool:
+    """True when no CHALLENGE_SELECTORS element is present in the DOM."""
+    for selector in CHALLENGE_SELECTORS:
+        try:
+            if await tab.query_selector(selector):
+                return False
+        except Exception:
+            continue
+    return True
+
+
 def _raise_unsolved(challenge_type: str, has_solver: bool):
     """Raise a tagged, human-readable exception describing why a solve timed out.
     The [tag] is parsed back out for the /stats failure breakdown."""
@@ -989,6 +1406,72 @@ def _raise_unsolved(challenge_type: str, has_solver: bool):
         raise Exception("[ddos_guard] DDoS-Guard challenge did not clear within the time budget.")
     raise Exception("[js_timeout] Cloudflare JS challenge did not clear within the time budget "
                     "(commonly IP reputation or a browser-fingerprint mismatch, not necessarily a bug).")
+
+
+async def _challenge_scripts_gone(tab) -> bool:
+    """True when Cloudflare's challenge orchestration script has left the DOM.
+
+    A cleared page drops the orchestrate script; a passive jsd probe script
+    may remain, so it is excluded.  Non-Cloudflare challenge pages simply
+    have none of these scripts.
+    """
+    return await tab.evaluate("""
+        (() => {
+            const bad = [...document.scripts].some(s => {
+                const src = s.src || '';
+                if (src.includes('jsd')) return false;
+                return src.includes('challenge-platform') || src.includes('orchestrate');
+            });
+            return !bad;
+        })()
+    """)
+
+
+async def _page_is_challenge(tab) -> bool:
+    """True when the current document still looks like a Cloudflare interstitial."""
+    try:
+        title = await tab.evaluate("document.title")
+    except Exception:
+        return False
+    if title and title.strip().lower() in [t.lower() for t in CHALLENGE_TITLES]:
+        return True
+    return not await _challenge_scripts_gone(tab)
+
+
+async def _has_cf_clearance(browser, url: str) -> bool:
+    """True when the browser holds a live cf_clearance cookie for ``url``'s host.
+
+    Cloudflare sets cf_clearance before the interstitial DOM fully unwinds,
+    so its presence is an earlier solved signal than selectors disappearing.
+    """
+    try:
+        host = (urlparse(url).hostname or '').lower()
+        if not host:
+            return False
+        now = time.time()
+        for cookie in await browser.cookies.get_all():
+            if (cookie.name or '').lower() != 'cf_clearance' or not cookie.value:
+                continue
+            raw_domain = (cookie.domain or '').lower()
+            # Require an explicit, URL-applicable domain: an empty domain
+            # cannot be attributed to this host.  A leading dot marks a
+            # domain cookie (subdomains included); without it the cookie is
+            # host-only and covers only its exact host.  If CDP strips the
+            # dot, this merely skips the early exit - the normal solve path
+            # still applies.
+            if not raw_domain:
+                continue
+            domain_cookie = raw_domain.startswith('.')
+            domain = raw_domain.lstrip('.')
+            if host != domain and not (domain_cookie and host.endswith('.' + domain)):
+                continue
+            expires = cookie.expires
+            if isinstance(expires, (int, float)) and expires > 0 and expires < now:
+                continue
+            return True
+    except Exception:
+        return False
+    return False
 
 
 async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
@@ -1028,7 +1511,10 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         if req.tabs_till_verify is None:
             await tab.get(req.url)
         else:
-            turnstile_token = await _resolve_turnstile_captcha_async(req, browser, tab)
+            turnstile_token = await _resolve_turnstile_captcha_async(
+                req, browser, tab,
+                deadline=request_start + int(req.maxTimeout or 60000) / 1000
+                - CHALLENGE_SOLVE_MARGIN)
 
     # Set cookies if required
     if req.cookies is not None and len(req.cookies) > 0:
@@ -1080,19 +1566,15 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     for title in CHALLENGE_TITLES:
         if page_title and title.lower() == page_title.lower():
             challenge_found = True
-            logging.info("Challenge detected. Title found: " + page_title)
+            logging.info("Challenge detected. Title found: %s",
+                         log_redact.redact_text(str(page_title)))
             break
     if not challenge_found:
         # Find challenge by selectors
-        for selector in CHALLENGE_SELECTORS:
-            try:
-                el = await tab.query_selector(selector)
-                if el:
-                    challenge_found = True
-                    logging.info("Challenge detected. Selector found: " + selector)
-                    break
-            except Exception:
-                continue
+        found_selector = await _challenge_selector_match(tab)
+        if found_selector is not None:
+            challenge_found = True
+            logging.info("Challenge detected. Selector found: " + found_selector)
 
     attempt = 0
     if challenge_found:
@@ -1105,8 +1587,45 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         # Anchored to the request start (not the loop start) so it always lands
         # before the outer wait_for(maxTimeout), regardless of navigation time.
         deadline = request_start + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
+        last_click_at = 0.0
+        verify_clicks = 0
+        # Snapshot any pre-existing clearance: only a cookie minted during
+        # this solve may serve as the clearance exit signal below.
+        clearance_at_start = await _has_cf_clearance(browser, req.url)
         while True:
             attempt += 1
+
+            # An embedded Turnstile widget keeps its iframe after solving, so
+            # the "selectors gone" test below can never clear it.  A token in
+            # the response input is the actual solved signal - but only once
+            # the interstitial title is gone: a cached or injected token must
+            # not turn an unsolved page into a success.  Checked before the
+            # deadline so a token acquired on the last cycle still counts.
+            if challenge_type == CHALLENGE_TYPE_TURNSTILE:
+                token_value = await _read_turnstile_token(tab)
+                current_title = await tab.evaluate("document.title")
+                title_is_challenge = any(
+                    title.lower() == (current_title or '').lower() for title in CHALLENGE_TITLES)
+                if token_value and not title_is_challenge:
+                    turnstile_token = token_value
+                    logging.info("Turnstile token detected in the page (%d chars)",
+                                 len(token_value))
+                    break
+
+            # A live cf_clearance cookie for this host also means Cloudflare
+            # let us through, even while interstitial DOM remnants linger.
+            # The challenge title must be gone: in a reused session a stale
+            # clearance from an earlier solve must not fake success here.
+            try:
+                current_title = await tab.evaluate("document.title")
+                title_is_challenge = any(
+                    title.lower() == (current_title or '').lower() for title in CHALLENGE_TITLES)
+            except Exception:
+                title_is_challenge = True
+            if not title_is_challenge and not clearance_at_start \
+                    and await _has_cf_clearance(browser, req.url):
+                logging.info("cf_clearance cookie present; challenge cleared")
+                break
 
             # Timed out without clearing -> raise a specific, tagged reason
             if time.time() >= deadline:
@@ -1127,21 +1646,29 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
             if title_changed:
                 # Check if selectors have disappeared
-                selectors_gone = True
-                for selector in CHALLENGE_SELECTORS:
-                    try:
-                        el = await tab.query_selector(selector)
-                        if el:
-                            selectors_gone = False
-                            break
-                    except Exception:
-                        continue
+                selectors_gone = await _challenge_selectors_absent(tab)
 
-                if selectors_gone:
+                if selectors_gone and await _challenge_scripts_gone(tab):
                     break
 
-            # Click verify if stuck
-            await click_verify_async(tab)
+            # Click verify if stuck, but at most once every 8 seconds and at
+            # most 4 times per solve: hammering the checkbox reads as bot
+            # traffic and can reset the challenge.
+            now = time.time()
+            if verify_clicks >= 4:
+                logging.debug("Skipping verify click (click budget spent)")
+            elif now - last_click_at >= 8:
+                last_click_at = now
+                verify_clicks += 1
+                # Never let one click cycle (which can sleep 5s internally)
+                # run past the solve deadline into the outer maxTimeout.
+                try:
+                    await asyncio.wait_for(click_verify_async(tab),
+                                           timeout=max(0.1, deadline - time.time()))
+                except asyncio.TimeoutError:
+                    logging.debug("Verify click cycle cut short by the deadline")
+            else:
+                logging.debug("Skipping verify click (rate limit)")
 
             # Check for Turnstile and try API solve
             if attempt % 3 == 0 and has_solver:
@@ -1159,10 +1686,12 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         if token:
                             _turnstile_cache_put(sitekey, req.url, token)
                             await tab.evaluate(
-                                f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
+                                "document.querySelector(\"input[name='cf-turnstile-response']\").value = %s"
+                                % json.dumps(token)
                             )
-                            await tab.evaluate("document.querySelector('form')?.submit()")
-                            await asyncio.sleep(2)
+                            deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
+                            outcome = await _submit_turnstile_owner_form_async(tab, deadline_mono=deadline_mono)
+                            logging.debug("Turnstile owner form handoff: %s", outcome)
                             turnstile_token = token
                 except Exception:
                     pass
@@ -1175,6 +1704,27 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         if SOLVE_WAIT > 0:
             logging.debug("Post-solve wait: %d seconds", SOLVE_WAIT)
             await asyncio.sleep(SOLVE_WAIT)
+
+        # Re-navigate once after a solve (GET only): the interstitial's own
+        # navigation can leave us on a stale or still-redirecting document,
+        # while the caller wants the real page behind the challenge.  The
+        # clearance cookie is already in the browser, so this load passes
+        # straight through.  POST results are not replayed.
+        if method != 'POST':
+            try:
+                await tab.get(req.url)
+            except Exception as e:
+                logging.debug("Post-solve re-navigation failed (%s); validating current page",
+                              type(e).__name__)
+            # Never report success for a renewed interstitial: the caller
+            # would cache its cookies and trust an unsolved page.
+            if await _page_is_challenge(tab):
+                try:
+                    final_title = await tab.evaluate("document.title")
+                except Exception:
+                    final_title = ''
+                final_type = await _classify_challenge(tab, final_title)
+                _raise_unsolved(final_type, has_solver)
 
         logging.info("Challenge solved! (type=%s)", challenge_type)
         res.message = "Challenge solved!"

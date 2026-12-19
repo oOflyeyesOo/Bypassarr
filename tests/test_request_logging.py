@@ -140,8 +140,9 @@ class ControllerLogTest(unittest.TestCase):
         self.assertNotIn(ERR_SECRET, text)
         self.assertIn('token=***', text)
         self.assertTrue(out.__error_500__)
-        # The caller is told the same error it would get without redaction.
-        self.assertIn(ERR_SECRET, out.message)
+        # The caller gets the same error shape, but secrets are redacted.
+        self.assertEqual(out.message, 'Error: boom at https://example.com/x?token=***')
+        self.assertNotIn(ERR_SECRET, out.message)
 
     def test_stats_failure_entries_are_scrubbed(self):
         before = len(flaresolverr_service._metrics['recent_failures'])

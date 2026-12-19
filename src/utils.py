@@ -198,7 +198,7 @@ def create_proxy_extension(proxy: dict) -> str:
 
 
 async def get_browser(proxy: dict = None):
-    """Launch a nodriver browser and return (browser, tab)."""
+    """Launch a browser with the active engine and return (browser, tab)."""
     logging.debug('Launching web browser...')
 
     browser_args = [
@@ -207,11 +207,13 @@ async def get_browser(proxy: dict = None):
         '--disable-search-engine-choice-screen',
         '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
-        '--no-zygote',
-        '--ignore-certificate-errors',
-        '--ignore-ssl-errors',
         '--disable-blink-features=AutomationControlled',
     ]
+
+    # '--ignore-certificate-errors' is a TLS-fingerprint tell, but users
+    # behind MITM proxies need it; opt out with IGNORE_CERTIFICATE_ERRORS=false.
+    if os.environ.get('IGNORE_CERTIFICATE_ERRORS', 'true').lower() != 'false':
+        browser_args.append('--ignore-certificate-errors')
 
     IS_ARMARCH = platform.machine().startswith(('arm', 'aarch'))
     if IS_ARMARCH:
@@ -264,9 +266,11 @@ async def get_browser(proxy: dict = None):
 
 
 async def close_browser(browser):
-    """Gracefully close a nodriver browser."""
+    """Gracefully close a browser (stop() is sync on nodriver, async on zendriver)."""
     try:
-        browser.stop()
+        result = browser.stop()
+        if asyncio.iscoroutine(result):
+            await result
     except Exception:
         pass
 
@@ -288,9 +292,8 @@ def get_chrome_exe_path() -> str:
     if os.path.exists(chrome_path):
         CHROME_EXE_PATH = chrome_path
         return CHROME_EXE_PATH
-    # system - use nodriver's built-in detection
-    from nodriver import start
-    # nodriver auto-detects Chrome; try common locations
+    # system - use the engine's built-in detection
+    # nodriver/zendriver auto-detect Chrome; try common locations
     if os.name == 'nt':
         for path in [
             os.path.expandvars(r'%PROGRAMFILES%\Google\Chrome\Application\chrome.exe'),
@@ -306,7 +309,7 @@ def get_chrome_exe_path() -> str:
             if os.path.exists(path):
                 CHROME_EXE_PATH = path
                 return CHROME_EXE_PATH
-    # Let nodriver figure it out - return None so nodriver uses its default
+    # Let the engine figure it out - return None so it uses its default
     CHROME_EXE_PATH = None
     return CHROME_EXE_PATH
 

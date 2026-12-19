@@ -3,6 +3,14 @@
 This is a fork of the original [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr). Fork-specific changes are
 listed under "Fork" below; entries beneath it are the upstream history this fork is based on.
 
+## Unreleased (fork)
+
+* Harden request validation (reject malformed/control-char URLs, require POST `url`, validate proxy before session allocation).
+* Redact secrets/URLs from API error responses and selected logs while preserving FlareSolverr response shape.
+* Bound session solve waits more tightly (budget rechecks, timed session-lock acquire) and contain session destroy close failures.
+* Add offline regression coverage for validation, logging/redaction, Turnstile flow, session lifecycle, cache behavior, and benchmark harnesses (see [TESTING.md](TESTING.md)).
+* Gate image publication on the offline unit test suite.
+
 ## v3.7.0 (fork)
 
 * Add a `GET /stats` dashboard (HTML, or JSON with `?format=json`): request counts, cache hit rate, uptime,
