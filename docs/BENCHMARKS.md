@@ -2,7 +2,30 @@
 
 Point-in-time observations from local Docker builds and public demo pages — not guarantees. Cloudflare behavior, target state, IP reputation, network path, and browser version all affect real-world results.
 
-## Live Scraping Course demos (2026-12-19, local Docker builds)
+## Fresh cross-solver Docker suite (2026-12-19)
+
+One fresh container per solver/demo (`pwsh bench/run-local.ps1 -All -Challenges`). Every solver passed both Scraping Course demos (HTTP 200, expected content marker present, no challenge interstitial). Recorded in [bench/results/challenges/2026-12-19-suite-challenges.jsonl](../bench/results/challenges/2026-12-19-suite-challenges.jsonl).
+
+| Solver (engine) | `/cloudflare-challenge` | `/login/cf-antibot` | Result |
+| --- | ---: | ---: | ---: |
+| **Bypassarr** (`nodriver` + Chrome) | **7.9 s** | **7.0 s** | 2/2 PASS |
+| Reclassified (`nodriver` + Chrome) | 11.7 s | 11.8 s | 2/2 PASS |
+| Byparr (Camoufox / Firefox) | 12.3 s | 8.8 s | 2/2 PASS |
+| FlareSolverr (Selenium + Chromium) | 12.2 s | 12.2 s | 2/2 PASS |
+
+## Headed raw browser engines (2026-12-19, `--headed --repeat 2`)
+
+Testing raw engines in headed mode (`bench/stack_bench.py --headed --repeat 2`) fixed a `headless=True` handicap in earlier runs (where even raw `nodriver` scored `0/10`). Note that `patchright` also switched to `channel="chrome"` and `camoufox` (now aliased to `camoucat`) ran with `humanize=True`. Recorded in [bench/results/stacks/2026-12-19-headed-browsers.jsonl](../bench/results/stacks/2026-12-19-headed-browsers.jsonl).
+
+| Engine (`--headed`) | Earlier `headless=True` | Fresh `--headed` | Pass times | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `patchright` (`channel="chrome"`) | 0/2 PASS | **4/4 PASS** | 5.0–5.9 s | Passed both demos on both runs |
+| `nodriver` | 0/10 PASS | **3/4 PASS** | 4.7–5.7 s | 1 `INCONCLUSIVE` on `/cloudflare-challenge` run 1 |
+| `zendriver` | 4/10 PASS | **2/4 PASS** | 5.3–5.5 s | 2 `INCONCLUSIVE` on `/cloudflare-challenge` |
+| `camoufox` (`camoucat`) | 1/2 PASS | **2/4 PASS** | 8.2–17.1 s | Both run-2 attempts hit `exception Error` |
+| `scrapling (stealth)` | *(not recorded)* | SKIPPED | — | Missing optional fetcher dependency |
+
+## Live Scraping Course demos (2026-12-19, earlier local Docker builds)
 
 Sanitized aggregate from 15 records across successive local builds (not a single build). Pass times cover passing checks only.
 
@@ -33,6 +56,20 @@ Warm loopback cookie-setting page, 2026-12-17, one container per solver, 11 requ
 | Byparr | 2248 ms | 2215 ms |
 | Reclassified | fails on 2nd request | 48 ms |
 | ObscuraSolverr | 12 ms | session create fails (HTTP 502) |
+
+## Browserless HTTP clients (2026-12-19, `--repeat 3`)
+
+Real-world proof of why Bypassarr bundles Chrome instead of a TLS-only client. Every browserless stack hit the `Just a moment...` interstitial on both Scraping Course demos (`0/30` total). Recorded in [bench/results/stacks/2026-12-19-http-clients.jsonl](../bench/results/stacks/2026-12-19-http-clients.jsonl).
+
+| Stack | Result | Observed time | Outcome |
+| --- | ---: | ---: | --- |
+| `urllib (plain)` | 0/6 PASS | 51–1272 ms | All `BLOCKED` (`Just a moment...`) |
+| `curl_cffi` (`impersonate="chrome"`) | 0/6 PASS | 96–369 ms | All `BLOCKED` (`Just a moment...`) |
+| `primp` (`impersonate="chrome"`) | 0/6 PASS | 60–138 ms | All `BLOCKED` (`Just a moment...`) |
+| `tls-client` (`chrome_120`) | 0/6 PASS | 56–202 ms | All `BLOCKED` (`Just a moment...`) |
+| `cloudscraper` | 0/6 PASS | 361–534 ms | All `BLOCKED` (`Just a moment...`) |
+
+Browserless TLS impersonation is still useful for **already-open / non-JS pages**: when `HTTP_PROBE_FIRST=true` is enabled and `curl_cffi` is installed, Bypassarr uses `curl_cffi` first (with SSRF redirect validation) and falls back to real Chrome whenever a challenge marker appears.
 
 ## Image footprint (local `amd64`)
 

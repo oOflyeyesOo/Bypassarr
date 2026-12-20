@@ -591,16 +591,67 @@ def _looks_like_challenge(status: int, body: str, headers: dict) -> bool:
     return status >= 400
 
 
+def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float):
+    """Fetch via curl_cffi (Chrome TLS/HTTP2 fingerprint) with SSRF redirect checks."""
+    from curl_cffi import requests as creq
+    from urllib.parse import urljoin
+
+    current = url
+    for _ in range(6):
+        resp = creq.get(
+            current,
+            headers=probe_headers,
+            impersonate='chrome',
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        status = int(resp.status_code)
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        if status in (301, 302, 303, 307, 308):
+            location = resp_headers.get('location')
+            if not location:
+                break
+            next_url = urljoin(current, location)
+            _validate_request_url(next_url)
+            current = next_url
+            continue
+        raw_set_cookies = []
+        if hasattr(resp.headers, 'get_list'):
+            raw_set_cookies = list(resp.headers.get_list('set-cookie') or [])
+        elif resp_headers.get('set-cookie'):
+            raw_set_cookies = [resp_headers['set-cookie']]
+        return status, resp.text, resp_headers, str(resp.url or current), raw_set_cookies
+    raise Exception('Too many redirects during HTTP probe')
+
+
+def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
+    """Fetch via stdlib urllib with SSRF redirect checks."""
+    import urllib.request
+
+    class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req_obj, fp, code, msg, headers, newurl):
+            _validate_request_url(newurl)
+            return super().redirect_request(req_obj, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_SafeRedirect)
+    with opener.open(urllib.request.Request(url, headers=probe_headers), timeout=timeout) as resp:
+        status = resp.status
+        charset = resp.headers.get_content_charset() or 'utf-8'
+        body = resp.read().decode(charset, 'replace')
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        final_url = resp.geturl()
+        raw_set_cookies = resp.headers.get_all('Set-Cookie') or []
+    return status, body, resp_headers, final_url, raw_set_cookies
+
+
 def _probe_without_browser(req: V1RequestBase):
-    """Return a full V1 response if a plain HTTP GET already has the page, else None."""
+    """Return a full V1 response if a fast HTTP GET already has the page, else None.
+
+    Uses curl_cffi (Chrome TLS/HTTP2 impersonation) when installed, falling back
+    to stdlib urllib. Revalidates every redirect target against SSRF rules.
+    """
     try:
         import http.cookies
-        import urllib.request
-
-        class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req_obj, fp, code, msg, headers, newurl):
-                _validate_request_url(newurl)
-                return super().redirect_request(req_obj, fp, code, msg, headers, newurl)
 
         parsed = urlparse(req.url)
         if parsed.scheme not in ('http', 'https'):
@@ -611,15 +662,14 @@ def _probe_without_browser(req: V1RequestBase):
             'Accept-Language': os.environ.get('LANG', 'en-US,en;q=0.9').split('.')[0].replace('_', '-'),
         }
         timeout = min(HTTP_PROBE_TIMEOUT, max(1.0, int(req.maxTimeout or 60000) / 1000))
-        opener = urllib.request.build_opener(_SafeRedirect)
-        with opener.open(
-                urllib.request.Request(req.url, headers=probe_headers), timeout=timeout) as resp:
-            status = resp.status
-            charset = resp.headers.get_content_charset() or 'utf-8'
-            body = resp.read().decode(charset, 'replace')
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            final_url = resp.geturl()
-            raw_set_cookies = resp.headers.get_all('Set-Cookie') or []
+        try:
+            import curl_cffi  # noqa: F401
+        except ImportError:
+            status, body, resp_headers, final_url, raw_set_cookies = _probe_fetch_urllib(
+                req.url, probe_headers, timeout)
+        else:
+            status, body, resp_headers, final_url, raw_set_cookies = _probe_fetch_curl_cffi(
+                req.url, probe_headers, timeout)
         if not body or _looks_like_challenge(status, body, resp_headers):
             return None
 

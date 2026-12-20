@@ -1,0 +1,30 @@
+{"stack": "urllib (plain)", "demo": "cloudflare-challenge", "run": 1, "result": "BLOCKED", "ms": 1272, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "urllib (plain)", "demo": "cf-antibot", "run": 1, "result": "BLOCKED", "ms": 82, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "urllib (plain)", "demo": "cloudflare-challenge", "run": 2, "result": "BLOCKED", "ms": 107, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "urllib (plain)", "demo": "cf-antibot", "run": 2, "result": "BLOCKED", "ms": 81, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "urllib (plain)", "demo": "cloudflare-challenge", "run": 3, "result": "BLOCKED", "ms": 51, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "urllib (plain)", "demo": "cf-antibot", "run": 3, "result": "BLOCKED", "ms": 54, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "curl_cffi", "demo": "cloudflare-challenge", "run": 1, "result": "BLOCKED", "ms": 369, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "curl_cffi", "demo": "cf-antibot", "run": 1, "result": "BLOCKED", "ms": 96, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "curl_cffi", "demo": "cloudflare-challenge", "run": 2, "result": "BLOCKED", "ms": 101, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "curl_cffi", "demo": "cf-antibot", "run": 2, "result": "BLOCKED", "ms": 120, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "curl_cffi", "demo": "cloudflare-challenge", "run": 3, "result": "BLOCKED", "ms": 312, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "curl_cffi", "demo": "cf-antibot", "run": 3, "result": "BLOCKED", "ms": 285, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "primp", "demo": "cloudflare-challenge", "run": 1, "result": "BLOCKED", "ms": 138, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "primp", "demo": "cf-antibot", "run": 1, "result": "BLOCKED", "ms": 88, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "primp", "demo": "cloudflare-challenge", "run": 2, "result": "BLOCKED", "ms": 95, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "primp", "demo": "cf-antibot", "run": 2, "result": "BLOCKED", "ms": 87, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "primp", "demo": "cloudflare-challenge", "run": 3, "result": "BLOCKED", "ms": 94, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "primp", "demo": "cf-antibot", "run": 3, "result": "BLOCKED", "ms": 60, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "tls-client", "demo": "cloudflare-challenge", "run": 1, "result": "BLOCKED", "ms": 202, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "tls-client", "demo": "cf-antibot", "run": 1, "result": "BLOCKED", "ms": 81, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "tls-client", "demo": "cloudflare-challenge", "run": 2, "result": "BLOCKED", "ms": 80, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "tls-client", "demo": "cf-antibot", "run": 2, "result": "BLOCKED", "ms": 56, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "tls-client", "demo": "cloudflare-challenge", "run": 3, "result": "BLOCKED", "ms": 84, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "tls-client", "demo": "cf-antibot", "run": 3, "result": "BLOCKED", "ms": 91, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "cloudscraper", "demo": "cloudflare-challenge", "run": 1, "result": "BLOCKED", "ms": 534, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "cloudscraper", "demo": "cf-antibot", "run": 1, "result": "BLOCKED", "ms": 367, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "cloudscraper", "demo": "cloudflare-challenge", "run": 2, "result": "BLOCKED", "ms": 363, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "cloudscraper", "demo": "cf-antibot", "run": 2, "result": "BLOCKED", "ms": 361, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "cloudscraper", "demo": "cloudflare-challenge", "run": 3, "result": "BLOCKED", "ms": 366, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "cloudscraper", "demo": "cf-antibot", "run": 3, "result": "BLOCKED", "ms": 391, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}

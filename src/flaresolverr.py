@@ -146,7 +146,8 @@ background:#0f1115;color:#e6e8ec}}
 .wrap{{max-width:860px;margin:0 auto;padding:40px 20px}}
 h1{{font-size:20px;margin:0 0 4px;display:flex;align-items:center;gap:10px}}
 .sub{{color:#8b93a1;font-size:13px;margin-bottom:28px}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}}
+.grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}}
+@media(max-width:560px){{.grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
 .card{{background:#171a21;border:1px solid #232733;border-radius:12px;padding:18px}}
 .card .v{{font-size:26px;font-weight:700}}
 .card .l{{color:#8b93a1;font-size:12px;text-transform:uppercase;letter-spacing:.04em;margin-top:4px}}

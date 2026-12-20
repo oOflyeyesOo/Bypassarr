@@ -19,6 +19,7 @@ Sanitized local benchmark records from two harnesses. Single runs are point-in-t
 | `2026-12-18-nodriver-challenges-compare.jsonl` | 12 | 12/12 | Repeat comparison run for `nodriver`. |
 | `2026-12-18-zen-challenges.jsonl` | 12 | 11/12 | Repeat comparison run for Zendriver (deferred experiment). |
 | `2026-12-19-cherrypick-challenges.jsonl` | 15 | 13/15 | Successive local builds; 7/7 on `/cloudflare-challenge`, 6/8 on `/login/cf-antibot`. |
+| `2026-12-19-suite-challenges.jsonl` | 8 | 8/8 | Fresh cross-solver suite (`Bypassarr`, `Reclassified`, `Byparr`, `FlareSolverr`), 1 fresh container per solver/demo. |
 
 ### `stacks/` (`bench/stack_bench.py --json`)
 
@@ -28,6 +29,8 @@ Sanitized local benchmark records from two harnesses. Single runs are point-in-t
 | `2026-12-18-stack-bench-rerun.jsonl` | 8 | 3/8 | `camoufox`, `patchright`, `webkit (playwright)`, `zendriver` |
 | `2026-12-18-stack-bench-webkit.jsonl` | 2 | 0/2 | `webkit (playwright)` |
 | `2026-12-18-lightpanda-fixed.jsonl` | 4 | 0/4 | `lightpanda (docker)` |
+| `2026-12-19-http-clients.jsonl` | 30 | 0/30 | `urllib (plain)`, `curl_cffi`, `primp`, `tls-client`, `cloudscraper` (`--repeat 3`) |
+| `2026-12-19-headed-browsers.jsonl` | 17 | 11/17 | `--headed --repeat 2`: `patchright` (4/4), `nodriver` (3/4), `zendriver` (2/4), `camoufox` (2/4), `scrapling` (SKIPPED) |
 
 ## Schemas
 

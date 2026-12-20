@@ -16,6 +16,27 @@ Under the hood, a single Docker container drives real Chrome directly via `nodri
 - **Proxy & captcha ready.** Works with HTTP/HTTPS/SOCKS proxies (global or per request) and optional CapSolver / 2Captcha keys.
 - **Built-in visibility.** Includes a simple `/stats` dashboard, a `/health` check, and optional Prometheus metrics.
 
+### Extra features beyond stock FlareSolverr
+
+- **Direct CDP automation (`nodriver`):** Drives real Google Chrome on `amd64` and Debian Chromium on `arm64` with no Selenium layer in the solve path.
+- **Per-origin `cf_clearance` cookie cache:** Reuses clearances for eligible anonymous cookie-only reads (`COOKIE_CACHE_TTL`).
+- **Turnstile token cache & widget finder:** Caches solved Turnstile tokens per sitekey/origin (`TURNSTILE_CACHE_TTL`), finds iframes inside closed shadow roots, and clicks via real X11 (`xdotool`) or CDP events.
+- **Optional no-browser HTTP probe (`HTTP_PROBE_FIRST`):** Tries a fast GET first and skips launching Chrome when no Cloudflare challenge is present — automatically using `curl_cffi` Chrome TLS impersonation when installed, or stdlib `urllib` otherwise.
+- **Smart session lifecycle:** Reuses persistent browser sessions with TTL, auto-recreates dead browsers, serializes per-session access cleanly (`weakref` locks), and recycles Linux Chrome subtrees that exceed `SESSION_MAX_MEMORY_MB`.
+- **Per-origin solve locking & bounded concurrency:** Prevents duplicate concurrent solves on the same site and caps parallel browsers with `MAX_CONCURRENT_SOLVES`.
+- **Live `/stats` dashboard & failure breakdown:** Dark-mode web page at `/stats` (plus `/stats?format=json`) showing request counts, cache hit rate, uptime, concurrency, browser versions, and recent failures.
+- **Proxy & captcha solver support:** Global or per-request HTTP/HTTPS/SOCKS proxies, plus optional `capsolver` and `twocaptcha` hooks with bounded timeouts and redacted errors.
+- **SSRF protection & log redaction:** Blocks private, loopback, link-local, and cloud-metadata targets/redirects by default (`ALLOW_PRIVATE_URLS=false`) and masks credentials, cookies, and tokens in logs.
+- **Accurate `User-Agent` detection:** Reads the browser UA directly via CDP `Browser.getVersion` (with `navigator.userAgent` fallback).
+- **Optional Prometheus metrics & tuning:** Exposes `/metrics` (`PROMETHEUS_ENABLED`), media/font blocking (`DISABLE_MEDIA`), post-solve wait (`SOLVE_WAIT`), and TLS strictness (`IGNORE_CERTIFICATE_ERRORS`).
+- **Hardened container defaults:** Non-root runtime, loopback-only Compose binding (`127.0.0.1:8191`), `dumb-init` zombie reaping, and built-in `/health` check.
+
+## Built-in stats dashboard
+
+Open `http://127.0.0.1:8191/stats` to monitor Bypassarr at a glance (or fetch `GET /stats?format=json` from scripts):
+
+![Bypassarr /stats dark-mode dashboard showing request counts, cache hit rate, uptime, concurrency, Chrome/nodriver versions, and failure summary](resources/stats-dashboard.png)
+
 **Jump to:** [Quick start](#quick-start) · [Connect Prowlarr](#connect-prowlarr) · [Connect AIOStreams](#connect-aiostreams) · [Performance](#performance) · [Settings](#settings) · [Safety basics](#safety-basics) · [Troubleshooting](#troubleshooting) · [Reference](#reference)
 
 ## Quick start
@@ -77,16 +98,16 @@ Anywhere AIOStreams asks for a FlareSolverr URL, enter `http://bypassarr:8191` (
 
 ## Performance
 
-In local testing, Bypassarr is roughly **2× faster than FlareSolverr** on fresh requests and **~2.6× faster** with a reused session, while keeping a similar image size to FlareSolverr (`1.19 GB` vs `1.07 GB` — less than a third of Byparr's `3.62 GB`).
+Fresh local Docker tests (2026-12-19, one fresh container per solver/demo): **Bypassarr cleared both Cloudflare demos fastest**, runs **~2× faster than FlareSolverr** on fresh loopback requests and **~2.6× faster** with a reused session, and stays near FlareSolverr's image size (`1.19 GB` vs `1.07 GB` — less than a third of Byparr's `3.62 GB`).
 
-| Solver | Fresh request (warm fixture) | Reused session | Image size (`amd64`) |
-| --- | ---: | ---: | ---: |
-| **Bypassarr** | **439 ms** | **46 ms** | **1.19 GB** |
-| Reclassified | fails on 2nd request | 48 ms | 1.18 GB |
-| FlareSolverr | 1021 ms | 122 ms | 1.07 GB |
-| Byparr | 2248 ms | 2215 ms | 3.62 GB |
+| Solver (engine) | `/cloudflare-challenge` | `/login/cf-antibot` | Fresh (warm fixture) | Reused session | Image size (`amd64`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Bypassarr** (`nodriver` + Chrome) | **7.9 s** | **7.0 s** | **439 ms** | **46 ms** | **1.19 GB** |
+| Reclassified (`nodriver` + Chrome) | 11.7 s | 11.8 s | fails on 2nd request | 48 ms | 1.18 GB |
+| Byparr (Camoufox / Firefox) | 12.3 s | 8.8 s | 2248 ms | 2215 ms | 3.62 GB |
+| FlareSolverr (Selenium + Chromium) | 12.2 s | 12.2 s | 1021 ms | 122 ms | 1.07 GB |
 
-Actual Cloudflare challenge solves typically take **~7–12 s** depending on the site and your network. For full history, cross-solver comparisons, raw logs, and how to reproduce, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+**What about lighter TLS-only clients?** `curl_cffi`, `primp`, `tls-client`, `cloudscraper`, and `urllib` all scored **0/6** against the same Cloudflare demos because TLS impersonation alone cannot run JS/Turnstile challenges — which is why Bypassarr uses real Chrome (and optionally uses `curl_cffi` on `HTTP_PROBE_FIRST` for non-challenge pages). Full results — including fresh headed engine tests (`nodriver`, `zendriver`, `patchright`, `camoufox`) — are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Settings
 

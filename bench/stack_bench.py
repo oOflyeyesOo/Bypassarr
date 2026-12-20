@@ -52,6 +52,7 @@ BLOCK_PATTERNS = [
 ]
 
 TIMEOUT_S = 60
+HEADED = False
 
 # Status of the page's *current* document, from the Navigation Timing API.
 # Browser stacks can outlive the response they navigated to (a challenge
@@ -153,7 +154,7 @@ def fetch_nodriver(url):
     import nodriver
 
     async def go():
-        browser = await nodriver.start(headless=True)
+        browser = await nodriver.start(headless=not HEADED)
         try:
             page = await browser.get(url)
             deadline = time.monotonic() + TIMEOUT_S
@@ -176,7 +177,7 @@ def fetch_zendriver(url):
     import zendriver
 
     async def go():
-        browser = await zendriver.start(headless=True)
+        browser = await zendriver.start(headless=not HEADED)
         try:
             page = await browser.get(url)
             # Like a real solver, give the challenge time to run: keep polling
@@ -214,7 +215,10 @@ def fetch_lightpanda(url):
 def fetch_patchright(url):
     from patchright.sync_api import sync_playwright
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        try:
+            browser = p.chromium.launch(channel="chrome", headless=not HEADED)
+        except Exception:
+            browser = p.chromium.launch(headless=not HEADED)
         try:
             page = browser.new_page()
             response = page.goto(url, wait_until="domcontentloaded", timeout=TIMEOUT_S * 1000)
@@ -230,7 +234,8 @@ def fetch_patchright(url):
 
 def fetch_camoufox(url):
     from camoufox.sync_api import Camoufox
-    with Camoufox(headless=True) as browser:
+    headless_mode = ("virtual" if sys.platform.startswith("linux") else False) if HEADED else True
+    with Camoufox(headless=headless_mode, humanize=True) as browser:
         page = browser.new_page()
         response = page.goto(url, wait_until="domcontentloaded", timeout=TIMEOUT_S * 1000)
         deadline = time.monotonic() + TIMEOUT_S
@@ -247,7 +252,7 @@ def fetch_scrapling(url):
     # wait-for-interstitial loop used for the other browser stacks. Newer
     # Responses carry a status; when the installed version exposes none the
     # status stays unknown and the markers decide the result.
-    page = StealthyFetcher.fetch(url, headless=True, solve_cloudflare=True,
+    page = StealthyFetcher.fetch(url, headless=not HEADED, solve_cloudflare=True,
                                 timeout=TIMEOUT_S * 1000)
     return _attribute_status(page, "status", "status_code"), page.html_content
 
@@ -262,7 +267,7 @@ def fetch_cloudscraper(url):
 def fetch_webkit(url):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        browser = p.webkit.launch(headless=True)
+        browser = p.webkit.launch(headless=not HEADED)
         try:
             page = browser.new_page()
             response = page.goto(url, wait_until="domcontentloaded", timeout=TIMEOUT_S * 1000)
@@ -361,7 +366,10 @@ def main():
     ap.add_argument("--json", dest="json_path", default="", help="append JSONL results")
     ap.add_argument("--only-demo", default="", help="run one demo by name")
     ap.add_argument("--repeat", type=int, default=1, help="run each stack/demo N times")
+    ap.add_argument("--headed", action="store_true", help="launch browser stacks headed (virtual display on Linux)")
     args = ap.parse_args()
+    global HEADED
+    HEADED = bool(args.headed)
 
     demos = [d for d in DEMOS if not args.only_demo or d["name"] == args.only_demo]
     if not demos:

@@ -1,0 +1,17 @@
+{"stack": "nodriver", "demo": "cloudflare-challenge", "run": 1, "result": "INCONCLUSIVE", "ms": 5807, "httpStatus": 200, "detail": "expected marker not found"}
+{"stack": "nodriver", "demo": "cf-antibot", "run": 1, "result": "PASS", "ms": 5739, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "nodriver", "demo": "cloudflare-challenge", "run": 2, "result": "PASS", "ms": 4783, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "nodriver", "demo": "cf-antibot", "run": 2, "result": "PASS", "ms": 4680, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "zendriver", "demo": "cloudflare-challenge", "run": 1, "result": "INCONCLUSIVE", "ms": 5705, "httpStatus": 200, "detail": "expected marker not found"}
+{"stack": "zendriver", "demo": "cf-antibot", "run": 1, "result": "PASS", "ms": 5456, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "zendriver", "demo": "cloudflare-challenge", "run": 2, "result": "INCONCLUSIVE", "ms": 5478, "httpStatus": 200, "detail": "expected marker not found"}
+{"stack": "zendriver", "demo": "cf-antibot", "run": 2, "result": "PASS", "ms": 5302, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "patchright", "demo": "cloudflare-challenge", "run": 1, "result": "PASS", "ms": 5936, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "patchright", "demo": "cf-antibot", "run": 1, "result": "PASS", "ms": 5040, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "patchright", "demo": "cloudflare-challenge", "run": 2, "result": "PASS", "ms": 5077, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "patchright", "demo": "cf-antibot", "run": 2, "result": "PASS", "ms": 5046, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "camoufox", "demo": "cloudflare-challenge", "run": 1, "result": "PASS", "ms": 17130, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "camoufox", "demo": "cf-antibot", "run": 1, "result": "PASS", "ms": 8212, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "camoufox", "demo": "cloudflare-challenge", "run": 2, "result": "ERROR", "ms": 6944, "httpStatus": null, "detail": "exception Error"}
+{"stack": "camoufox", "demo": "cf-antibot", "run": 2, "result": "ERROR", "ms": 8238, "httpStatus": null, "detail": "exception Error"}
+{"stack": "scrapling (stealth)", "demo": null, "run": 0, "result": "SKIPPED", "ms": 0, "httpStatus": null, "detail": "optional dependency not installed"}
