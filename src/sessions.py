@@ -2,6 +2,7 @@ import contextlib
 import logging
 import os
 import threading
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional, Tuple
@@ -61,7 +62,9 @@ class SessionsStorage:
 
     def __init__(self):
         self.sessions = {}
-        self._id_locks = {}
+        # Sessions, holders and waiters keep the lock alive across replacement.
+        # Removing it explicitly on destroy could split waiters across two locks.
+        self._id_locks = weakref.WeakValueDictionary()
         self._id_locks_guard = threading.Lock()
 
     def _id_lock(self, session_id: str) -> threading.RLock:
@@ -110,7 +113,7 @@ class SessionsStorage:
             # A crashed (or bloated) session browser would poison every
             # later request on this session_id; drop and recreate it.
             logging.warning('Session browser is dead or over its memory ceiling; '
-                            'recreating (session_id=%s)', session_id)
+                            'recreating')
             self.destroy(session_id)
 
         effective_proxy = proxy if proxy is not None else previous_proxy
@@ -198,8 +201,7 @@ class SessionsStorage:
             try:
                 utils.run_async(utils.close_browser(session.browser))
             except Exception:
-                logging.warning('Error closing browser during session destroy (session_id=%s)',
-                                session_id, exc_info=True)
+                logging.warning('Error closing browser during session destroy')
             return True
 
     def get(self, session_id: str, ttl: Optional[timedelta] = None,
@@ -208,7 +210,7 @@ class SessionsStorage:
             session, fresh = self._create_locked(session_id, liveness_timeout=liveness_timeout)
 
             if ttl is not None and not fresh and session.lifetime() > ttl:
-                logging.debug(f'session\'s lifetime has expired, so the session is recreated (session_id={session_id})')
+                logging.debug('Session lifetime expired; recreating')
                 session, fresh = self._create_locked(session_id, proxy=session.proxy, force_new=True,
                                                      liveness_timeout=liveness_timeout)
 

@@ -1,12 +1,14 @@
 import asyncio
 import contextlib
 import copy
+import ipaddress
 import json
 import logging
 import os
 import platform
 import random
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -595,6 +597,11 @@ def _probe_without_browser(req: V1RequestBase):
         import http.cookies
         import urllib.request
 
+        class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req_obj, fp, code, msg, headers, newurl):
+                _validate_request_url(newurl)
+                return super().redirect_request(req_obj, fp, code, msg, headers, newurl)
+
         parsed = urlparse(req.url)
         if parsed.scheme not in ('http', 'https'):
             return None
@@ -604,7 +611,8 @@ def _probe_without_browser(req: V1RequestBase):
             'Accept-Language': os.environ.get('LANG', 'en-US,en;q=0.9').split('.')[0].replace('_', '-'),
         }
         timeout = min(HTTP_PROBE_TIMEOUT, max(1.0, int(req.maxTimeout or 60000) / 1000))
-        with urllib.request.urlopen(
+        opener = urllib.request.build_opener(_SafeRedirect)
+        with opener.open(
                 urllib.request.Request(req.url, headers=probe_headers), timeout=timeout) as resp:
             status = resp.status
             charset = resp.headers.get_content_charset() or 'utf-8'
@@ -675,9 +683,51 @@ def _cached_cookie_response(req: V1RequestBase):
 
 _NAVIGABLE_SCHEMES = ('http', 'https')
 _PROXY_SCHEMES = ('http', 'https', 'socks4', 'socks5')
+_LOCAL_HOSTS = {'localhost', 'localhost.localdomain'}
+
+ALLOW_PRIVATE_URLS = os.environ.get('ALLOW_PRIVATE_URLS', 'false').lower() == 'true'
 
 
-def _validated_url_parts(url, *, allowed_schemes, bad_url_message):
+def _is_blocked_ip_address(ip: ipaddress._BaseAddress) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return _is_blocked_ip_address(ip.ipv4_mapped)
+        if ip.sixtofour:
+            return _is_blocked_ip_address(ip.sixtofour)
+    return not ip.is_global
+
+
+def _assert_safe_hostname(hostname: str, label: str) -> None:
+    host = (hostname or '').rstrip('.').lower()
+    if not host:
+        raise Exception(f"[{label}] URL host is missing.")
+    if host in _LOCAL_HOSTS or host.endswith('.localhost'):
+        raise Exception(f"[{label}] Private or local network URLs are not allowed.")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if _is_blocked_ip_address(ip):
+            raise Exception(f"[{label}] Private or local network URLs are not allowed.")
+        return
+
+    try:
+        addrinfo = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise Exception(f"[{label}] Could not resolve URL host.")
+    if not addrinfo:
+        raise Exception(f"[{label}] Could not resolve URL host.")
+    for family, _, _, _, sockaddr in addrinfo:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            continue
+        resolved = ipaddress.ip_address(sockaddr[0])
+        if _is_blocked_ip_address(resolved):
+            raise Exception(f"[{label}] Private or local network URLs are not allowed.")
+
+
+def _validated_url_parts(url, *, allowed_schemes, bad_url_message, label):
     if not isinstance(url, str):
         raise Exception(bad_url_message)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
@@ -692,20 +742,23 @@ def _validated_url_parts(url, *, allowed_schemes, bad_url_message):
         raise Exception(bad_url_message)
     if parsed.scheme.lower() not in allowed_schemes or not parsed.hostname:
         raise Exception(bad_url_message)
+    if not ALLOW_PRIVATE_URLS:
+        _assert_safe_hostname(parsed.hostname, label)
     return parsed
 
 
 def _validate_request_url(url):
-    """Only navigate to http(s) URLs that name a host."""
+    """Only navigate to public http(s) URLs."""
     _validated_url_parts(
         url,
         allowed_schemes=_NAVIGABLE_SCHEMES,
         bad_url_message="[invalid_url] Only http and https URLs with a host are supported.",
+        label='invalid_url',
     )
 
 
 def _validate_proxy(proxy):
-    """Only allow proxy URLs with a scheme Chrome supports."""
+    """Only allow proxy URLs with a supported scheme and safe host."""
     if not proxy:
         return
     proxy_url = proxy.get('url') if isinstance(proxy, dict) else None
@@ -715,6 +768,7 @@ def _validate_proxy(proxy):
         proxy_url,
         allowed_schemes=_PROXY_SCHEMES,
         bad_url_message="[invalid_proxy] Only http, https, socks4 and socks5 proxies are supported.",
+        label='invalid_proxy',
     )
 
 
@@ -909,10 +963,10 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
                     # Session was replaced between get() and lock; retry.
                 try:
                     if fresh:
-                        logging.debug(f"new session created to perform the request (session_id={session_id})")
+                        logging.debug("new session created to perform the request")
                     else:
-                        logging.debug(f"existing session is used to perform the request (session_id={session_id}, "
-                                      f"lifetime={str(session.lifetime())}, ttl={str(ttl)})")
+                        logging.debug("existing session is used to perform the request (lifetime=%s, ttl=%s)",
+                                      str(session.lifetime()), str(ttl))
                     browser = session.browser
                     tab = session.tab
                     remaining = _require_budget('starting solve')
@@ -1295,7 +1349,7 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
                 if token:
                     logging.debug("Turnstile token served from cache")
                 else:
-                    logging.info("Attempting API-based Turnstile solve with sitekey: %s", sitekey)
+                    logging.info("Attempting API-based Turnstile solve")
                     token = await solver.solve_turnstile(sitekey, req.url)
                 if token:
                     _turnstile_cache_put(sitekey, req.url, token)
@@ -1312,7 +1366,7 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
                     logging.debug("Turnstile owner form handoff: %s", outcome)
                     return token
         except Exception as e:
-            logging.debug("API-based Turnstile solve failed: %s", str(e))
+            logging.debug("API-based Turnstile solve failed: %s", type(e).__name__)
 
     # Fall back to click-based solving
     if req.tabs_till_verify is not None:
@@ -1531,7 +1585,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             ]
             await tab.send(cdp_storage.set_cookies(cookie_params))
         except Exception as e:
-            logging.debug("Failed to set cookies: %s", str(e))
+            logging.debug("Failed to set cookies: %s", type(e).__name__)
         # Reload the page
         if method == 'POST':
             await _post_request_async(req, tab)
@@ -1566,8 +1620,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     for title in CHALLENGE_TITLES:
         if page_title and title.lower() == page_title.lower():
             challenge_found = True
-            logging.info("Challenge detected. Title found: %s",
-                         log_redact.redact_text(str(page_title)))
+            logging.info("Challenge detected. Title found")
             break
     if not challenge_found:
         # Find challenge by selectors
@@ -1753,7 +1806,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             for c in all_cookies
         ]
     except Exception as e:
-        logging.debug("Error getting cookies: %s", str(e))
+        logging.debug("Error getting cookies: %s", type(e).__name__)
         challenge_res.cookies = []
 
     challenge_res.userAgent = utils.get_user_agent()
@@ -1772,7 +1825,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         try:
             challenge_res.screenshot = await tab.send(cdp_page.capture_screenshot())
         except Exception as e:
-            logging.debug("Error taking screenshot: %s", str(e))
+            logging.debug("Error taking screenshot: %s", type(e).__name__)
             challenge_res.screenshot = None
 
     res.result = challenge_res

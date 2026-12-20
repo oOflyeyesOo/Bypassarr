@@ -13,6 +13,8 @@ jobs:
       - run: docker compose config --quiet
       - run: docker compose build
       - run: docker compose up -d --no-build --wait --wait-timeout 120
+        env:
+          ALLOW_PRIVATE_URLS: "true"
       - name: Verify non-root runtime and FlareSolverr API
         run: |
           set -euo pipefail

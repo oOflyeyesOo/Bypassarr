@@ -154,5 +154,36 @@ class SessionDestroyWaitsForLockTest(unittest.TestCase):
         self.assertTrue(destroy_result.get('ok'))
 
 
+class SessionLifecycleTest(unittest.TestCase):
+    def test_unused_ids_do_not_retain_locks(self):
+        import gc
+        storage = sessions.SessionsStorage()
+        self.assertFalse(storage.destroy('missing'))
+        gc.collect()
+        self.assertNotIn('missing', storage._id_locks)
+
+    def test_waiter_keeps_same_lock_across_replacement(self):
+        storage = sessions.SessionsStorage()
+        with mock.patch.object(sessions.utils, 'get_browser', new=mock.Mock()), \
+             mock.patch.object(sessions.utils, 'close_browser', new=mock.Mock()), \
+             mock.patch.object(sessions.utils, 'run_async', return_value=(object(), object())):
+            first, _ = storage.create('s1')
+            waiter_lock = storage._id_lock('s1')
+            self.assertIs(first.lock, waiter_lock)
+            del first
+            self.assertTrue(storage.destroy('s1'))
+            replacement, _ = storage.create('s1')
+            self.assertIs(replacement.lock, waiter_lock)
+
+    def test_failed_cleanup_does_not_log_id_or_exception(self):
+        storage = sessions.SessionsStorage()
+        storage.sessions['private-id'] = _make_session()
+        with mock.patch.object(sessions.utils, 'close_browser', new=mock.Mock(
+                side_effect=RuntimeError('private-detail'))), self.assertLogs(level='WARNING') as logs:
+            self.assertTrue(storage.destroy('private-id'))
+        self.assertNotIn('private-id', '\n'.join(logs.output))
+        self.assertNotIn('private-detail', '\n'.join(logs.output))
+
+
 if __name__ == '__main__':
     unittest.main()

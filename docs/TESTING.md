@@ -4,22 +4,27 @@ Bypassarr validates behavior with offline unit tests (no live Cloudflare solve, 
 
 ## Run the offline suite
 
-From the repository root:
+From the repository root, use Python 3.13 to match the release workflow. Create the virtual environment once. Installing dependencies needs network access; running the tests does not.
 
 ```powershell
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt -r test-requirements.txt
 $env:PYTHONPATH='src'; .venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
 ```bash
-PYTHONPATH=src python -m unittest discover -s tests -t .
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt -r test-requirements.txt
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -t .
 ```
 
-CI and the image publish workflow run the same offline suite before publishing a release image.
+The image publishing workflow requires the full suite to pass before registry login. The separate Docker smoke workflow runs a smaller set of checks inside the image. WebTest is a test dependency, not a runtime requirement.
 
 ## Test inventory
 
 ### Request handling / API contract
 - `tests/test_request_logging.py` - request logging, redaction, and error-response contract (no secret echo).
+- `tests/test_safe_diagnostics.py` - sensitive browser diagnostics and session identifiers in logs.
 - `tests/test_url_validation.py` - request/proxy URL validation (scheme/host/port/control-char handling) and controller pre-allocation checks.
 - `tests/test_http_probe.py` - opt-in no-browser HTTP probe behavior.
 - `tests/test_origin_and_post_helpers.py` - origin helpers and POST-related helpers.
@@ -32,7 +37,7 @@ CI and the image publish workflow run the same offline suite before publishing a
 - `tests/test_clearance_helper.py` - clearance/helper logic.
 
 ### Sessions / concurrency / lifecycle
-- `tests/test_session_lock.py` - per-session serialization and destroy waits.
+- `tests/test_session_lock.py` - per-session serialization, lock reuse and reclamation, destroy waits and cleanup logging.
 - `tests/test_session_liveness.py` - dead/over-memory session detection and bounded probe behavior.
 - `tests/test_session_lifetime.py` - session TTL/lifetime handling.
 - `tests/test_resolve_challenge.py` - solve budget, semaphore cleanup, session wait/retry, and timeout behavior.

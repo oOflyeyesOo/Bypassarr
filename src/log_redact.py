@@ -253,11 +253,15 @@ def sanitize_response(data):
             sol['cookies'] = redact_cookies(sol['cookies'])
         if isinstance(sol.get('url'), str):
             sol['url'] = redact_url(sol['url'])
+        if 'headers' in sol:
+            sol['headers'] = redact_headers(sol['headers'])
         for key in ('response', 'screenshot'):
             value = sol.get(key)
             if isinstance(value, str) and value:
                 sol[key] = '[redacted %d chars]' % len(value)
         out['solution'] = sol
+    if 'sessions' in out and isinstance(out['sessions'], list):
+        out['sessions'] = [REDACTED if isinstance(s, str) and s else s for s in out['sessions']]
     # An error message can quote the failing URL straight back.
     if isinstance(out.get('message'), str):
         out['message'] = redact_text(out['message'])

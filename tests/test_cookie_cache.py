@@ -19,6 +19,7 @@ Everything runs offline: ``_resolve_challenge`` is mocked, so no browser is
 launched and no network call is made.
 """
 
+import socket
 import threading
 import unittest
 from unittest import mock
@@ -69,8 +70,14 @@ class CookieCacheTest(unittest.TestCase):
         self._saved_ttl = svc.CACHE_TTL
         svc.CACHE_TTL = 1800
         self.solve_calls = []
+        self._dns = mock.patch(
+            'socket.getaddrinfo',
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+        )
+        self._dns.start()
 
     def tearDown(self):
+        self._dns.stop()
         svc.cookie_cache.clear()
         svc.cookie_cache.update(self._saved_cache)
         svc.CACHE_TTL = self._saved_ttl

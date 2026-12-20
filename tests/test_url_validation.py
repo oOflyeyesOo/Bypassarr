@@ -1,4 +1,5 @@
 """Offline tests for URL and proxy validation (SSRF hardening)."""
+import socket
 import sys
 import unittest
 from unittest.mock import patch
@@ -8,10 +9,20 @@ sys.path.insert(0, 'src')
 import flaresolverr_service as svc
 
 
+def _fake_getaddrinfo_public(host, *args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))]
+
+
+def _fake_getaddrinfo_private(host, *args, **kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 0))]
+
+
 class ValidateRequestUrlTest(unittest.TestCase):
-    def test_accepts_http_and_https(self):
-        svc._validate_request_url('http://127.0.0.1:8191/page')
-        svc._validate_request_url('https://example.com')
+    def test_accepts_public_http_and_https(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+             patch('socket.getaddrinfo', side_effect=_fake_getaddrinfo_public):
+            svc._validate_request_url('https://example.com/path?q=1')
+            svc._validate_request_url('http://1.1.1.1:8080/page')
 
     def test_rejects_other_schemes(self):
         for url in ('file:///etc/passwd', 'data:text/html,hi', 'ftp://example.com',
@@ -25,12 +36,51 @@ class ValidateRequestUrlTest(unittest.TestCase):
         with self.assertRaises(Exception):
             svc._validate_request_url(None)
 
+    def test_rejects_private_and_local_destinations_by_default(self):
+        blocked = (
+            'http://127.0.0.1:8191/page',
+            'http://localhost/admin',
+            'http://[::1]:8191/',
+            'http://169.254.169.254/latest/meta-data/',
+            'http://10.0.0.1/',
+            'http://192.168.1.2/',
+            'http://172.16.0.5/',
+            'http://100.64.0.1/',
+            'http://0.0.0.0/',
+            'http://[fd00::1]/',
+            'http://[fe80::1]/',
+        )
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False):
+            for url in blocked:
+                with self.subTest(url=url):
+                    with self.assertRaisesRegex(Exception, r'\[invalid_url\]'):
+                        svc._validate_request_url(url)
+
+    def test_rejects_hostname_resolving_to_private_ip(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+             patch('socket.getaddrinfo', side_effect=_fake_getaddrinfo_private):
+            with self.assertRaisesRegex(Exception, r'\[invalid_url\]'):
+                svc._validate_request_url('https://public-looking.example/path')
+
+    def test_rejects_unresolvable_hostname(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+             patch('socket.getaddrinfo', side_effect=socket.gaierror('nope')):
+            with self.assertRaisesRegex(Exception, r'\[invalid_url\]'):
+                svc._validate_request_url('https://does-not-exist.invalid/')
+
+    def test_allow_private_urls_escape_hatch(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', True):
+            svc._validate_request_url('http://127.0.0.1:8191/page')
+            svc._validate_request_url('http://localhost/admin')
+
 
 class ValidateProxyTest(unittest.TestCase):
     def test_accepts_supported_schemes(self):
-        for url in ('http://proxy:8080', 'https://proxy:8080',
-                    'socks4://proxy:1080', 'socks5://proxy:1080'):
-            svc._validate_proxy({'url': url})
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+             patch('socket.getaddrinfo', side_effect=_fake_getaddrinfo_public):
+            for url in ('http://proxy.example:8080', 'https://proxy.example:8080',
+                        'socks4://proxy.example:1080', 'socks5://proxy.example:1080'):
+                svc._validate_proxy({'url': url})
 
     def test_no_proxy_is_fine(self):
         svc._validate_proxy(None)
@@ -40,6 +90,13 @@ class ValidateProxyTest(unittest.TestCase):
             svc._validate_proxy({'url': 'ftp://proxy:21'})
         with self.assertRaises(Exception):
             svc._validate_proxy({'username': 'u', 'password': 'p'})
+
+    def test_rejects_private_proxy_destinations_by_default(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False):
+            with self.assertRaisesRegex(Exception, r'\[invalid_proxy\]'):
+                svc._validate_proxy({'url': 'http://127.0.0.1:8080'})
+            with self.assertRaisesRegex(Exception, r'\[invalid_proxy\]'):
+                svc._validate_proxy({'url': 'socks5://localhost:1080'})
 
 
 class CommandValidationTest(unittest.TestCase):
@@ -68,8 +125,10 @@ class CommandValidationTest(unittest.TestCase):
                     svc._validate_request_url(url)
 
     def test_ipv6_and_path_spaces(self):
-        svc._validate_proxy({'url': 'socks5://[::1]:1080'})
-        svc._validate_request_url('https://[::1]:443/a b')
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+             patch('socket.getaddrinfo', side_effect=_fake_getaddrinfo_public):
+            svc._validate_proxy({'url': 'socks5://[2001:4860:4860::8888]:1080'})
+            svc._validate_request_url('https://example.com/a b')
 
 
 if __name__ == '__main__':
