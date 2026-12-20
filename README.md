@@ -31,13 +31,26 @@ Under the hood, a single Docker container drives real Chrome directly via `nodri
 - **Optional Prometheus metrics & tuning:** Exposes `/metrics` (`PROMETHEUS_ENABLED`), media/font blocking (`DISABLE_MEDIA`), post-solve wait (`SOLVE_WAIT`), and TLS strictness (`IGNORE_CERTIFICATE_ERRORS`).
 - **Hardened container defaults:** Non-root runtime, loopback-only Compose binding (`127.0.0.1:8191`), `dumb-init` zombie reaping, and built-in `/health` check.
 
+## Performance
+
+Fresh local Docker tests (2026-12-19, one fresh container per solver/demo): **Bypassarr cleared both Cloudflare demos fastest**, runs **~2× faster than FlareSolverr** on fresh loopback requests and **~2.6× faster** with a reused session, and stays near FlareSolverr's image size (`1.19 GB` vs `1.07 GB` — less than a third of Byparr's `3.62 GB`).
+
+| Solver (engine) | `/cloudflare-challenge` | `/login/cf-antibot` | Fresh (warm fixture) | Reused session | Image size (`amd64`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Bypassarr** (`nodriver` + Chrome) | **7.9 s** | **7.0 s** | **439 ms** | **46 ms** | **1.19 GB** |
+| Reclassified (`nodriver` + Chrome) | 11.7 s | 11.8 s | fails on 2nd request | 48 ms | 1.18 GB |
+| Byparr (Camoufox / Firefox) | 12.3 s | 8.8 s | 2248 ms | 2215 ms | 3.62 GB |
+| FlareSolverr (Selenium + Chromium) | 12.2 s | 12.2 s | 1021 ms | 122 ms | 1.07 GB |
+
+**What about lighter TLS-only clients?** `curl_cffi`, `primp`, `tls-client`, `cloudscraper`, and `urllib` all scored **0/6** against the same Cloudflare demos because TLS impersonation alone cannot run JS/Turnstile challenges — which is why Bypassarr uses real Chrome (and optionally uses `curl_cffi` on `HTTP_PROBE_FIRST` for non-challenge pages). Full results — including fresh headed engine tests (`nodriver`, `zendriver`, `patchright`, `camoufox`) — are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ## Built-in stats dashboard
 
 Open `http://127.0.0.1:8191/stats` to monitor Bypassarr at a glance (or fetch `GET /stats?format=json` from scripts):
 
 ![Bypassarr /stats dark-mode dashboard showing request counts, cache hit rate, uptime, concurrency, Chrome/nodriver versions, and failure summary](resources/stats-dashboard.png)
 
-**Jump to:** [Quick start](#quick-start) · [Connect Prowlarr](#connect-prowlarr) · [Connect AIOStreams](#connect-aiostreams) · [Performance](#performance) · [Settings](#settings) · [Safety basics](#safety-basics) · [Troubleshooting](#troubleshooting) · [Reference](#reference)
+**Jump to:** [Performance](#performance) · [Quick start](#quick-start) · [Connect Prowlarr](#connect-prowlarr) · [Connect AIOStreams](#connect-aiostreams) · [Settings](#settings) · [Safety basics](#safety-basics) · [Troubleshooting](#troubleshooting) · [Reference](#reference)
 
 ## Quick start
 
@@ -95,19 +108,6 @@ Open `http://127.0.0.1:8191/stats` in your browser to see request counts, cache 
 ## Connect AIOStreams
 
 Anywhere AIOStreams asks for a FlareSolverr URL, enter `http://bypassarr:8191` (same Docker network) or `http://127.0.0.1:8191` (same host). No extra setup needed.
-
-## Performance
-
-Fresh local Docker tests (2026-12-19, one fresh container per solver/demo): **Bypassarr cleared both Cloudflare demos fastest**, runs **~2× faster than FlareSolverr** on fresh loopback requests and **~2.6× faster** with a reused session, and stays near FlareSolverr's image size (`1.19 GB` vs `1.07 GB` — less than a third of Byparr's `3.62 GB`).
-
-| Solver (engine) | `/cloudflare-challenge` | `/login/cf-antibot` | Fresh (warm fixture) | Reused session | Image size (`amd64`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Bypassarr** (`nodriver` + Chrome) | **7.9 s** | **7.0 s** | **439 ms** | **46 ms** | **1.19 GB** |
-| Reclassified (`nodriver` + Chrome) | 11.7 s | 11.8 s | fails on 2nd request | 48 ms | 1.18 GB |
-| Byparr (Camoufox / Firefox) | 12.3 s | 8.8 s | 2248 ms | 2215 ms | 3.62 GB |
-| FlareSolverr (Selenium + Chromium) | 12.2 s | 12.2 s | 1021 ms | 122 ms | 1.07 GB |
-
-**What about lighter TLS-only clients?** `curl_cffi`, `primp`, `tls-client`, `cloudscraper`, and `urllib` all scored **0/6** against the same Cloudflare demos because TLS impersonation alone cannot run JS/Turnstile challenges — which is why Bypassarr uses real Chrome (and optionally uses `curl_cffi` on `HTTP_PROBE_FIRST` for non-challenge pages). Full results — including fresh headed engine tests (`nodriver`, `zendriver`, `patchright`, `camoufox`) — are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Settings
 
