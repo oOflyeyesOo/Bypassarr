@@ -7,7 +7,6 @@ These tests run offline against a fake tab.
 
 import asyncio
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 import flaresolverr_service as svc

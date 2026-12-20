@@ -16,7 +16,6 @@ from unittest import mock
 
 import flaresolverr
 import flaresolverr_service
-import log_redact
 from bottle_plugins.error_plugin import error_plugin
 from bottle_plugins.logger_plugin import logger_plugin
 from dtos import V1RequestBase, V1ResponseBase

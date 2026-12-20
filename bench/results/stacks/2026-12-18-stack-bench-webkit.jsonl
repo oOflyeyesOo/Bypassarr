@@ -1,0 +1,2 @@
+{"stack": "webkit (playwright)", "demo": "cloudflare-challenge", "run": 1, "result": "BLOCKED", "ms": 61415, "httpStatus": 200, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "webkit (playwright)", "demo": "cf-antibot", "run": 1, "result": "BLOCKED", "ms": 61229, "httpStatus": 200, "detail": "challenge page: Just a moment... interstitial"}

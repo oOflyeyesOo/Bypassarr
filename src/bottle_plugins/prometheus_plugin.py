@@ -43,7 +43,7 @@ def prometheus_plugin(callback):
             domain = parse_domain_url(res.solution.url)
         else:
             # timeout error
-            req = V1RequestBase(request.json)
+            req = V1RequestBase(request.json or {})
             if req.url:
                 domain = parse_domain_url(req.url)
 
@@ -55,12 +55,12 @@ def prometheus_plugin(callback):
             result = "solved"
         elif res.message == "Challenge not detected!":
             result = "not_detected"
-        elif res.message.startswith("Error"):
+        elif res.message and res.message.startswith("Error"):
             result = "error"
         REQUEST_COUNTER.labels(domain=domain, result=result).inc()
 
     def parse_domain_url(url):
         parsed_url = urllib.parse.urlparse(url)
-        return parsed_url.hostname
+        return parsed_url.hostname or "unknown"
 
     return wrapper

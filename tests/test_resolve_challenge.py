@@ -1,7 +1,6 @@
 import unittest
 from unittest import mock
 import threading
-import time
 import os
 
 import flaresolverr_service as svc

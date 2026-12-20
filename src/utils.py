@@ -5,7 +5,6 @@ import os
 import platform
 import re
 import shutil
-import sys
 import tempfile
 import threading
 import urllib.parse
@@ -319,10 +318,17 @@ def get_user_agent() -> str:
     if USER_AGENT is not None:
         return USER_AGENT
 
+    browser = None
     try:
         browser, tab = run_async(get_browser())
-        USER_AGENT = run_async(tab.evaluate("navigator.userAgent"))
-        USER_AGENT = re.sub('HEADLESS', '', USER_AGENT, flags=re.IGNORECASE)
+        ua = None
+        try:
+            _, _, _, ua, _ = run_async(tab.send(nodriver.cdp.browser.get_version()))
+        except Exception as e:
+            logging.debug("Browser.getVersion failed, falling back to navigator.userAgent: %s", e)
+        if not ua:
+            ua = run_async(tab.evaluate("navigator.userAgent"))
+        USER_AGENT = re.sub('HEADLESS', '', ua, flags=re.IGNORECASE)
         return USER_AGENT
     except Exception as e:
         raise Exception("Error getting browser User-Agent. " + str(e))

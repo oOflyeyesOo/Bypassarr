@@ -4,7 +4,10 @@ import os
 
 import aiohttp
 
+import log_redact
 from captcha_solvers.base import CaptchaSolver
+
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 
 class CapSolverAdapter(CaptchaSolver):
@@ -19,7 +22,7 @@ class CapSolverAdapter(CaptchaSolver):
 
         logging.info("Solving Turnstile captcha via CapSolver...")
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 # Create task
                 payload = {
                     "clientKey": self.api_key,
@@ -41,8 +44,8 @@ class CapSolverAdapter(CaptchaSolver):
                     logging.error("CapSolver returned no taskId")
                     return None
 
-                # Poll for result
-                for _ in range(120):
+                # Poll for result (up to ~90s)
+                for _ in range(45):
                     await asyncio.sleep(2)
                     poll_payload = {
                         "clientKey": self.api_key,
@@ -67,5 +70,5 @@ class CapSolverAdapter(CaptchaSolver):
                 return None
 
         except Exception as e:
-            logging.error("CapSolver error: %s", str(e))
+            logging.error("CapSolver error: %s", log_redact.redact_text(str(e)))
             return None

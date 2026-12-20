@@ -1,0 +1,8 @@
+{"stack": "patchright", "demo": "cloudflare-challenge", "run": 1, "result": "BLOCKED", "ms": 64898, "httpStatus": 200, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "patchright", "demo": "cf-antibot", "run": 1, "result": "BLOCKED", "ms": 60788, "httpStatus": 200, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "camoufox", "demo": "cloudflare-challenge", "run": 1, "result": "INCONCLUSIVE", "ms": 15693, "httpStatus": 200, "detail": "expected marker not found"}
+{"stack": "camoufox", "demo": "cf-antibot", "run": 1, "result": "PASS", "ms": 7161, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "webkit (playwright)", "demo": "cloudflare-challenge", "run": 1, "result": "ERROR", "ms": 315, "httpStatus": 0, "detail": "exception Error"}
+{"stack": "webkit (playwright)", "demo": "cf-antibot", "run": 1, "result": "ERROR", "ms": 304, "httpStatus": 0, "detail": "exception Error"}
+{"stack": "zendriver", "demo": "cloudflare-challenge", "run": 1, "result": "PASS", "ms": 5838, "httpStatus": 200, "detail": "expected content present"}
+{"stack": "zendriver", "demo": "cf-antibot", "run": 1, "result": "PASS", "ms": 4383, "httpStatus": 200, "detail": "expected content present"}

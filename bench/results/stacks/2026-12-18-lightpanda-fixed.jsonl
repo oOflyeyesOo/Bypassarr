@@ -1,0 +1,4 @@
+{"stack": "lightpanda (docker)", "demo": "cloudflare-challenge", "run": 1, "result": "BLOCKED", "ms": 962, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "lightpanda (docker)", "demo": "cf-antibot", "run": 1, "result": "BLOCKED", "ms": 952, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "lightpanda (docker)", "demo": "cloudflare-challenge", "run": 2, "result": "BLOCKED", "ms": 1006, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}
+{"stack": "lightpanda (docker)", "demo": "cf-antibot", "run": 2, "result": "BLOCKED", "ms": 931, "httpStatus": 403, "detail": "challenge page: Just a moment... interstitial"}

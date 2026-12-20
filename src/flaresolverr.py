@@ -54,7 +54,9 @@ def controller_v1():
     """
     Controller v1
     """
-    data = request.json or {}
+    data = request.json
+    if not isinstance(data, dict):
+        data = {}
     if (('proxy' not in data or not data.get('proxy')) and env_proxy_url is not None and (env_proxy_username is None and env_proxy_password is None)):
         logging.info('Using proxy URL ENV')
         data['proxy'] = {"url": env_proxy_url}

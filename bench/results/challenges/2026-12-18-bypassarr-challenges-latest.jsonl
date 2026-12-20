@@ -1,0 +1,2 @@
+{"label":"Bypassarr-latest","demo":"cloudflare-challenge","url":"https://www.scrapingcourse.com/cloudflare-challenge","result":"PASS","ms":13780.3,"httpStatus":200,"pageStatus":200,"reason":"expected content present","measuredAt":"2026-12-18T20:12:17.2648910-06:00"}
+{"label":"Bypassarr-latest","demo":"cf-antibot","url":"https://www.scrapingcourse.com/login/cf-antibot","result":"PASS","ms":13773.6,"httpStatus":200,"pageStatus":200,"reason":"expected content present","measuredAt":"2026-12-18T20:12:33.0669013-06:00"}

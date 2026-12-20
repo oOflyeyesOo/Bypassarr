@@ -4,7 +4,10 @@ import os
 
 import aiohttp
 
+import log_redact
 from captcha_solvers.base import CaptchaSolver
+
+_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 
 class TwoCaptchaAdapter(CaptchaSolver):
@@ -19,7 +22,7 @@ class TwoCaptchaAdapter(CaptchaSolver):
 
         logging.info("Solving Turnstile captcha via 2Captcha...")
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=_HTTP_TIMEOUT) as session:
                 # Submit task
                 params = {
                     "key": self.api_key,
@@ -37,8 +40,8 @@ class TwoCaptchaAdapter(CaptchaSolver):
 
                 captcha_id = result.get("request")
 
-                # Poll for result
-                for _ in range(120):
+                # Poll for result (up to ~90s)
+                for _ in range(18):
                     await asyncio.sleep(5)
                     poll_params = {
                         "key": self.api_key,
@@ -61,5 +64,5 @@ class TwoCaptchaAdapter(CaptchaSolver):
                 return None
 
         except Exception as e:
-            logging.error("2Captcha error: %s", str(e))
+            logging.error("2Captcha error: %s", log_redact.redact_text(str(e)))
             return None

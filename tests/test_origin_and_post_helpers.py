@@ -1,5 +1,4 @@
 import unittest
-from unittest import mock
 
 import flaresolverr_service as svc
 from dtos import V1RequestBase

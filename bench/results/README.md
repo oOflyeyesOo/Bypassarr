@@ -1,0 +1,60 @@
+# Benchmark Results
+
+Sanitized local benchmark records from two harnesses. Single runs are point-in-time observations, not guarantees; compare medians across repeated runs and note the browser/image build used.
+
+## Layout
+
+- [`challenges/`](challenges/) — records from `bench/bench.ps1 -Challenges` against the Scraping Course Cloudflare demos (`cloudflare-challenge`, `cf-antibot`).
+- [`stacks/`](stacks/) — records from `bench/stack_bench.py --json <file>` comparing alternate browser stacks.
+- [`2026-12-18-local.md`](2026-12-18-local.md) — narrative summary for the 2026-12-18 local container overhead and challenge run.
+
+## Index
+
+### `challenges/` (`bench/bench.ps1 -Challenges`)
+
+| File | Records | Pass | Notes |
+| --- | ---: | ---: | --- |
+| `2026-12-18-bypassarr-challenges.jsonl` | 2 | 2/2 | Initial Bypassarr demo run (`cloudflare-challenge`, `cf-antibot`). |
+| `2026-12-18-bypassarr-challenges-latest.jsonl` | 2 | 2/2 | Fresh `bypassarr:latest` build after cache-read gate (`185fe9d`). |
+| `2026-12-18-nodriver-challenges-compare.jsonl` | 12 | 12/12 | Repeat comparison run for `nodriver`. |
+| `2026-12-18-zen-challenges.jsonl` | 12 | 11/12 | Repeat comparison run for Zendriver (deferred experiment). |
+| `2026-12-19-cherrypick-challenges.jsonl` | 15 | 13/15 | Successive local builds; 7/7 on `/cloudflare-challenge`, 6/8 on `/login/cf-antibot`. |
+
+### `stacks/` (`bench/stack_bench.py --json`)
+
+| File | Records | Pass | Stacks |
+| --- | ---: | ---: | --- |
+| `2026-12-18-stack-bench.jsonl` | 20 | 4/20 | `nodriver`, `zendriver` |
+| `2026-12-18-stack-bench-rerun.jsonl` | 8 | 3/8 | `camoufox`, `patchright`, `webkit (playwright)`, `zendriver` |
+| `2026-12-18-stack-bench-webkit.jsonl` | 2 | 0/2 | `webkit (playwright)` |
+| `2026-12-18-lightpanda-fixed.jsonl` | 4 | 0/4 | `lightpanda (docker)` |
+
+## Schemas
+
+### `challenges/*.jsonl`
+
+| Field | Meaning |
+| --- | --- |
+| `label` | Human-readable label for the tested solver/build |
+| `demo` | Fixed demo page name (`cloudflare-challenge` or `cf-antibot`) |
+| `url` | Target demo URL |
+| `result` | `PASS` / `INCONCLUSIVE` / `ERROR` / etc. |
+| `ms` | Wall-clock time in milliseconds |
+| `httpStatus` | API HTTP status returned |
+| `pageStatus` | Target page HTTP status |
+| `reason` | Sanitized summary reason |
+| `measuredAt` | ISO-8601 timestamp |
+
+### `stacks/*.jsonl`
+
+| Field | Meaning |
+| --- | --- |
+| `stack` | Fetcher name from `STACKS` in `bench/stack_bench.py` |
+| `demo` | Fixed public demo page name |
+| `run` | 1-based repetition index (`--repeat`) |
+| `result` | `PASS` / `BLOCKED` / `INCONCLUSIVE` / `TIMEOUT` / `ERROR` |
+| `ms` | Wall time for the fetch, including challenge wait |
+| `httpStatus` | Page HTTP status seen by the fetcher (`0` when none) |
+| `detail` | Fixed reason label or exception type only (sanitized) |
+
+A `PASS` requires the demo page's own positive marker and no challenge interstitial indicator.
