@@ -1,6 +1,6 @@
 {
   "name": "bypassarr",
-  "version": "3.9.0",
+  "version": "3.9.1",
   "description": "Cloudflare bypass proxy for AIOStreams - FlareSolverr-compatible API driven by a real Chrome via nodriver",
   "author": "oOflyeyesOo (fork of Diego Heras / Reclassified)",
   "license": "MIT",
