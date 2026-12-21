@@ -36,6 +36,8 @@ RUN apt-get update \
          && rm -f /opt/google/chrome/liboptimization_guide_internal.so; \
        fi \
     && rm -rf /usr/share/icons/Adwaita \
+    && rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
+    && find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en' ! -name 'en_US*' -exec rm -rf {} + 2>/dev/null || true \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin flaresolverr \
     # Create config dir

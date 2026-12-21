@@ -48,6 +48,20 @@ class IsAliveTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CreateRecreatesDeadSessionTest(unittest.TestCase):
+    def test_expired_probe_does_not_destroy_session(self):
+        storage = sessions.SessionsStorage()
+        live = _session(_browser(), _Tab())
+        storage.sessions['s1'] = live
+        with mock.patch.object(sessions, 'time') as clock, \
+                mock.patch.object(storage, '_is_alive', return_value=False), \
+                mock.patch.object(storage, 'destroy') as destroy, \
+                mock.patch.object(sessions.utils, 'get_browser', new=mock.Mock(side_effect=AssertionError)):
+            clock.monotonic.side_effect = [0, 0, 2]
+            with self.assertRaises(TimeoutError):
+                storage.get('s1', deadline=1)
+            destroy.assert_not_called()
+            self.assertIs(storage.sessions['s1'], live)
+
     def test_create_replaces_dead_session(self):
         storage = sessions.SessionsStorage()
         storage.sessions['s1'] = _session(_browser(), _Tab(alive=False))

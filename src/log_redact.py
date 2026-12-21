@@ -204,7 +204,9 @@ def _mask_scalars(data, depth=0):
         return data
     out = {}
     for key, value in data.items():
-        if isinstance(value, str) and value and _MASK_KEY_RE.search(str(key)):
+        if key == 'session' and value:
+            out[key] = REDACTED
+        elif isinstance(value, str) and value and _MASK_KEY_RE.search(str(key)):
             out[key] = REDACTED
         elif isinstance(value, dict):
             out[key] = _mask_scalars(value, depth + 1)

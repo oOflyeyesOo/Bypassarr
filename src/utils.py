@@ -12,6 +12,7 @@ import urllib.parse
 import nodriver
 
 import log_redact
+import lifecycle
 
 FLARESOLVERR_VERSION = None
 PLATFORM_VERSION = None
@@ -22,19 +23,28 @@ XVFB_DISPLAY = None
 # Persistent async event loop running in a background thread
 _loop = None
 _loop_thread = None
+_loop_start_lock = threading.Lock()
 
 
 def _ensure_event_loop():
     global _loop, _loop_thread
-    if _loop is None:
-        _loop = asyncio.new_event_loop()
-        _loop_thread = threading.Thread(target=_loop.run_forever, daemon=True)
-        _loop_thread.start()
+    with _loop_start_lock:
+        if _loop is not None:
+            return
+        loop = asyncio.new_event_loop()
+        try:
+            thread = threading.Thread(target=loop.run_forever, daemon=True)
+            thread.start()
+        except Exception:
+            loop.close()
+            raise
+        _loop_thread = thread
+        _loop = loop
 
 
 def run_async(coro, timeout=None):
     _ensure_event_loop()
-    if timeout:
+    if timeout is not None:
         coro = asyncio.wait_for(coro, timeout)
     future = asyncio.run_coroutine_threadsafe(coro, _loop)
     return future.result()
@@ -225,11 +235,9 @@ async def get_browser(proxy: dict = None):
     if USER_AGENT is not None:
         browser_args.append('--user-agent=%s' % USER_AGENT)
 
-    proxy_extension_dir = None
-    if proxy and all(key in proxy for key in ['url', 'username', 'password']):
-        proxy_extension_dir = create_proxy_extension(proxy)
+    authenticated = proxy and all(key in proxy for key in ['url', 'username', 'password'])
+    if authenticated:
         browser_args.append("--disable-features=DisableLoadExtensionCommandLineSwitch")
-        browser_args.append("--load-extension=%s" % os.path.abspath(proxy_extension_dir))
     elif proxy and 'url' in proxy:
         proxy_url = proxy['url']
         logging.debug("Using proxy: %s",
@@ -246,32 +254,58 @@ async def get_browser(proxy: dict = None):
 
     browser_executable_path = get_chrome_exe_path()
 
+    proxy_extension_dir = None
+    browser = None
     try:
-        browser = await nodriver.start(
+        if authenticated:
+            proxy_extension_dir = create_proxy_extension(proxy)
+            browser_args.append("--load-extension=%s" % os.path.abspath(proxy_extension_dir))
+        # Keep the instance reachable if startup is cancelled after spawning Chrome.
+        browser = nodriver.Browser(nodriver.Config(
             browser_executable_path=browser_executable_path,
             browser_args=browser_args,
             headless=use_headless,
-        )
-    except Exception as e:
-        logging.error("Error starting Chrome: %s" % e)
-        raise e
-
-    # Clean up proxy extension directory
-    if proxy_extension_dir is not None:
-        shutil.rmtree(proxy_extension_dir, ignore_errors=True)
-
-    tab = browser.main_tab
-    return browser, tab
+        ))
+        await browser.start()
+        return browser, browser.main_tab
+    except (Exception, asyncio.CancelledError):
+        if browser is not None:
+            with lifecycle.cleanup():
+                await close_browser(browser)
+        raise
+    finally:
+        if proxy_extension_dir is not None:
+            shutil.rmtree(proxy_extension_dir, ignore_errors=True)
 
 
 async def close_browser(browser):
     """Gracefully close a browser (stop() is sync on nodriver, async on zendriver)."""
+    process = getattr(browser, '_process', None)
     try:
         result = browser.stop()
         if asyncio.iscoroutine(result):
-            await result
-    except Exception:
-        pass
+            await asyncio.wait_for(result, timeout=2)
+    except Exception as exc:
+        lifecycle.cleanup_failed()
+        logging.warning("Browser stop failed (%s)", type(exc).__name__)
+    # A failed stop must not skip the process wait or profile cleanup.
+    try:
+        if process is not None:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass  # Chrome exited between the wait and the kill.
+                await asyncio.wait_for(process.wait(), timeout=1)
+        # nodriver otherwise retains each browser and temporary profile until exit.
+        if isinstance(browser, nodriver.Browser):
+            await nodriver.util.deconstruct_browser(browser)
+            nodriver.util.get_registered_instances().discard(browser)
+    except Exception as exc:
+        lifecycle.cleanup_failed()
+        logging.warning("Browser cleanup failed (%s)", type(exc).__name__)
 
 
 def get_chrome_exe_path() -> str:
@@ -320,14 +354,14 @@ def get_user_agent() -> str:
 
     browser = None
     try:
-        browser, tab = run_async(get_browser())
+        browser, tab = run_async(get_browser(), timeout=60)
         ua = None
         try:
-            _, _, _, ua, _ = run_async(tab.send(nodriver.cdp.browser.get_version()))
+            _, _, _, ua, _ = run_async(tab.send(nodriver.cdp.browser.get_version()), timeout=5)
         except Exception as e:
             logging.debug("Browser.getVersion failed, falling back to navigator.userAgent: %s", e)
         if not ua:
-            ua = run_async(tab.evaluate("navigator.userAgent"))
+            ua = run_async(tab.evaluate("navigator.userAgent"), timeout=5)
         USER_AGENT = re.sub('HEADLESS', '', ua, flags=re.IGNORECASE)
         return USER_AGENT
     except Exception as e:

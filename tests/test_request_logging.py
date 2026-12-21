@@ -147,15 +147,16 @@ class ControllerLogTest(unittest.TestCase):
         before = len(flaresolverr_service._metrics['recent_failures'])
         res = V1ResponseBase({
             'status': 'error',
-            'message': 'Error: timeout for https://example.com/a?token=' + ERR_SECRET,
+            'message': 'Error: timeout for https://example.com/' + ERR_SECRET,
         })
         flaresolverr_service.record_outcome(
-            res, 'https://example.com/a?token=' + ERR_SECRET)
+            res, 'https://example.com/' + ERR_SECRET + '?token=' + ERR_SECRET)
         entries = flaresolverr_service._metrics['recent_failures']
         self.assertEqual(len(entries), before + 1)
         self.assertNotIn(ERR_SECRET, entries[0]['url'])
         self.assertNotIn(ERR_SECRET, entries[0]['message'])
-        self.assertEqual(entries[0]['url'], 'https://example.com/a?token=***')
+        self.assertEqual(entries[0]['url'], 'https://example.com:443')
+        self.assertEqual(entries[0]['reason'], 'timeout')
 
 
 class AccessLogTest(unittest.TestCase):

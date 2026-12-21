@@ -14,9 +14,10 @@ import threading
 import time
 from datetime import timedelta
 from html import escape
-from urllib.parse import unquote, quote, urlparse
+from urllib.parse import parse_qsl, quote, urlparse
 
 import nodriver.cdp.dom as cdp_dom
+import nodriver.cdp.fetch as cdp_fetch
 import nodriver.cdp.input_ as cdp_input
 import nodriver.cdp.network as cdp_network
 import nodriver.cdp.page as cdp_page
@@ -24,6 +25,7 @@ import nodriver.cdp.storage as cdp_storage
 from nodriver.cdp.network import CookieParam
 
 import log_redact
+import lifecycle
 import utils
 from captcha_solvers import get_solver
 from dtos import (STATUS_ERROR, STATUS_OK, ChallengeResolutionResultT,
@@ -197,7 +199,9 @@ FAILURE_REASON_LABELS = {
     'captcha_required': 'Interactive Turnstile, no solver configured',
     'turnstile_unsolved': 'Turnstile not solved in time',
     'ddos_guard': 'DDoS-Guard not cleared',
-    'js_timeout': 'JS challenge did not clear (IP/fingerprint?)',
+    'js_timeout': 'JavaScript challenge did not clear before the deadline',
+    'invalid_url': 'Target URL rejected by local policy',
+    'invalid_proxy': 'Proxy rejected by local policy',
     'busy': 'Solver at capacity (no free slot)',
     'timeout': 'Timed out',
     'error': 'Error',
@@ -234,11 +238,12 @@ def record_outcome(res, url: str = None) -> None:
                 _metrics['failure_reasons'][reason] = _metrics['failure_reasons'].get(reason, 0) + 1
                 # /stats has no authentication, so a stored entry must never
                 # carry query strings, tokens or other secrets from the target.
+                origin, _ = _origin_and_host(url)
                 _metrics['recent_failures'].insert(0, {
                     'time': int(time.time()),
-                    'url': log_redact.redact_url(url or ''),
+                    'url': origin if origin and origin.startswith(('http://', 'https://')) else '',
                     'reason': reason,
-                    'message': log_redact.redact_text(message)[:200],
+                    'message': FAILURE_REASON_LABELS[reason],
                 })
                 del _metrics['recent_failures'][_MAX_RECENT_FAILURES:]
             elif '(cached)' in low:
@@ -324,7 +329,8 @@ def _origin_and_host(url):
             port = 443
         elif scheme == 'http':
             port = 80
-    origin = '%s://%s%s' % (scheme, host, '' if port is None else ':%d' % port)
+    authority = f'[{host}]' if ':' in host else host
+    origin = '%s://%s%s' % (scheme, authority, '' if port is None else ':%d' % port)
     return origin, host
 
 
@@ -455,10 +461,11 @@ def _origin_solve_lock(url, timeout):
         # waiter that already holds the old lock object.
         entry[1] += 1
     lock = entry[0]
-    acquired = lock.acquire(timeout=max(0.0, timeout))
-    if not acquired:
-        logging.debug('Origin solve lock still busy after %ss; proceeding unlocked', timeout)
+    acquired = False
     try:
+        acquired = lock.acquire(timeout=max(0.0, timeout))
+        if not acquired:
+            logging.debug('Origin solve lock still busy after %ss; proceeding unlocked', timeout)
         yield
     finally:
         if acquired:
@@ -505,7 +512,8 @@ def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
                  log_redact.sanitize_request(utils.object_to_dict(req)))
     res: V1ResponseBase
     try:
-        res = _controller_v1_handler(req)
+        with lifecycle.track() as timings:
+            res = _controller_v1_handler(req)
     except Exception as e:
         res = V1ResponseBase({})
         res.__error_500__ = True
@@ -513,6 +521,8 @@ def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
         res.message = log_redact.redact_text("Error: " + str(e))
         logging.error("%s", res.message)
 
+    if req.cmd in ('request.get', 'request.post', 'sessions.create', 'sessions.destroy'):
+        timings.report('ok' if res.status == STATUS_OK else _extract_failure_reason(res.message))
     res.startTimestamp = start_ts
     res.endTimestamp = int(time.time() * 1000)
     res.version = utils.get_flaresolverr_version()
@@ -534,6 +544,7 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
     # set default values
     if req.maxTimeout is None or int(req.maxTimeout) < 1:
         req.maxTimeout = 60000
+    lifecycle.set_budget(req.maxTimeout)
 
     # execute the command
     res: V1ResponseBase
@@ -624,8 +635,10 @@ def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float):
     raise Exception('Too many redirects during HTTP probe')
 
 
-def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
-    """Fetch via stdlib urllib with SSRF redirect checks."""
+_probe_worker = threading.local()
+
+
+def _new_probe_opener():
     import urllib.request
 
     class _SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -633,7 +646,16 @@ def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
             _validate_request_url(newurl)
             return super().redirect_request(req_obj, fp, code, msg, headers, newurl)
 
-    opener = urllib.request.build_opener(_SafeRedirect)
+    return urllib.request.build_opener(_SafeRedirect)
+
+
+def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
+    """Reuse TLS configuration per worker, without a cookie jar or shared headers."""
+    import urllib.request
+
+    opener = getattr(_probe_worker, 'opener', None)
+    if opener is None:
+        _probe_worker.opener = opener = _new_probe_opener()
     with opener.open(urllib.request.Request(url, headers=probe_headers), timeout=timeout) as resp:
         status = resp.status
         charset = resp.headers.get_content_charset() or 'utf-8'
@@ -661,7 +683,7 @@ def _probe_without_browser(req: V1RequestBase):
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': os.environ.get('LANG', 'en-US,en;q=0.9').split('.')[0].replace('_', '-'),
         }
-        timeout = min(HTTP_PROBE_TIMEOUT, max(1.0, int(req.maxTimeout or 60000) / 1000))
+        timeout = min(HTTP_PROBE_TIMEOUT, int(req.maxTimeout or 60000) / 1000)
         try:
             import curl_cffi  # noqa: F401
         except ImportError:
@@ -744,7 +766,7 @@ def _is_blocked_ip_address(ip: ipaddress._BaseAddress) -> bool:
             return _is_blocked_ip_address(ip.ipv4_mapped)
         if ip.sixtofour:
             return _is_blocked_ip_address(ip.sixtofour)
-    return not ip.is_global
+    return ip.is_multicast or not ip.is_global
 
 
 def _assert_safe_hostname(hostname: str, label: str) -> None:
@@ -823,13 +845,14 @@ def _validate_proxy(proxy):
 
 
 def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
+    deadline = time.monotonic() + int(req.maxTimeout or 60000) / 1000
     # do some validations
     if req.url is None:
         raise Exception("Request parameter 'url' is mandatory in 'request.get' command.")
     _validate_request_url(req.url)
     _validate_proxy(req.proxy)
     if req.postData is not None:
-        raise Exception("Cannot use 'postBody' when sending a GET request.")
+        raise Exception("Cannot use 'postData' when sending a GET request.")
     if req.returnRawHtml is not None:
         logging.warning("Request parameter 'returnRawHtml' was removed in FlareSolverr v2.")
     if req.download is not None:
@@ -845,6 +868,7 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     # Cheap no-browser probe (opt-in): if a plain HTTP GET already returns the
     # final page with no Cloudflare challenge, skip the browser entirely.
     if HTTP_PROBE_FIRST and _probe_allowed(req):
+        lifecycle.mark('http_probe')
         probed = _probe_without_browser(req)
         if probed is not None:
             return probed
@@ -853,8 +877,7 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     # queue here instead of each launching a browser.  A single monotonic
     # deadline budgets the lock wait, the solve semaphore and the solve
     # itself, so the total never exceeds the caller's maxTimeout.
-    timeout = int(req.maxTimeout or 60000) / 1000
-    deadline = time.monotonic() + timeout
+    lifecycle.mark('origin_queue')
     with _origin_solve_lock(req.url, max(0.0, deadline - time.monotonic())):
         # The request that held the lock may just have filled the cache.
         res = _cached_cookie_response(req)
@@ -869,6 +892,7 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
 
         # Populate the cache from anonymous, successful GETs only.
         if (challenge_res.status == STATUS_OK and challenge_res.result
+                and 200 <= (challenge_res.result.status or 0) < 300
                 and _cache_write_allowed(req)):
             _cache_cookies(req.url, challenge_res.result.cookies,
                            challenge_res.result.userAgent)
@@ -881,9 +905,12 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
 
 
 def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
+    deadline = time.monotonic() + int(req.maxTimeout or 60000) / 1000
     # do some validations
     if req.postData is None:
         raise Exception("Request parameter 'postData' is mandatory in 'request.post' command.")
+    if not isinstance(req.postData, str):
+        raise Exception("Request parameter 'postData' must be a string of form-encoded fields.")
     if req.url is None:
         raise Exception("Request parameter 'url' is mandatory in 'request.post' command.")
     _validate_request_url(req.url)
@@ -896,8 +923,7 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
     # The cookie cache is GET-only.  A POST is state-changing and its
     # response usually carries the caller's own session, so it is never
     # served from the cache and never populates it.
-    timeout = int(req.maxTimeout or 60000) / 1000
-    deadline = time.monotonic() + timeout
+    lifecycle.mark('origin_queue')
     with _origin_solve_lock(req.url, max(0.0, deadline - time.monotonic())):
         remaining = deadline - time.monotonic()
         if remaining <= CHALLENGE_SOLVE_MARGIN + 1:
@@ -916,8 +942,13 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
 def _cmd_sessions_create(req: V1RequestBase) -> V1ResponseBase:
     logging.debug("Creating new session...")
 
+    deadline = time.monotonic() + int(req.maxTimeout or 60000) / 1000
     _validate_proxy(req.proxy)
-    session, fresh = SESSIONS_STORAGE.create(session_id=req.session, proxy=req.proxy)
+    try:
+        session, fresh = SESSIONS_STORAGE.create(session_id=req.session, proxy=req.proxy,
+                                                 deadline=deadline)
+    except TimeoutError:
+        raise Exception('[timeout] Session startup timed out.') from None
     session_id = session.session_id
 
     if not fresh:
@@ -945,8 +976,13 @@ def _cmd_sessions_list(req: V1RequestBase) -> V1ResponseBase:
 
 
 def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
+    lifecycle.mark('session_destroy')
     session_id = req.session
-    existed = SESSIONS_STORAGE.destroy(session_id)
+    deadline = time.monotonic() + int(req.maxTimeout or 60000) / 1000
+    try:
+        existed = SESSIONS_STORAGE.destroy(session_id, deadline=deadline)
+    except TimeoutError:
+        raise Exception('[timeout] Session busy. No session was removed.') from None
 
     if not existed:
         raise Exception("The session doesn't exist.")
@@ -966,6 +1002,7 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     # Concurrency cap: wait up to the request's own budget for a free solve slot.
     # This keeps a burst from launching N Chromes at once and starving them all
     # into timeouts; excess requests queue, and only give up if no slot frees in time.
+    lifecycle.mark('capacity_queue')
     if _solve_semaphore is not None:
         elapsed = time.monotonic() - started
         acquire_timeout = max(0.0, min(timeout, timeout - elapsed))
@@ -999,10 +1036,10 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
                 # Loop closes the gap between get() and lock acquisition so
                 # destroy()/TTL force_new cannot race a solve.
                 while True:
-                    remaining = _require_budget('acquiring session')
-                    liveness_timeout = min(5.0, remaining)
-                    # Storage.get() takes the per-session id lock internally with no timeout.
-                    session, fresh = SESSIONS_STORAGE.get(session_id, ttl, liveness_timeout=liveness_timeout)
+                    lifecycle.mark('session_lookup')
+                    _require_budget('acquiring session')
+                    session, fresh = SESSIONS_STORAGE.get(session_id, ttl, deadline=started + timeout)
+                    lifecycle.mark('session_lock')
                     remaining = _require_budget('acquiring session lock')
                     if not session.lock.acquire(timeout=remaining):
                         raise Exception('[busy] Request budget exhausted while waiting for session lock.')
@@ -1024,13 +1061,14 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
                 finally:
                     session.lock.release()
             else:
-                _require_budget('browser startup')
-                browser, tab = utils.run_async(utils.get_browser(req.proxy))
+                lifecycle.mark('browser_start')
+                remaining = _require_budget('browser startup')
+                browser, tab = utils.run_async(utils.get_browser(req.proxy), timeout=remaining)
                 logging.debug('New browser instance created to perform the request')
                 remaining = _require_budget('starting solve')
                 return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=remaining)
         except (asyncio.TimeoutError, TimeoutError):
-            raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.')
+            raise Exception(f'Error solving the challenge. [timeout] Timeout after {timeout} seconds.')
         except Exception as e:
             raise Exception('Error solving the challenge. ' +
                             log_redact.redact_text(str(e)).replace('\n', '\\n'))
@@ -1044,8 +1082,8 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         # not prevent the slot release above.
         if browser is not None and not req.session:
             try:
-                utils.run_async(utils.close_browser(browser))
-                logging.debug('A used browser instance has been destroyed')
+                with lifecycle.cleanup():
+                    utils.run_async(utils.close_browser(browser))
             except Exception:
                 logging.debug('A used browser instance could not be closed')
 
@@ -1422,7 +1460,7 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
     if req.tabs_till_verify is not None:
         logging.debug('Navigating to... %s in order to pass the turnstile challenge',
                      log_redact.redact_url(req.url))
-        await tab.get(req.url)
+        await _navigate(tab, req.url)
 
         turnstile_challenge_found = False
         # The widget script loads asynchronously; poll briefly instead of
@@ -1508,8 +1546,7 @@ def _raise_unsolved(challenge_type: str, has_solver: bool):
                         "solver is configured. Set CAPTCHA_SOLVER and CAPTCHA_API_KEY to handle this tier.")
     if challenge_type == CHALLENGE_TYPE_DDOS_GUARD:
         raise Exception("[ddos_guard] DDoS-Guard challenge did not clear within the time budget.")
-    raise Exception("[js_timeout] Cloudflare JS challenge did not clear within the time budget "
-                    "(commonly IP reputation or a browser-fingerprint mismatch, not necessarily a bug).")
+    raise Exception("[js_timeout] JavaScript challenge did not clear before the deadline.")
 
 
 async def _challenge_scripts_gone(tab) -> bool:
@@ -1578,17 +1615,104 @@ async def _has_cf_clearance(browser, url: str) -> bool:
     return False
 
 
+async def _navigate(tab, url):
+    # Tab.get reattaches to the target, leaving Fetch paused on the old
+    # connection. Keep one CDP session for the tab's entire lifetime.
+    if '_navigation_enabled' not in vars(tab):
+        return await tab.get(url)
+    ready = asyncio.Event()
+    submitted = not url.startswith('data:')
+
+    def on_frame(event):
+        nonlocal submitted
+        if not event.frame.parent_id and not event.frame.url.startswith('data:'):
+            submitted = True
+
+    def on_ready(event):
+        if submitted:
+            ready.set()
+
+    tab.add_handler(cdp_page.FrameNavigated, on_frame)
+    tab.add_handler(cdp_page.DomContentEventFired, on_ready)
+    try:
+        previous_status = vars(tab).get('_document_status')
+        tab._document_status = None
+        lifecycle.mark('navigation')
+        _, loader, error, *_ = await tab.send(cdp_page.navigate(url))
+        if vars(tab).get('_blocked_document'):
+            raise Exception('[invalid_url] Browser navigation blocked by URL policy.')
+        if error:
+            raise Exception('Browser navigation failed.')
+        if loader:
+            lifecycle.mark('document_ready')
+            await ready.wait()
+        elif tab._document_status is None:
+            # Same-document fragment navigation has no new HTTP response.
+            tab._document_status = previous_status
+    finally:
+        tab.remove_handler(cdp_page.FrameNavigated, on_frame)
+        tab.remove_handler(cdp_page.DomContentEventFired, on_ready)
+    lifecycle.mark('page_processing')
+
+
+async def _guard_browser_requests(tab):
+    """Keep interception active between session requests, including late navigations."""
+    if '_navigation_enabled' not in vars(tab):
+        await tab.send(cdp_page.enable())
+        await tab.send(cdp_network.enable())
+        tab._main_frame = (await tab.send(cdp_page.get_frame_tree())).frame.id_
+
+        def remember_status(event):
+            # Ignore iframes, assets and the synthetic POST form document.
+            if (event.frame_id == tab._main_frame
+                    and event.type_ == cdp_network.ResourceType.DOCUMENT
+                    and event.response.url.startswith(('http://', 'https://'))):
+                tab._document_status = int(event.response.status)
+
+        tab.add_handler(cdp_network.ResponseReceived, remember_status)
+        tab._navigation_enabled = True
+    if ALLOW_PRIVATE_URLS:
+        return
+    if '_request_guard' not in vars(tab):
+        async def check(event):
+            try:
+                await asyncio.to_thread(_validate_request_url, event.request.url)
+            except Exception:
+                if (event.resource_type == cdp_network.ResourceType.DOCUMENT
+                        and event.frame_id == tab._main_frame):
+                    tab._blocked_document = True
+                command = cdp_fetch.fail_request(event.request_id, cdp_network.ErrorReason.BLOCKED_BY_CLIENT)
+            else:
+                command = cdp_fetch.continue_request(event.request_id)
+            try:
+                await tab.send(command)
+            except Exception:
+                logging.debug('Intercepted request ended before dispatch')
+
+        tab.add_handler(cdp_fetch.RequestPaused, check)
+        try:
+            await tab.send(cdp_network.set_bypass_service_worker(True))
+            await tab.send(cdp_fetch.enable())
+        except BaseException:
+            tab.remove_handler(cdp_fetch.RequestPaused, check)
+            raise
+        tab._request_guard = check
+    tab._blocked_document = False
+
+
 async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
     request_start = time.time()
     res = ChallengeResolutionT({})
     res.status = STATUS_OK
     res.message = ""
+    lifecycle.mark('tab_setup')
+    await _guard_browser_requests(tab)
 
     # Optionally block resources like images/css/fonts using CDP
     disable_media = utils.get_config_disable_media()
     if req.disableMedia is not None:
         disable_media = req.disableMedia
-    if disable_media:
+    if disable_media or vars(tab).get('_media_blocked'):
         block_urls = [
             "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.svg", "*.ico",
             "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.SVG", "*.ICO",
@@ -1600,12 +1724,23 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         ]
         try:
             logging.debug("Network.setBlockedURLs: %s", block_urls)
-            await tab.send(cdp_network.enable())
-            await tab.send(cdp_network.set_blocked_ur_ls(urls=block_urls))
+            await tab.send(cdp_network.set_blocked_ur_ls(urls=block_urls if disable_media else []))
+            tab._media_blocked = bool(disable_media)
         except Exception:
             logging.debug("Network.setBlockedURLs failed or unsupported")
 
+    # Seed cookies before navigation. A replayed POST can repeat side effects.
+    if req.cookies:
+        cookie_params = [
+            CookieParam(name=cookie['name'], value=cookie['value'],
+                        url=req.url, domain=cookie.get('domain') or None,
+                        path=cookie.get('path') or '/')
+            for cookie in req.cookies
+        ]
+        await tab.send(cdp_storage.set_cookies(cookie_params))
+
     # Navigate to the page
+    lifecycle.mark('navigation')
     logging.debug("Navigating to... %s", log_redact.redact_url(req.url))
     turnstile_token = None
 
@@ -1613,38 +1748,19 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         await _post_request_async(req, tab)
     else:
         if req.tabs_till_verify is None:
-            await tab.get(req.url)
+            await _navigate(tab, req.url)
         else:
             turnstile_token = await _resolve_turnstile_captcha_async(
                 req, browser, tab,
                 deadline=request_start + int(req.maxTimeout or 60000) / 1000
                 - CHALLENGE_SOLVE_MARGIN)
 
-    # Set cookies if required
-    if req.cookies is not None and len(req.cookies) > 0:
-        logging.debug('Setting cookies...')
-        try:
-            cookie_params = [
-                CookieParam(
-                    name=cookie['name'],
-                    value=cookie['value'],
-                    domain=cookie.get('domain', ''),
-                    path=cookie.get('path', '/'),
-                )
-                for cookie in req.cookies
-            ]
-            await tab.send(cdp_storage.set_cookies(cookie_params))
-        except Exception as e:
-            logging.debug("Failed to set cookies: %s", type(e).__name__)
-        # Reload the page
-        if method == 'POST':
-            await _post_request_async(req, tab)
-        else:
-            await tab.get(req.url)
-
     # Wait for the page
-    page_source = await tab.get_content()
+    lifecycle.mark('page_processing')
+    if vars(tab).get('_blocked_document'):
+        raise Exception('[invalid_url] Browser navigation blocked by URL policy.')
     if utils.get_config_log_html():
+        page_source = await tab.get_content()
         logging.debug(f"Response HTML:\n{page_source}")
     page_title = await tab.evaluate("document.title")
 
@@ -1737,7 +1853,10 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
             logging.debug("Waiting for challenge to be solved (attempt %d, type=%s)...", attempt, challenge_type)
 
-            await asyncio.sleep(SHORT_TIMEOUT)
+            # Poll faster on the first few iterations so the initial verify click
+            # and freshly minted cf_clearance are picked up sooner; keep the 8s
+            # click rate limit and 4-click cap unchanged.
+            await asyncio.sleep(0.5 if attempt <= 6 else SHORT_TIMEOUT)
 
             # Check if title has changed
             current_title = await tab.evaluate("document.title")
@@ -1815,7 +1934,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         # straight through.  POST results are not replayed.
         if method != 'POST':
             try:
-                await tab.get(req.url)
+                await _navigate(tab, req.url)
             except Exception as e:
                 logging.debug("Post-solve re-navigation failed (%s); validating current page",
                               type(e).__name__)
@@ -1835,9 +1954,19 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         logging.info("Challenge not detected!")
         res.message = "Challenge not detected!"
 
+    if not req.returnOnlyCookies and req.waitInSeconds and req.waitInSeconds > 0:
+        lifecycle.mark('requested_wait')
+        await asyncio.sleep(req.waitInSeconds)
+
+    lifecycle.mark('response')
     challenge_res = ChallengeResolutionResultT({})
     challenge_res.url = await tab.evaluate("window.location.href")
-    challenge_res.status = 200
+    if not ALLOW_PRIVATE_URLS and (vars(tab).get('_blocked_document') or
+                                   not challenge_res.url.startswith(('http://', 'https://'))):
+        raise Exception('[invalid_url] Browser did not reach an allowed document.')
+    challenge_res.status = tab._document_status
+    if challenge_res.status is None:
+        raise Exception('Browser did not receive an HTTP document.')
 
     # Get cookies
     try:
@@ -1865,13 +1994,10 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     if not req.returnOnlyCookies:
         challenge_res.headers = {}
 
-        if req.waitInSeconds and req.waitInSeconds > 0:
-            logging.info("Waiting " + str(req.waitInSeconds) + " seconds before returning the response...")
-            await asyncio.sleep(req.waitInSeconds)
-
         challenge_res.response = await tab.get_content()
 
     if req.returnScreenshot:
+        lifecycle.mark('screenshot')
         try:
             challenge_res.screenshot = await tab.send(cdp_page.capture_screenshot())
         except Exception as e:
@@ -1883,38 +2009,19 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
 
 def _build_post_form_html(req: V1RequestBase) -> str:
-    """Build the auto-submitting form page used to perform a POST.
-
-    The target URL comes from the caller, so it is HTML-escaped before it
-    is dropped into the ``action`` attribute: an unescaped quote would
-    break out of the attribute and let the caller inject markup into the
-    page rendered in our own browser.  Field values stay percent-encoded
-    (unchanged behaviour) so ``&`` and ``"`` survive the round trip.
-    """
-    post_form = '<form id="hackForm" action="%s" method="POST">' % escape(req.url or '', quote=True)
-    query_string = req.postData if req.postData and req.postData[0] != '?' else req.postData[1:] if req.postData else ''
-    pairs = query_string.split('&')
-    for pair in pairs:
-        parts = pair.split('=', 1)
-        try:
-            name = unquote(parts[0])
-        except Exception:
-            name = parts[0]
-        if name == 'submit':
-            continue
-        try:
-            value = unquote(parts[1]) if len(parts) > 1 else ''
-        except Exception:
-            value = parts[1] if len(parts) > 1 else ''
-        value = value.replace('"', '&quot;')
-        post_form += f'<input type="text" name="{escape(quote(name))}" value="{escape(quote(value))}"><br>'
-    post_form += '</form>'
+    """Decode form data once. Chrome applies the wire encoding on submission."""
+    fields = parse_qsl((req.postData or '').removeprefix('?'), keep_blank_values=True)
+    inputs = ''.join(
+        f'<input type="hidden" name="{escape(name)}" value="{escape(value)}">'
+        for name, value in fields
+    )
+    # Calling the prototype also works when an input is named "submit".
     html_content = f"""
         <!DOCTYPE html>
         <html>
         <body>
-            {post_form}
-            <script>document.getElementById('hackForm').submit();</script>
+            <form id="hackForm" action="{escape(req.url or '')}" method="POST">{inputs}</form>
+            <script>HTMLFormElement.prototype.submit.call(document.getElementById('hackForm'));</script>
         </body>
         </html>"""
     return html_content
@@ -1931,4 +2038,4 @@ def _post_data_url(req: V1RequestBase) -> str:
 
 
 async def _post_request_async(req: V1RequestBase, tab):
-    await tab.get(_post_data_url(req))
+    await _navigate(tab, _post_data_url(req))

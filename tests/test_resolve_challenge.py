@@ -330,6 +330,7 @@ class ResolveChallengeSessionBudgetTest(unittest.TestCase):
             with self.assertRaises(Exception) as ctx:
                 svc._resolve_challenge(req, 'GET')
         self.assertIn('Timeout after 10.0 seconds', str(ctx.exception))
+        self.assertIn('[timeout]', str(ctx.exception))
 
     def test_sub_half_second_budget_is_not_inflated(self):
         svc.MAX_CONCURRENT_SOLVES = 0

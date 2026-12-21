@@ -1,0 +1,70 @@
+"""Plain JavaScript rendering contract. Run with Docker networking disabled."""
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from time import monotonic, sleep
+from urllib.request import Request, urlopen
+
+
+class Page(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/favicon.ico':
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.end_headers()
+        script = {
+            '/ready': "document.addEventListener('DOMContentLoaded', render)",
+            '/delayed': "setTimeout(render, 250)",
+            '/redirect': "setTimeout(() => location.replace('/ready'), 250)",
+        }[self.path]
+        self.wfile.write(f"""<!doctype html><body><main>pending</main><script>
+          function render() {{
+            document.querySelector('main').textContent = 'rendered-' + (6 * 7);
+          }}
+          {script}
+        </script></body>""".encode())
+
+
+def check(base, path, wait):
+    payload = dict(cmd='request.get', url=base + path, maxTimeout=15000, waitInSeconds=wait)
+    req = Request('http://127.0.0.1:8191/v1', json.dumps(payload).encode(),
+                  {'Content-Type': 'application/json'})
+    start = monotonic()
+    with urlopen(req, timeout=20) as response:
+        result = json.load(response)
+    page = result.get('solution') or {}
+    target = '/ready' if path == '/redirect' else path
+    rendered = 'rendered-42' in (page.get('response') or '')
+    final_url = page.get('url') == base + target
+    print(path, round((monotonic() - start) * 1000), 'ms',
+          'rendered', rendered, 'final_url', final_url, 'status', page.get('status'), flush=True)
+    return result.get('status') == 'ok' and page.get('status') == 200 and rendered and final_url
+
+
+if __name__ == '__main__':
+    for attempt in range(40):
+        try:
+            with urlopen('http://127.0.0.1:8191/', timeout=2):
+                break
+        except OSError:
+            if attempt == 39:
+                raise
+            sleep(1)
+    with ThreadingHTTPServer(('127.0.0.1', 0), Page) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            base = f'http://127.0.0.1:{server.server_port}'
+            failures = 0
+            for path, wait in (('/ready', 0), ('/delayed', 1), ('/redirect', 1)):
+                try:
+                    if not check(base, path, wait):
+                        failures += 1
+                except (OSError, ValueError) as exc:
+                    print(path, type(exc).__name__)
+                    failures += 1
+            if failures:
+                raise SystemExit(f'{failures} JavaScript checks failed')
+        finally:
+            server.shutdown()

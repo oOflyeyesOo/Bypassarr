@@ -28,6 +28,11 @@ class OriginOfTests(unittest.TestCase):
 
 
 class PostHelpersTests(unittest.TestCase):
+    def test_post_field_attributes_are_escaped(self):
+        req = V1RequestBase({'url': 'https://example.com/', 'postData': '?a%22b=%3Ctag%3E%26%22'})
+        html = svc._build_post_form_html(req)
+        self.assertIn('name="a&quot;b" value="&lt;tag&gt;&amp;&quot;"', html)
+
     def test_build_post_form_html_escapes_action_url(self):
         req = V1RequestBase({
             'url': 'https://example.com/login?a=1&b=2" onmouseover="x',
@@ -38,22 +43,17 @@ class PostHelpersTests(unittest.TestCase):
         self.assertNotIn('onmouseover="x"', html)
 
     def test_build_post_form_html_round_trips_special_chars(self):
-        # Values are percent-encoded in postData; helper unquotes then HTML/URL escapes.
         req = V1RequestBase({
             'url': 'https://example.com/submit?next=/a#b',
             'postData': 'name=Bob+Smith&note=a%26b%3Dc%22d&empty=&submit=ignored',
         })
         html = svc._build_post_form_html(req)
-        # submit field is skipped
-        self.assertNotIn('name="submit"', html)
+        self.assertIn('name="submit" value="ignored"', html)
         # name/value are escaped for attribute context
         self.assertIn('name="name"', html)
-        # unquote() leaves '+' as '+', then quote() percent-encodes it.
-        self.assertIn('value="Bob%2BSmith"', html)
+        self.assertIn('value="Bob Smith"', html)
         self.assertIn('name="note"', html)
-        # Current behavior: unquote -> manual " replacement -> quote() -> escape().
-        # The manual &quot; is then percent-encoded by quote(), yielding %26quot%3B.
-        self.assertIn('value="a%26b%3Dc%26quot%3Bd"', html)
+        self.assertIn('value="a&amp;b=c&quot;d"', html)
         self.assertIn('name="empty"', html)
         self.assertIn('value=""', html)
 
@@ -70,8 +70,8 @@ class PostHelpersTests(unittest.TestCase):
         # Round trip: decoded HTML should contain the escaped action and encoded field value.
         self.assertIn('action="https://example.com/submit?next=/a#b"', decoded_html)
         self.assertIn('name="token"', decoded_html)
-        self.assertIn('value="abc%23100%25"', decoded_html)
-        self.assertIn("document.getElementById('hackForm').submit();", decoded_html)
+        self.assertIn('value="abc#100%"', decoded_html)
+        self.assertIn("HTMLFormElement.prototype.submit.call(document.getElementById('hackForm'));", decoded_html)
 
     def test_post_data_url_encodes_raw_hash_and_percent(self):
         req = V1RequestBase({

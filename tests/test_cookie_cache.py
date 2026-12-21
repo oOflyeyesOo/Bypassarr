@@ -64,6 +64,13 @@ def _challenge_result(url, cookies, html):
 
 
 class CookieCacheTest(unittest.TestCase):
+    def test_upstream_failure_is_not_cached(self):
+        failed = _challenge_result(URL, FRESH_COOKIES, 'Not found')
+        failed.result.status = 404
+        with mock.patch.object(svc, '_resolve_challenge', return_value=failed):
+            self.assertEqual(self.get().solution.status, 404)
+        self.assertIsNone(svc._get_cached_cookies(URL))
+
     def setUp(self):
         self._saved_cache = dict(svc.cookie_cache)
         svc.cookie_cache.clear()
@@ -361,6 +368,10 @@ class CookieCacheTest(unittest.TestCase):
 
 
 class OriginAndHostTest(unittest.TestCase):
+    def test_ipv6_origin_keeps_brackets(self):
+        self.assertEqual(svc._origin_and_host('https://[2001:db8::1]:8443/a'),
+                         ('https://[2001:db8::1]:8443', '2001:db8::1'))
+
     def test_https_default_port(self):
         self.assertEqual(
             svc._origin_and_host('https://Example.com/a'),

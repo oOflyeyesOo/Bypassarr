@@ -4,6 +4,16 @@ import flaresolverr_service as svc
 
 
 class ExtractFailureReasonTests(unittest.TestCase):
+    def test_local_policy_failure_is_not_reported_as_external_ip_ban(self):
+        self.assertEqual(svc._extract_failure_reason(
+            '[invalid_url] Browser navigation blocked by URL policy.'), 'invalid_url')
+        self.assertEqual(svc._extract_failure_reason(
+            '[invalid_proxy] Private or local network URLs are not allowed.'), 'invalid_proxy')
+
+    def test_js_timeout_does_not_guess_the_cause(self):
+        self.assertEqual(svc.FAILURE_REASON_LABELS['js_timeout'],
+                         'JavaScript challenge did not clear before the deadline')
+
     def test_explicit_tag_wins_over_keywords(self):
         self.assertEqual(
             svc._extract_failure_reason('Error: [captcha_required] timeout after 60s'),

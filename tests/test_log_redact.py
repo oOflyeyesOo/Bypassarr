@@ -8,6 +8,14 @@ import unittest
 import log_redact as lr
 
 
+class SessionRedactionTest(unittest.TestCase):
+    def test_session_id_hidden_in_both_log_directions(self):
+        data = {'session': 'private-id', 'session_ttl_minutes': 3}
+        for sanitize in (lr.sanitize_request, lr.sanitize_response):
+            self.assertEqual(sanitize(data), {'session': '***', 'session_ttl_minutes': 3})
+            self.assertEqual(data['session'], 'private-id')
+
+
 class RedactUrlTest(unittest.TestCase):
     def test_query_values_masked_names_kept(self):
         self.assertEqual(

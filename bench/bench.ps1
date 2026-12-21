@@ -169,7 +169,22 @@ function Get-ExchangeVerdict {
     $r.Reason = if ($kind) { "transport error ($kind)" } else { 'transport error' }
     return $r
   }
-  if ($HttpCode -ne 200) { $r.Reason = "HTTP $HttpCode from solver"; return $r }
+  if ($HttpCode -ne 200) {
+    $r.Reason = "HTTP $HttpCode from solver"
+    # Bypassarr sends structured failures on 500. Retain only known tags.
+    if ($HttpCode -eq 500) {
+      $failure = ConvertFrom-JsonSafe $Body
+      if ($failure.Ok) {
+        $message = (Get-Field $failure.Value 'message').Value
+        if ($message -is [string] -and $message -cmatch '\[(timeout|js_timeout|busy|captcha_required|turnstile_unsolved|ddos_guard|ip_banned|invalid_url|invalid_proxy)\]') {
+          $tag = $Matches[1]
+          $r.Reason += " ($tag)"
+          if ($tag -in 'timeout', 'js_timeout') { $r.Category = 'TIMEOUT' }
+        }
+      }
+    }
+    return $r
+  }
   if ([string]::IsNullOrWhiteSpace($Body)) { $r.Reason = 'empty body from solver'; return $r }
   $parsed = ConvertFrom-JsonSafe $Body
   if (-not $parsed.Ok) { $r.Reason = 'non-JSON body from solver'; return $r }

@@ -27,5 +27,9 @@ jobs:
         run: |
           docker compose exec -T bypassarr python - < tests/test_cookie_cache.py
           docker compose exec -T bypassarr python - < tests/test_log_redact.py
-      - name: Require both same-host requests to return the requested page
+      - name: Verify same-host pages, session cookies, cleanup and POST form encoding
         run: docker compose exec -T bypassarr python - < tests/docker_pages.py
+      - name: Verify JavaScript rendering, delayed changes and final navigation URL
+        run: docker compose exec -T bypassarr python - < tests/docker_javascript.py
+      - name: Verify Chrome redirect and subresource policy
+        run: docker compose run --rm -T --no-deps bypassarr python - < tests/docker_guard.py

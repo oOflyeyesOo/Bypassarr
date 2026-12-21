@@ -35,6 +35,54 @@ def _close_coro(coro):
 
 
 class SessionLockSerializationTest(unittest.TestCase):
+    def test_timed_out_destroy_never_closes_a_busy_session_later(self):
+        storage = sessions.SessionsStorage()
+        session = _make_session()
+        storage.sessions['s1'] = session
+        session.lock = storage._id_lock('s1')
+        req = V1RequestBase({'cmd': 'sessions.destroy', 'session': 's1', 'maxTimeout': 50})
+        results = []
+
+        with mock.patch.object(svc, 'SESSIONS_STORAGE', storage), \
+                mock.patch.object(sessions.utils, 'close_browser') as close, \
+                self.assertLogs(level='INFO') as logs:
+            worker = threading.Thread(target=lambda: results.append(svc.controller_v1_endpoint(req)))
+            with session.lock:
+                worker.start()
+                worker.join(timeout=1)
+                finished = not worker.is_alive()
+            worker.join(timeout=1)
+            self.assertTrue(finished)
+            self.assertIn('[timeout]', results[0].message)
+            self.assertIn('last_stage=session_destroy', str(logs.output))
+            self.assertIs(storage.sessions['s1'], session)
+            close.assert_not_called()
+            self.assertTrue(storage.destroy('s1'))
+            close.assert_awaited_once_with(session.browser)
+
+    def test_busy_session_lookup_respects_request_timeout(self):
+        storage = sessions.SessionsStorage()
+        req = V1RequestBase({'session': 's1', 'maxTimeout': 50})
+        errors = []
+
+        def worker():
+            try:
+                svc._resolve_challenge(req, 'GET')
+            except Exception as exc:
+                errors.append(str(exc))
+
+        with mock.patch.object(svc, 'SESSIONS_STORAGE', storage), \
+                mock.patch.object(storage, '_create_locked') as create:
+            thread = threading.Thread(target=worker)
+            with storage._id_lock('s1'):
+                thread.start()
+                thread.join(timeout=1)
+                finished = not thread.is_alive()
+            thread.join(timeout=1)
+            self.assertTrue(finished)
+            create.assert_not_called()
+            self.assertIn('Timeout', errors[0])
+
     def test_concurrent_solves_on_same_session_do_not_overlap(self):
         session = _make_session()
         events = []

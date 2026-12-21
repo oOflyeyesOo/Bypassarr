@@ -5,6 +5,25 @@ from unittest import mock
 import utils
 
 
+class EventLoopStartupTests(unittest.TestCase):
+    def test_failed_thread_start_allows_retry(self):
+        with mock.patch.object(utils, '_loop', None), \
+                mock.patch.object(utils, '_loop_thread', None), \
+                mock.patch.object(utils, 'asyncio') as aio, \
+                mock.patch.object(utils, 'threading') as threads:
+            first, second = mock.Mock(), mock.Mock()
+            aio.new_event_loop.side_effect = [first, second]
+            threads.Thread.return_value.start.side_effect = [RuntimeError, None]
+            with self.assertRaises(RuntimeError):
+                utils._ensure_event_loop()
+            first.close.assert_called_once()
+            self.assertIsNone(utils._loop)
+            utils._ensure_event_loop()
+            utils._ensure_event_loop()
+            self.assertIs(utils._loop, second)
+            self.assertEqual(threads.Thread.call_count, 2)
+
+
 class UtilsConfigTests(unittest.TestCase):
     def test_get_config_log_html_default_false(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -62,8 +81,9 @@ class GetUserAgentTests(unittest.TestCase):
         tab = mock.MagicMock()
         tab.send.return_value = 'send_coro'
 
-        def _fake_run(coro):
+        def _fake_run(coro, timeout=None):
             if coro == 'browser_coro':
+                self.assertEqual(timeout, 60)
                 return browser, tab
             if coro == 'send_coro':
                 return ('1.3', 'Chrome/159.0', 'rev', 'Mozilla/5.0 HeadlessChrome/159.0', 'V8')
@@ -85,7 +105,7 @@ class GetUserAgentTests(unittest.TestCase):
         tab.send.return_value = 'send_coro'
         tab.evaluate.return_value = 'eval_coro'
 
-        def _fake_run(coro):
+        def _fake_run(coro, timeout=None):
             if coro == 'browser_coro':
                 return browser, tab
             if coro == 'send_coro':

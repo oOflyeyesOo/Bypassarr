@@ -53,6 +53,28 @@ class ProbeAllowedTests(unittest.TestCase):
             self.assertFalse(svc._probe_allowed(req), case)
 
 
+class ProbeUrllibTests(unittest.TestCase):
+    def test_reuse_does_not_retain_headers_or_disable_redirect_checks(self):
+        import threading
+        import urllib.request
+
+        with mock.patch.object(svc, '_probe_worker', threading.local()), \
+                mock.patch.object(svc, '_new_probe_opener', wraps=svc._new_probe_opener) as build, \
+                mock.patch.object(urllib.request.OpenerDirector, 'open') as send:
+            response = send.return_value.__enter__.return_value
+            response.read.return_value = b'ok'
+            response.headers.get_content_charset.return_value = 'utf-8'
+            svc._probe_fetch_urllib('https://example.com/', {'X-Test': 'first'}, 1)
+            svc._probe_fetch_urllib('https://example.org/', {}, 1)
+            build.assert_called_once()
+            self.assertFalse(send.call_args.args[0].has_header('X-test'))
+            handler = next(h for h in svc._probe_worker.opener.handlers
+                           if isinstance(h, urllib.request.HTTPRedirectHandler))
+            with mock.patch.object(svc, 'ALLOW_PRIVATE_URLS', False):
+                with self.assertRaisesRegex(Exception, 'invalid_url'):
+                    handler.redirect_request(None, None, 302, '', {}, 'http://localhost/')
+
+
 class ProbeCurlCffiTests(unittest.TestCase):
     def test_uses_curl_cffi_when_installed_and_validates_redirects(self):
         calls = []

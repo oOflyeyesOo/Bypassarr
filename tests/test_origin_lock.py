@@ -31,6 +31,12 @@ CACHED = {
 
 
 class OriginSolveLockTest(unittest.TestCase):
+    def test_failed_acquire_does_not_leak_origin(self):
+        with self.assertRaises(OverflowError):
+            with svc._origin_solve_lock(URL, threading.TIMEOUT_MAX * 2):
+                self.fail('invalid timeout accepted')
+        self.assertNotIn(ORIGIN, svc._origin_locks)
+
     def test_same_origin_is_serialized(self):
         order = []
         first_in = threading.Event()
@@ -115,7 +121,9 @@ class OriginSolveLockTest(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.09)
         self.assertLess(elapsed, 1.0)
 
-    def test_get_rechecks_cache_after_waiting(self):
+    @mock.patch('socket.getaddrinfo', return_value=[
+        (2, 1, 6, '', ('93.184.216.34', 0))])
+    def test_get_rechecks_cache_after_waiting(self, _dns):
         req = V1RequestBase({
             'cmd': 'request.get',
             'url': URL,

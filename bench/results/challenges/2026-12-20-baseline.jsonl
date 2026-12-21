@@ -1,0 +1,2 @@
+{"label":"BypassarrBefore","demo":"cloudflare-challenge","url":"https://www.scrapingcourse.com/cloudflare-challenge","result":"TIMEOUT","ms":57686.8,"httpStatus":500,"pageStatus":0,"reason":"HTTP 500 from solver (js_timeout)","measuredAt":"2026-12-20T18:07:39.3423464-06:00"}
+{"label":"BypassarrBefore","demo":"cf-antibot","url":"https://www.scrapingcourse.com/login/cf-antibot","result":"TIMEOUT","ms":57986.5,"httpStatus":500,"pageStatus":0,"reason":"HTTP 500 from solver (js_timeout)","measuredAt":"2026-12-20T18:08:41.4674383-06:00"}

@@ -1,5 +1,108 @@
 # Benchmarks
 
+## Local JavaScript rendering comparison
+
+### Lifecycle diagnostics enabled
+
+Two additional rounds per image used the same local fixtures in network-disabled containers. Each service passed all six checks for rendered content, HTTP status and final URL. The cells show both client timings in milliseconds, in run order. The delayed fixtures request a one-second wait.
+
+| Image | DOM ready | Delayed update | Delayed redirect |
+| --- | ---: | ---: | ---: |
+| Bypassarr `5a2461b73265` | 901 / 1016 | 1854 / 1911 | 1828 / 1863 |
+| FlareSolverr `c80ae007ce2c` | 2316 / 2260 | 3211 / 3269 | 3258 / 3411 |
+| Byparr `c66fa161187b` | 2793 / 2073 | 5950 / 2661 | 2738 / 4024 |
+
+Across the six Bypassarr summaries, startup took 409–499 ms, document readiness 16–95 ms, and cleanup 42–91 ms. All six reported successful cleanup. These ranges apply only to the local fixtures. No per-stage trace exists for the historical live timeout.
+
+### Earlier single run
+
+Each service returned the expected generated text, final URL and status for all three [ordinary JavaScript fixtures](../tests/docker_javascript.py). Timings are single observations in milliseconds with fresh browser requests, two CPUs, a 3 GiB memory cap and no external network. Both delayed tests include a requested one-second wait.
+
+| Image | DOM ready | Delayed update | Delayed redirect |
+| --- | ---: | ---: | ---: |
+| Bypassarr `0a20bdce5a56` | 921 | 1,867 | 1,886 |
+| FlareSolverr `c80ae007ce2c` | 2,277 | 3,282 | 3,439 |
+| Byparr `c66fa161187b` | 5,320 | 4,594 | 2,892 |
+
+This comparison did not reproduce the public JavaScript timeout. These tests exercise ordinary browser behavior only. The live release criterion remains open.
+
+## Live release comparison (2026-12-20)
+
+The first pass used the same two ScrapingCourse test pages, one GET per page and a fresh container for each combination. Each container had two CPUs, 3 GiB memory, 1 GiB shared memory and a 60-second request budget. Success required the expected page content. The concurrent local soak shared this host and some checks overlapped. These are single observations. They cannot establish a stable speed ranking.
+
+| Solver | JavaScript demo | Login demo | Example Domain |
+| --- | ---: | ---: | ---: |
+| Bypassarr initial `0ba60caa8c4e` | HTTP 500 (57.74 s) | HTTP 500 (57.81 s) | 2.52 s |
+| FlareSolverr `c80ae007ce2c` | Pass 15.99 s | Pass 14.85 s | 4.46 s |
+| Reclassified `586e9790eb5b` | HTTP 500 (61.04 s) | HTTP 500 (60.89 s) | 1.92 s |
+| Byparr `c66fa161187b` | Pass 14.99 s | Pass 14.96 s | 2.96 s |
+| Obscura `01f88428c639` | API error (61.05 s) | API error (61.22 s) | 0.16 s |
+
+The [initial comparison](../bench/results/challenges/2026-12-20-release.jsonl) recorded generic HTTP 500 responses. The benchmark now recognizes an allowlist of failure tags without copying arbitrary solver messages. The [patched Bypassarr recheck](../bench/results/challenges/2026-12-20-recheck.jsonl) on `8ee164304613` timed out on JavaScript at 57.92 s and passed login at 9.85 s. The [earlier Bypassarr build](../bench/results/challenges/2026-12-20-baseline.jsonl) also reported a JavaScript timeout. The cause remains unresolved.
+
+Example Domain and HTTPBingo were separate single-request checks. Each solver returned the expected Example Domain text. All five initially returned `solution.status=200` for HTTPBingo's 418 fixture. After the fix, Bypassarr returned 418 and followed a one-hop public redirect to the expected page. The outer API status remained 200 for successful retrieval.
+
+### Extended local soak and integration
+
+Four workers used four persistent sessions with distinct local origins and a unique marker per request. Each row covers a separate image. The containers had no external network, a 3 GiB cap and two CPUs each. Some runs overlapped, so throughput includes host contention. The [batch records](../bench/results/2026-12-20-soak.jsonl) also include warmup and sequential checks, excluded below.
+
+| Build | Concurrent requests verified | Elapsed | Requests/s | Peak MiB | After cleanup MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial `0ba60caa8c4e` | 7,200/7,200 | 773.5 s | 9.31 | 1,135 | 86 |
+| HTTP status fix `dcdaf6033a75` | 2,400/2,400 | 244.4 s | 9.82 | 1,096 | 94 |
+| Fragment navigation fix `8ee164304613` | 400/400 | 36.2 s | 11.05 | 1,086 | 79 |
+
+Each run ended with zero active solves and zero temporary browser profiles. Median memory across the first and last ten batches of the longest run increased from 1,035 to 1,118 MiB. The increase cleared when the sessions closed. Whether memory stabilizes in sessions lasting hours remains untested.
+
+Prowlarr 3.1.0.5799 passed [proxy registration and search](TESTING.md#live-prowlarr-integration) on the final build. The check used a live Servarr ping and a synthetic Newznab indexer. The indexer observed the initial request, browser visit and successful cookie retry during registration and search. No production indexer or streaming service was used.
+
+## Local release checks (2026-12-20)
+
+The [release harness](../bench/release.py) serves a different path on every GET. A successful response must contain the exact path marker, API success and solution status 200. Each solver ran alone under Docker with two CPUs, 3 GiB of memory, 1 GiB of shared memory and no external network. A separate client shared the solver's network namespace. The fixture requires private URLs, so these timings exclude public DNS and the browser request policy. No third-party site or challenge was involved.
+
+Each cell shows median / p95 milliseconds for verified responses. Tests used one warmup, ten sequential requests without a session, ten using one session, then forty requests across four origins and sessions with four workers. The sequential p95 is the maximum of ten observations. Local image IDs identify the tested builds. Small samples and host load make close rankings uncertain.
+
+| Image or mode | No session | Reused session | Four workers | Correct with four workers |
+| --- | ---: | ---: | ---: | ---: |
+| Bypassarr before this pass `bcd10addf544` | 1092 / 1372 | 51 / 407 | 384 / 589 | 40/40 |
+| Bypassarr Chrome `f557f07717da` | 937 / 1056 | 60 / 399 | 289 / 486 | 40/40 |
+| Same build with a 512 MiB tmpfs at `/tmp` | 865 / 905 | 47 / 326 | 283 / 487 | 40/40 |
+| Same build with `HTTP_PROBE_FIRST=true` | 3 / 49 | 55 / 404 | 310 / 491 | 40/40 |
+| FlareSolverr 3.5.2 `c80ae007ce2c` | 2512 / 3011 | 179 / 1300 | 483 / 1009 | 40/40 |
+| Reclassified 3.9.0 `586e9790eb5b` | 0/10 correct | 82 / 586 | 204 / 510 | 38/40 |
+| Byparr `c66fa161187b` | 3204 / 5231 | HTTP 502 on creation | unavailable | unavailable |
+| Obscura `01f88428c639` | 12 / 14 | 13 / 15 | incomplete | 4/40 |
+
+Obscura exited during concurrent requests in two runs. Docker reported exit 133 and no OOM kill in the repeat shown above. Byparr returned 502 during session setup in the isolated environment. Reclassified passed warmup but failed the ten subsequent page checks. These observations apply to the tested versions and configuration.
+
+The probe returns raw HTTP for eligible anonymous requests. Session traffic still runs through Chrome. Reusing the urllib opener per worker reduced the local plain GET median from 29 to 3 ms, while p95 went from 33 to 49 ms. Keep the probe disabled when the caller needs JavaScript-rendered content. The tmpfs experiment trades memory for reduced disk activity. Size it for the actual number of browser profiles.
+
+### Sustained run
+
+The Chrome candidate `593d2008005c` completed 1,200/1,200 requests in 30 batches over about 94 seconds (12.7 verified requests/s). This run used the client inside the solver container to measure cgroup memory including the client. Memory was 85 MiB after the no-session series, peaked at 1,102 MiB and fell to 80 MiB after destroying four sessions. The service reported zero failures, zero active solves and a peak of four. This is a short stress test. The final image also includes the HTTP opener change, startup probe timeout and earlier deadline accounting.
+
+### Reproduce
+
+From PowerShell, build the local image and run the sustained check in an isolated container. The harness uses Linux cgroup v2 counters when available.
+
+```powershell
+docker build -t bypassarr-release:local .
+$id = docker run --rm -d --network none --memory 3g --cpus 2 --shm-size 1g --security-opt no-new-privileges -e ALLOW_PRIVATE_URLS=true bypassarr-release:local
+if (!$id) { throw 'Container failed to start' }
+try {
+    Get-Content -Raw bench/release.py | docker exec -i $id python - 30
+    if ($LASTEXITCODE) { throw 'Release checks failed' }
+} finally {
+    docker stop -t 3 $id
+}
+```
+
+For comparisons, substitute the desired solver image on the `docker run` line, and replace the `docker exec` pipeline with the one below. For Obscura append `solverr --allow-private-network` after its image name. Keep these private URL settings confined to the isolated benchmark.
+
+```powershell
+Get-Content -Raw bench/release.py | docker run --rm -i --network "container:$id" bypassarr-release:local python - 1 --client
+```
+
 Point-in-time observations from local Docker builds and public demo pages — not guarantees. Cloudflare behavior, target state, IP reputation, network path, and browser version all affect real-world results.
 
 ## Fresh cross-solver Docker suite (2026-12-19)

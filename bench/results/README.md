@@ -1,11 +1,12 @@
 # Benchmark Results
 
-Sanitized local benchmark records from two harnesses. Single runs are point-in-time observations, not guarantees; compare medians across repeated runs and note the browser/image build used.
+Sanitized local benchmark records. Single runs are point-in-time observations. Compare medians across repeated runs and note the browser/image build used.
 
 ## Layout
 
 - [`challenges/`](challenges/) — records from `bench/bench.ps1 -Challenges` against the Scraping Course Cloudflare demos (`cloudflare-challenge`, `cf-antibot`).
 - [`stacks/`](stacks/) — records from `bench/stack_bench.py --json <file>` comparing alternate browser stacks.
+- [`2026-12-20-soak.jsonl`](2026-12-20-soak.jsonl) — per-batch latency, correctness, and cgroup memory observations from `bench/release.py`. Latencies are milliseconds for each batch, memory includes the client, and warmup and sequential checks are separate from the four-worker measurements.
 - [`2026-12-18-local.md`](2026-12-18-local.md) — narrative summary for the 2026-12-18 local container overhead and challenge run.
 
 ## Index
@@ -14,6 +15,9 @@ Sanitized local benchmark records from two harnesses. Single runs are point-in-t
 
 | File | Records | Pass | Notes |
 | --- | ---: | ---: | --- |
+| [2026-12-20-release.jsonl](challenges/2026-12-20-release.jsonl) | 10 | 4/10 | Five images, two demos each. FlareSolverr and Byparr passed both. |
+| [2026-12-20-recheck.jsonl](challenges/2026-12-20-recheck.jsonl) | 2 | 1/2 | Bypassarr `8ee164304613` passed the login demo. JavaScript timed out. |
+| [2026-12-20-baseline.jsonl](challenges/2026-12-20-baseline.jsonl) | 2 | 0/2 | Earlier Bypassarr `bcd10addf544` timed out on both. |
 | `2026-12-18-bypassarr-challenges.jsonl` | 2 | 2/2 | Initial Bypassarr demo run (`cloudflare-challenge`, `cf-antibot`). |
 | `2026-12-18-bypassarr-challenges-latest.jsonl` | 2 | 2/2 | Fresh `bypassarr:latest` build after cache-read gate (`185fe9d`). |
 | `2026-12-18-nodriver-challenges-compare.jsonl` | 12 | 12/12 | Repeat comparison run for `nodriver`. |

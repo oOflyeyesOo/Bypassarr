@@ -47,6 +47,8 @@ class ValidateRequestUrlTest(unittest.TestCase):
             'http://172.16.0.5/',
             'http://100.64.0.1/',
             'http://0.0.0.0/',
+            'http://224.0.0.1/',
+            'http://[ff02::1]/',
             'http://[fd00::1]/',
             'http://[fe80::1]/',
         )
@@ -100,6 +102,15 @@ class ValidateProxyTest(unittest.TestCase):
 
 
 class CommandValidationTest(unittest.TestCase):
+    def test_post_rejects_non_string_body_before_solving(self):
+        for body in ({'q': 'anime'}, [], 1, False):
+            req = svc.V1RequestBase({'cmd': 'request.post', 'url': 'https://1.1.1.1/',
+                                     'postData': body})
+            with self.subTest(body=body), patch.object(svc, '_resolve_challenge') as solve:
+                with self.assertRaisesRegex(Exception, "'postData' must be a string"):
+                    svc._controller_v1_handler(req)
+                solve.assert_not_called()
+
     def test_post_requires_url_before_solving(self):
         req = svc.V1RequestBase({'cmd': 'request.post', 'postData': 'a=b'})
         with patch.object(svc, '_resolve_challenge') as solve:
