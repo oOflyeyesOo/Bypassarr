@@ -116,8 +116,8 @@ After fixing closed-shadow-root `xdotool` clicks, click-budget accounting on mis
 | `nowsecure.nl` | **PASS** | 6.75 s | Yes | Classic Cloudflare bot-management test |
 | `scrapingcourse.com/antibot-challenge` | **PASS** | 10.19 s | Yes | Anti-bot challenge page |
 | `nopecha.com/demo/cloudflare` | **PASS** | 13.57 s | Yes | NopeCHA Cloudflare demo |
-| `2captcha.com/demo/cloudflare-turnstile` | HTTP 200 | 1.73 s | — | Embedded Turnstile form loaded with no interstitial |
-| `bot.sannysoft.com` | HTTP 200 | 1.06 s | — | Diagnostic page loaded (`title='Antibot'`) |
+| `2captcha.com/demo/cloudflare-turnstile` | **PASS** (`tabs_till_verify=1`) | 22.5 s | — | Acquired 21-char `turnstile_token` (6.65 s was site `document_ready`; plain GET loads HTTP 200 with no interstitial) |
+| `bot.sannysoft.com` | **24 / 25** | 1.06 s | — | After enabling SwiftShader WebGL in Linux containers (`WebGL Vendor: Google Inc. (Google)` PASS; renderer honestly reports SwiftShader) |
 
 ## Fresh cross-solver Docker suite (2026-12-19)
 

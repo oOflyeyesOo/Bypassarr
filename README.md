@@ -22,7 +22,7 @@ Under the hood, a single Docker container drives real Chrome directly via `nodri
 - **Per-origin `cf_clearance` cookie cache:** Reuses clearances for eligible anonymous cookie-only reads (`COOKIE_CACHE_TTL`).
 - **Turnstile token cache & widget finder:** Caches solved Turnstile tokens per sitekey/origin (`TURNSTILE_CACHE_TTL`), finds iframes inside closed shadow roots, and clicks via real X11 (`xdotool`) or CDP events.
 - **Optional no-browser HTTP probe (`HTTP_PROBE_FIRST`):** Tries a fast GET first and skips launching Chrome when no Cloudflare challenge is present — automatically using `curl_cffi` Chrome TLS impersonation when installed, or stdlib `urllib` otherwise.
-- **Smart session lifecycle:** Reuses persistent browser sessions with TTL, auto-recreates dead browsers, serializes per-session access cleanly (`weakref` locks), and recycles Linux Chrome subtrees that exceed `SESSION_MAX_MEMORY_MB`.
+- **Smart session lifecycle:** Reuses persistent browser sessions with TTL, auto-recreates dead browsers, serializes per-session access cleanly (`weakref` locks), auto-closes forgotten idle sessions (`SESSION_IDLE_TTL_SECONDS`), and recycles Linux Chrome subtrees that exceed `SESSION_MAX_MEMORY_MB`.
 - **Per-origin solve locking & bounded concurrency:** Prevents duplicate concurrent solves on the same site and caps parallel browsers with `MAX_CONCURRENT_SOLVES`.
 - **Live `/stats` dashboard & failure breakdown:** Dark-mode web page at `/stats` (plus `/stats?format=json`) showing request counts, cache hit rate, uptime, concurrency, browser versions, and recent failures.
 - **Proxy & captcha solver support:** Global or per-request HTTP/HTTPS/SOCKS proxies, plus optional `capsolver` and `twocaptcha` hooks with bounded timeouts and redacted errors.
@@ -35,7 +35,9 @@ Under the hood, a single Docker container drives real Chrome directly via `nodri
 
 The December 20 Docker checks measured median local page times of **937 ms with a fresh browser** and **60 ms with a reused session**. The public results varied. Bypassarr timed out on the JavaScript demo and passed the login demo on a second build. FlareSolverr and Byparr passed both in the comparison run. See the [release results and limitations](docs/BENCHMARKS.md) before choosing a deployment.
 
-**What about lighter TLS-only clients?** `curl_cffi`, `primp`, `tls-client`, `cloudscraper`, and `urllib` all scored **0/6** against the same Cloudflare demos because TLS impersonation alone cannot run JS/Turnstile challenges — which is why Bypassarr uses real Chrome (and optionally uses `curl_cffi` on `HTTP_PROBE_FIRST` for non-challenge pages). Full results — including fresh headed engine tests (`nodriver`, `zendriver`, `patchright`, `camoufox`) — are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+**What about lighter TLS-only clients?** `curl_cffi`, `primp`, `tls-client`, `cloudscraper`, and `urllib` all scored **0/6** against the same Cloudflare demos because TLS impersonation alone cannot run JS/Turnstile challenges — which is why Bypassarr uses real Chrome (and optionally uses `curl_cffi` on `HTTP_PROBE_FIRST` for non-challenge pages).
+
+**Extended live verification (`v3.9.2`, 2026-12-21):** **12/12 PASS** across two 6-run suites on Scraping Course (avg dropped from **13.01 s → 8.89 s**, fastest **`5.50 s`**), plus **PASS** with `cf_clearance` on `nowsecure.nl` (**6.75 s**), `scrapingcourse.com/antibot-challenge` (**10.19 s**), and `nopecha.com/demo/cloudflare` (**13.57 s**); embedded interactive Turnstile token acquired on `2captcha.com/demo/cloudflare-turnstile` (`tabs_till_verify=1`); and **`24/25`** on `bot.sannysoft.com` with SwiftShader WebGL enabled. Full results — including headed raw engine tests (`nodriver`, `zendriver`, `patchright`, `camoufox`) — are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Built-in stats dashboard
 
@@ -118,6 +120,7 @@ The defaults work for most setups. To change one, add it as an environment varia
 | `HTTP_PROBE_FIRST` | `false` | Try a plain HTTP request first and skip Chrome when there's no Cloudflare challenge |
 | `MAX_CONCURRENT_SOLVES` | auto (~1 per 3 cores) | Limit how many Chrome instances solve at the same time (`0` disables) |
 | `SESSION_MAX_MEMORY_MB` | `2048` | Restart a session browser on Linux if its RAM exceeds this ceiling (`0` disables) |
+| `SESSION_IDLE_TTL_SECONDS` | `1800` | Auto-close idle sessions after this many seconds (`0` disables) |
 | `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | *(none)* | Default outbound proxy (can still be overridden per request) |
 | `CAPTCHA_SOLVER` / `CAPTCHA_API_KEY` | `none` / *(none)* | Optional `capsolver` or `twocaptcha` fallback for tough challenges |
 | `ALLOW_PRIVATE_URLS` | `false` | Allow local/private network target URLs (enable only on a trusted network) |

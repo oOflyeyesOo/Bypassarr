@@ -1409,10 +1409,13 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: fl
 
         # Wait for the widget to publish a token instead of reading once and
         # sleeping a fixed second: the promise resolves the moment the
-        # response input changes, bounded by the remaining budget.
-        wait_ms = 5000
+        # response input changes, bounded by the remaining budget. Use a
+        # progressive cap: 4s after click #1 (in case the widget was still
+        # arming), 8s thereafter so we never hammer Turnstile.
+        cap_ms = 4000 if verify_clicks == 1 else 8000
+        wait_ms = cap_ms
         if deadline is not None:
-            wait_ms = max(100, min(8000, int((deadline - time.time()) * 1000)))
+            wait_ms = max(100, min(cap_ms, int((deadline - time.time()) * 1000)))
         token_value = await tab.evaluate(_turnstile_wait_js(wait_ms), await_promise=True)
         if token_value and token_value != current_value:
             logging.debug("Turnstile token acquired (%d chars)",
