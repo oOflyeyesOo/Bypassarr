@@ -219,6 +219,15 @@ async def get_browser(proxy: dict = None):
         '--disable-blink-features=AutomationControlled',
     ]
 
+    # Modern Chrome disables software WebGL on Linux by default, causing
+    # canvas.getContext('webgl') to return null in containerized Xvfb runs.
+    if os.name != 'nt':
+        browser_args.extend([
+            '--use-gl=angle',
+            '--use-angle=swiftshader-webgl',
+            '--enable-unsafe-swiftshader',
+        ])
+
     # '--ignore-certificate-errors' is a TLS-fingerprint tell, but users
     # behind MITM proxies need it; opt out with IGNORE_CERTIFICATE_ERRORS=false.
     if os.environ.get('IGNORE_CERTIFICATE_ERRORS', 'true').lower() != 'false':

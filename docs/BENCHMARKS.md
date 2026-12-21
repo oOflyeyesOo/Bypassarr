@@ -105,6 +105,20 @@ Get-Content -Raw bench/release.py | docker run --rm -i --network "container:$id"
 
 Point-in-time observations from local Docker builds and public demo pages — not guarantees. Cloudflare behavior, target state, IP reputation, network path, and browser version all affect real-world results.
 
+## Extended live Cloudflare suite (2026-12-21, fresh container per site)
+
+After fixing closed-shadow-root `xdotool` clicks, click-budget accounting on misses, non-blocking `xdotool` calls, and adding a progressive `4 s` retry cooldown after the first Turnstile click (HEAD `2ba6014`), Bypassarr passed **100%** of real Cloudflare interstitial solves across **5 distinct public test sites**:
+
+| Site | Result | Time | `cf_clearance` | Notes |
+| --- | --- | ---: | :---: | --- |
+| `scrapingcourse.com/cloudflare-challenge` | **3/3 PASS** | 5.50–10.19 s | Yes | Progressive `4 s` retry cut avg from 13.01 s → 8.89 s |
+| `scrapingcourse.com/login/cf-antibot` | **3/3 PASS** | 10.18–10.39 s | Yes | Login form marker verified |
+| `nowsecure.nl` | **PASS** | 6.75 s | Yes | Classic Cloudflare bot-management test |
+| `scrapingcourse.com/antibot-challenge` | **PASS** | 10.19 s | Yes | Anti-bot challenge page |
+| `nopecha.com/demo/cloudflare` | **PASS** | 13.57 s | Yes | NopeCHA Cloudflare demo |
+| `2captcha.com/demo/cloudflare-turnstile` | HTTP 200 | 1.73 s | — | Embedded Turnstile form loaded with no interstitial |
+| `bot.sannysoft.com` | HTTP 200 | 1.06 s | — | Diagnostic page loaded (`title='Antibot'`) |
+
 ## Fresh cross-solver Docker suite (2026-12-19)
 
 One fresh container per solver/demo (`pwsh bench/run-local.ps1 -All -Challenges`). Every solver passed both Scraping Course demos (HTTP 200, expected content marker present, no challenge interstitial). Recorded in [bench/results/challenges/2026-12-19-suite-challenges.jsonl](../bench/results/challenges/2026-12-19-suite-challenges.jsonl).
