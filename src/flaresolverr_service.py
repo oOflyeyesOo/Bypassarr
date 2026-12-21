@@ -1148,6 +1148,7 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
             # The checkbox sits at the left edge, vertically centered.
             x = float(rect['x']) + 30 + random.uniform(-2, 2)
             y = float(rect['y']) + float(rect['h']) / 2 + random.uniform(-1, 1)
+            win_geo = rect
         else:
             # The iframe may live in a closed shadow root where page JS
             # cannot see it; walk the pierced DOM tree instead.
@@ -1155,18 +1156,32 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
             if not box:
                 return False
             x, y = box
+            x += random.uniform(-2, 2)
+            y += random.uniform(-1, 1)
+            # Still query window geometry so closed-shadow-root widgets get
+            # a real X11 xdotool click instead of falling back to CDP events.
+            try:
+                raw_win = await tab.evaluate("""JSON.stringify({
+                    sx: window.screenX, sy: window.screenY,
+                    dx: window.outerWidth - window.innerWidth,
+                    dy: window.outerHeight - window.innerHeight})""")
+                win_geo = json.loads(raw_win) if raw_win else None
+            except Exception:
+                win_geo = None
         # Prefer a real OS-level click: CDP-dispatched clicks carry
         # iframe-relative screenX/screenY, which Turnstile treats as a bot
         # signal. xdotool sends real X11 events with true screen coordinates.
-        if rect and os.environ.get('DISPLAY') and shutil.which('xdotool'):
+        if win_geo and os.environ.get('DISPLAY') and shutil.which('xdotool'):
             try:
-                sx = int(float(rect['sx']) + float(rect['dx']) + x)
-                sy = int(float(rect['sy']) + float(rect['dy']) + y)
+                sx = int(float(win_geo['sx']) + float(win_geo['dx']) + x)
+                sy = int(float(win_geo['sy']) + float(win_geo['dy']) + y)
                 subprocess.run(['xdotool', 'mousemove', str(sx), str(sy)],
                                timeout=3, capture_output=True, check=False)
-                subprocess.run(['xdotool', 'click', '1'],
-                               timeout=3, capture_output=True, check=False)
-                return True
+                await asyncio.sleep(0.05)
+                click_res = subprocess.run(['xdotool', 'click', '1'],
+                                           timeout=3, capture_output=True, check=False)
+                if click_res.returncode == 0:
+                    return True
             except Exception:
                 pass
                 # Approach along a quadratic Bezier with a random control point
@@ -1191,14 +1206,15 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
         return False
 
 
-async def click_verify_async(tab, num_tabs: int = 1):
+async def click_verify_async(tab, num_tabs: int = 1) -> bool:
     clicked = await _click_turnstile_checkbox_async(tab)
     if clicked:
         logging.debug("Cloudflare Turnstile checkbox clicked by mouse position.")
+        return True
     else:
         try:
             logging.debug("Try to find the Cloudflare verify checkbox...")
-            await asyncio.sleep(5)
+            await asyncio.sleep(2)
             for _ in range(num_tabs):
                 await tab.send(cdp_input.dispatch_key_event(
                     type_="keyDown", key="Tab", code="Tab",
@@ -1880,14 +1896,19 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             if verify_clicks >= 4:
                 logging.debug("Skipping verify click (click budget spent)")
             elif now - last_click_at >= 8:
-                last_click_at = now
-                verify_clicks += 1
-                # Never let one click cycle (which can sleep 5s internally)
-                # run past the solve deadline into the outer maxTimeout.
+                # Never let one click cycle run past the solve deadline into the outer maxTimeout.
                 try:
-                    await asyncio.wait_for(click_verify_async(tab),
-                                           timeout=max(0.1, deadline - time.time()))
+                    did_click = await asyncio.wait_for(
+                        click_verify_async(tab),
+                        timeout=max(0.1, deadline - time.time()))
+                    if did_click:
+                        last_click_at = now
+                        verify_clicks += 1
+                    else:
+                        # No iframe yet: retry shortly without burning the 4-click budget.
+                        last_click_at = now - 5
                 except asyncio.TimeoutError:
+                    last_click_at = now
                     logging.debug("Verify click cycle cut short by the deadline")
             else:
                 logging.debug("Skipping verify click (rate limit)")
