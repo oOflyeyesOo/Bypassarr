@@ -1175,11 +1175,13 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
             try:
                 sx = int(float(win_geo['sx']) + float(win_geo['dx']) + x)
                 sy = int(float(win_geo['sy']) + float(win_geo['dy']) + y)
-                subprocess.run(['xdotool', 'mousemove', str(sx), str(sy)],
-                               timeout=3, capture_output=True, check=False)
+                await asyncio.to_thread(
+                    subprocess.run, ['xdotool', 'mousemove', str(sx), str(sy)],
+                    timeout=3, capture_output=True, check=False)
                 await asyncio.sleep(0.05)
-                click_res = subprocess.run(['xdotool', 'click', '1'],
-                                           timeout=3, capture_output=True, check=False)
+                click_res = await asyncio.to_thread(
+                    subprocess.run, ['xdotool', 'click', '1'],
+                    timeout=3, capture_output=True, check=False)
                 if click_res.returncode == 0:
                     return True
             except Exception:
@@ -1889,13 +1891,14 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 if selectors_gone and await _challenge_scripts_gone(tab):
                     break
 
-            # Click verify if stuck, but at most once every 8 seconds and at
-            # most 4 times per solve: hammering the checkbox reads as bot
-            # traffic and can reset the challenge.
+            # Click verify if stuck, with a shorter 4s retry after the very first
+            # click (in case the iframe was still arming) and 8s thereafter, up
+            # to 4 clicks per solve so we never hammer Turnstile.
             now = time.time()
+            cooldown = 4 if verify_clicks == 1 else 8
             if verify_clicks >= 4:
                 logging.debug("Skipping verify click (click budget spent)")
-            elif now - last_click_at >= 8:
+            elif now - last_click_at >= cooldown:
                 # Never let one click cycle run past the solve deadline into the outer maxTimeout.
                 try:
                     did_click = await asyncio.wait_for(
