@@ -335,6 +335,57 @@ def _origin_and_host(url):
     return origin, host
 
 
+def _cookie_applies_to_host(cookie, host):
+    """True if a cookie is applicable to host (RFC-style domain matching).
+
+    A leading dot means a domain cookie (matches host and subdomains). No
+    leading dot means a host-only cookie (exact host match only). Empty or
+    missing domains are never matched.
+    """
+    host = (host or '').lower().strip('.')
+    if not host:
+        return False
+    if isinstance(cookie, dict):
+        raw_domain = str(cookie.get('domain') or '').lower()
+    else:
+        raw_domain = str(getattr(cookie, 'domain', '') or '').lower()
+    if not raw_domain:
+        return False
+    domain_cookie = raw_domain.startswith('.')
+    domain = raw_domain.lstrip('.')
+    if not domain:
+        return False
+    if host == domain:
+        return True
+    return domain_cookie and host.endswith('.' + domain)
+
+
+def _filter_cookies_for_urls(cookies, *urls):
+    """Return cookies applicable to the requested/final page host(s).
+
+    Scopes the browser cookie jar to the target page so unrelated third-party
+    cookies are not leaked to callers (Byparr #409). Both the requested URL and
+    the final navigated URL may be passed; duplicates are ignored.
+    """
+    hosts = []
+    for url in urls:
+        try:
+            host = (urlparse(url or '').hostname or '').lower()
+        except Exception:
+            host = ''
+        if host and host not in hosts:
+            hosts.append(host)
+    if not hosts:
+        return []
+    out = []
+    for cookie in (cookies or []):
+        for host in hosts:
+            if _cookie_applies_to_host(cookie, host):
+                out.append(cookie)
+                break
+    return out
+
+
 def _cookies_for_host(cookies, host):
     """Keep only cookies that are safe to share for the given host.
 
@@ -417,6 +468,15 @@ def _get_cached_cookies(url):
         if entry is not None:
             cookie_cache.pop(origin, None)
     return None
+
+def _pop_cached_cookies(url):
+    """Remove a cached entry for url's origin, if any. No-op when uncached."""
+    origin, _ = _origin_and_host(url)
+    if origin is None:
+        return
+    with _cache_lock:
+        cookie_cache.pop(origin, None)
+
 
 
 def _cache_cookies(url, cookies, user_agent):
@@ -724,6 +784,7 @@ def _probe_without_browser(req: V1RequestBase):
         try:
             import curl_cffi  # noqa: F401
         except ImportError:
+            logging.debug('curl_cffi not available, falling back to urllib probe')
             status, body, resp_headers, final_url, raw_set_cookies = _probe_fetch_urllib(
                 req.url, probe_headers, timeout)
         else:
@@ -932,8 +993,26 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
         res = _cached_cookie_response(req)
         if res is not None:
             return res
+        had_cached_entry = _get_cached_cookies(req.url) is not None
         req.maxTimeout = _remaining_browser_budget(deadline)
         challenge_res = _resolve_challenge(req, 'GET')
+
+        # A cached entry that existed before this real solve is stale when
+        # the origin had to be re-challenged or the solve failed to reuse it.
+        # Pop it so the next request starts fresh; a successful anonymous
+        # solve below will repopulate it (write gate unchanged).
+        if had_cached_entry:
+            solved_challenge_again = (
+                challenge_res.status == STATUS_OK
+                and challenge_res.message == 'Challenge solved!'
+            )
+            solve_failed = (
+                challenge_res.status != STATUS_OK
+                or not challenge_res.result
+                or not (200 <= (challenge_res.result.status or 0) < 300)
+            )
+            if solved_challenge_again or solve_failed:
+                _pop_cached_cookies(req.url)
 
         # Populate the cache from anonymous, successful GETs only.
         if (challenge_res.status == STATUS_OK and challenge_res.result
@@ -1258,7 +1337,6 @@ async def click_verify_async(tab, num_tabs: int = 1) -> bool:
     else:
         try:
             logging.debug("Try to find the Cloudflare verify checkbox...")
-            await asyncio.sleep(2)
             for _ in range(num_tabs):
                 await tab.send(cdp_input.dispatch_key_event(
                     type_="keyDown", key="Tab", code="Tab",
@@ -1268,8 +1346,7 @@ async def click_verify_async(tab, num_tabs: int = 1) -> bool:
                     type_="keyUp", key="Tab", code="Tab",
                     windows_virtual_key_code=9, native_virtual_key_code=9
                 ))
-                await asyncio.sleep(0.1)
-            await asyncio.sleep(1)
+                await asyncio.sleep(0.05)
             await tab.send(cdp_input.dispatch_key_event(
                 type_="keyDown", key=" ", code="Space",
                 windows_virtual_key_code=32, native_virtual_key_code=32
@@ -1285,14 +1362,14 @@ async def click_verify_async(tab, num_tabs: int = 1) -> bool:
     # Try to find and click the "Verify you are human" button
     try:
         logging.debug("Try to find the Cloudflare 'Verify you are human' button...")
-        button = await tab.find("Verify you are human", best_match=True, timeout=2)
+        button = await tab.find("Verify you are human", best_match=True, timeout=1)
         if button:
             await button.click()
             logging.debug("The Cloudflare 'Verify you are human' button found and clicked!")
     except Exception:
         logging.debug("The Cloudflare 'Verify you are human' button not found on the page.")
 
-    await asyncio.sleep(2)
+    return False
 
 
 async def _read_turnstile_token(tab) -> str:
@@ -1653,7 +1730,7 @@ async def _has_cf_clearance(browser, url: str) -> bool:
         if not host:
             return False
         now = time.time()
-        for cookie in await browser.cookies.get_all():
+        for cookie in _filter_cookies_for_urls(await browser.cookies.get_all(), url):
             if (cookie.name or '').lower() != 'cf_clearance' or not cookie.value:
                 continue
             raw_domain = (cookie.domain or '').lower()
@@ -1761,6 +1838,40 @@ async def _guard_browser_requests(tab):
             raise
         tab._request_guard = check
     tab._blocked_document = False
+
+
+async def _wait_page_ready(tab, deadline, max_wait=2.0):
+    """Short bounded wait for initial page load before challenge checks.
+
+    Waits for document.readyState == 'complete' (or returns early on detach/
+    errors). Capped at max_wait and always by the solve deadline. Never hangs.
+    """
+    try:
+        limit = min(max_wait, max(0.0, float(deadline) - time.monotonic()))
+    except Exception:
+        limit = max_wait
+    if limit <= 0:
+        return
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        try:
+            state = await tab.evaluate("document.readyState")
+            if str(state).lower() == 'complete':
+                return
+        except Exception:
+            return
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            await asyncio.sleep(min(0.1, remaining))
+        except Exception:
+            return
+
+
+def _is_target_detached_error(error) -> bool:
+    """True when the CDP target navigated away under an evaluate call."""
+    return 'navigated or closed' in str(error).lower()
 
 
 async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
@@ -1874,6 +1985,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         # Snapshot any pre-existing clearance: only a cookie minted during
         # this solve may serve as the clearance exit signal below.
         clearance_at_start = await _has_cf_clearance(browser, req.url)
+        await _wait_page_ready(tab, deadline)
         while True:
             attempt += 1
 
@@ -1911,18 +2023,29 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
             # Timed out without clearing -> raise a specific, tagged reason
             if time.time() >= deadline:
-                final_type = await _classify_challenge(tab, await tab.evaluate("document.title"))
+                try:
+                    final_type = await _classify_challenge(tab, await tab.evaluate("document.title"))
+                except Exception as e:
+                    if not _is_target_detached_error(e):
+                        raise
+                    final_type = challenge_type
                 _raise_unsolved(final_type, has_solver)
 
             logging.debug("Waiting for challenge to be solved (attempt %d, type=%s)...", attempt, challenge_type)
 
-            # Poll faster on the first few iterations so the initial verify click
-            # and freshly minted cf_clearance are picked up sooner; keep the 8s
-            # click rate limit and 4-click cap unchanged.
+            # Keep the 8s click rate limit; poll at 0.5s for the first few
+            # attempts, then at the short timeout.
             await asyncio.sleep(0.5 if attempt <= 6 else SHORT_TIMEOUT)
 
             # Check if title has changed
-            current_title = await tab.evaluate("document.title")
+            try:
+                current_title = await tab.evaluate("document.title")
+            except Exception as e:
+                if not _is_target_detached_error(e):
+                    raise
+                # The target navigated mid-poll; re-read the new document.
+                await asyncio.sleep(0.5)
+                continue
             title_changed = True
             for title in CHALLENGE_TITLES:
                 if current_title and title.lower() == current_title.lower():
@@ -1931,10 +2054,15 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
             if title_changed:
                 # Check if selectors have disappeared
-                selectors_gone = await _challenge_selectors_absent(tab)
-
-                if selectors_gone and await _challenge_scripts_gone(tab):
-                    break
+                try:
+                    selectors_gone = await _challenge_selectors_absent(tab)
+                    if selectors_gone and await _challenge_scripts_gone(tab):
+                        break
+                except Exception as e:
+                    if not _is_target_detached_error(e):
+                        raise
+                    await asyncio.sleep(0.5)
+                    continue
 
             # Click verify if stuck, with a shorter 4s retry after the very first
             # click (in case the iframe was still arming) and 8s thereafter, up
@@ -2039,7 +2167,11 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
     # Get cookies
     try:
-        all_cookies = await browser.cookies.get_all()
+        all_cookies = _filter_cookies_for_urls(
+            await browser.cookies.get_all(),
+            req.url,
+            challenge_res.url,
+        )
         challenge_res.cookies = [
             {
                 'name': c.name,

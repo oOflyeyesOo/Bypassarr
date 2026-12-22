@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 import threading
+from time import perf_counter
 import urllib.parse
 
 import nodriver
@@ -215,11 +216,13 @@ def create_proxy_extension(proxy: dict) -> str:
 
 async def get_browser(proxy: dict = None):
     """Launch a browser with the active engine and return (browser, tab)."""
+    started = perf_counter()
     logging.debug('Launching web browser...')
 
     browser_args = [
         '--no-sandbox',
         '--window-size=1920,1080',
+        '--window-position=0,0',
         '--disable-search-engine-choice-screen',
         '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
@@ -245,13 +248,14 @@ async def get_browser(proxy: dict = None):
     language = os.environ.get('LANG', None)
     if language is not None:
         browser_args.append('--accept-lang=%s' % language)
+        browser_args.append('--lang=%s' % language)
 
     if USER_AGENT is not None:
         browser_args.append('--user-agent=%s' % USER_AGENT)
 
     authenticated = proxy and all(key in proxy for key in ['url', 'username', 'password'])
     if authenticated:
-        browser_args.append("--disable-features=DisableLoadExtensionCommandLineSwitch")
+        browser_args.append("--disable-features=DisableLoadExtensionCommandLineSwitch,LocalNetworkAccessChecks")
     elif proxy and 'url' in proxy:
         proxy_url = proxy['url']
         logging.debug("Using proxy: %s",
@@ -280,7 +284,10 @@ async def get_browser(proxy: dict = None):
             browser_args=browser_args,
             headless=use_headless,
         ))
+        configured = perf_counter()
         await browser.start()
+        logging.debug('Browser startup setup_ms=%.1f driver_start_ms=%.1f',
+                      (configured - started) * 1000, (perf_counter() - configured) * 1000)
         return browser, browser.main_tab
     except (Exception, asyncio.CancelledError):
         if browser is not None:
