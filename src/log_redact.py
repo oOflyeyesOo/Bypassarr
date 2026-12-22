@@ -29,7 +29,7 @@ _MASK_KEY_RE = re.compile(
 )
 
 # Free-form text (error messages, stats entries) may embed a URL.
-_URL_RE = re.compile(r'[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"\'<>\\]+')
+_URL_RE = re.compile(r'(?<![a-zA-Z0-9+.\-])[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"\'<>\\]+')
 
 # `key=value` / `key:value` secrets that show up inline in error strings.
 _KV_SECRET_RE = re.compile(

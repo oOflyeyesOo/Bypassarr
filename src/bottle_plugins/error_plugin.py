@@ -1,4 +1,4 @@
-from bottle import response
+from bottle import HTTPError, response
 import logging
 
 import log_redact
@@ -13,6 +13,9 @@ def error_plugin(callback):
     def wrapper(*args, **kwargs):
         try:
             actual_response = callback(*args, **kwargs)
+        except HTTPError:
+            # Preserve Bottle's status for invalid JSON and oversized bodies.
+            raise
         except Exception as e:
             message = log_redact.redact_text(str(e))
             logging.error("%s", message)

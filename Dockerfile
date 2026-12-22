@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM python:3.13-slim-bookworm AS runtime
+FROM python:3.13-slim-trixie AS runtime
 LABEL org.opencontainers.image.source="https://github.com/oOflyeyesOo/Bypassarr"
 
 # Install dependencies and create flaresolverr user
@@ -37,7 +37,7 @@ RUN apt-get update \
        fi \
     && rm -rf /usr/share/icons/Adwaita \
     && rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
-    && find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en' ! -name 'en_US*' -exec rm -rf {} + 2>/dev/null || true \
+    && find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en' ! -name 'en_US*' -exec rm -rf {} + \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin flaresolverr \
     # Create config dir
@@ -66,6 +66,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD curl -fsS "http://localhost:${PORT:-8191}/health" || exit 1
 
 # dumb-init avoids zombie chromium processes
-ENTRYPOINT ["/usr/bin/dumb-init", "--"]
+ENTRYPOINT ["/usr/bin/dumb-init", "--single-child", "--"]
 
 CMD ["/usr/local/bin/python", "-u", "/app/flaresolverr.py"]

@@ -63,6 +63,8 @@ async def verify(base):
 
     browser, tab = await utils.get_browser()
     profile = Path(browser.config.user_data_dir)
+    socket_link = profile / 'SingletonSocket'
+    socket_dir = socket_link.readlink().parent if socket_link.is_symlink() else None
     try:
         with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), patch.object(svc, '_validate_request_url', policy):
             await svc._guard_browser_requests(tab)
@@ -85,6 +87,8 @@ async def verify(base):
         await utils.close_browser(browser)
     assert browser not in utils.nodriver.util.get_registered_instances()
     assert not profile.exists()
+    if socket_dir is not None:
+        assert not socket_dir.exists(), 'Chrome singleton socket directory leaked'
     print('Verified subresource and redirect blocking, handler reuse and browser cleanup')
 
 

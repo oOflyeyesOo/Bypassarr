@@ -1,10 +1,12 @@
 import json
 import logging
 import os
+import signal
 import sys
+import time
 
 import certifi
-from bottle import run, response, Bottle, request, ServerAdapter
+from bottle import run, response, BaseRequest, Bottle, request, ServerAdapter
 
 from bottle_plugins.error_plugin import error_plugin
 from bottle_plugins.logger_plugin import logger_plugin
@@ -193,6 +195,50 @@ border-radius:6px;padding:2px 8px;font-size:11px;font-family:ui-monospace,monosp
 </div></body></html>"""
 
 
+def serve_until_stopped(handler, host, port):
+    """Let in-flight responses flush on SIGTERM before closing idle browsers."""
+    from waitress import create_server, wasyncore
+    from waitress.channel import HTTPChannel
+    from waitress.server import BaseWSGIServer
+
+    channels = {}
+    server = create_server(handler, host=host, port=port, map=channels,
+                           asyncore_use_poll=True,
+                           # Waitress uses an exclusive length limit.
+                           max_request_body_size=BaseRequest.MEMFILE_MAX + 1)
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        while channels and not stopping:
+            wasyncore.loop(timeout=0.5, map=channels, use_poll=True, count=1)
+        deadline = time.monotonic() + 20
+        for channel in list(channels.values()):
+            if isinstance(channel, BaseWSGIServer):
+                channel.accepting = False
+        while any(isinstance(c, HTTPChannel) and (c.requests or c.writable())
+                  for c in list(channels.values())):
+            if time.monotonic() >= deadline:
+                logging.warning('Shutdown grace period expired')
+                break
+            wasyncore.loop(timeout=0.1, map=channels, use_poll=True, count=1)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        server.task_dispatcher.shutdown(timeout=1)
+        wasyncore.close_all(channels)
+        storage = flaresolverr_service.SESSIONS_STORAGE
+        deadline = time.monotonic() + 6
+        for sid in storage.session_ids():
+            try:
+                storage.destroy(sid, deadline=deadline)
+            except TimeoutError:
+                break
+
+
 if __name__ == "__main__":
     # check python version
     if sys.version_info < (3, 9):
@@ -271,6 +317,6 @@ if __name__ == "__main__":
     # https://github.com/Pylons/waitress/issues/31
     class WaitressServerPoll(ServerAdapter):
         def run(self, handler):
-            from waitress import serve
-            serve(handler, host=self.host, port=self.port, asyncore_use_poll=True)
-    run(app, host=server_host, port=server_port, quiet=True, server=WaitressServerPoll)
+            serve_until_stopped(handler, self.host, self.port)
+    with flaresolverr_service.SESSIONS_STORAGE.idle_reaper():
+        run(app, host=server_host, port=server_port, quiet=True, server=WaitressServerPoll)

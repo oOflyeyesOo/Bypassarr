@@ -33,11 +33,9 @@ Under the hood, a single Docker container drives real Chrome directly via `nodri
 
 ## Performance
 
-The December 20 Docker checks measured median local page times of **937 ms with a fresh browser** and **60 ms with a reused session**. The public results varied. Bypassarr timed out on the JavaScript demo and passed the login demo on a second build. FlareSolverr and Byparr passed both in the comparison run. See the [release results and limitations](docs/BENCHMARKS.md) before choosing a deployment.
+The v3.9.3 candidate served local test pages in a median **912 ms with a fresh browser** and **50 ms with a reused session**. Four workers verified **200/200** responses at **14.12 requests/s**. These measurements cover loopback pages on a two-CPU container. External services add network delays and can behave differently. See [benchmark methods and historical results](docs/BENCHMARKS.md).
 
-**What about lighter TLS-only clients?** `curl_cffi`, `primp`, `tls-client`, `cloudscraper`, and `urllib` all scored **0/6** against the same Cloudflare demos because TLS impersonation alone cannot run JS/Turnstile challenges — which is why Bypassarr uses real Chrome (and optionally uses `curl_cffi` on `HTTP_PROBE_FIRST` for non-challenge pages).
-
-**Extended live verification (`v3.9.2`, 2026-12-21):** **12/12 PASS** across two 6-run suites on Scraping Course (avg dropped from **13.01 s → 8.89 s**, fastest **`5.50 s`**), plus **PASS** with `cf_clearance` on `nowsecure.nl` (**6.75 s**), `scrapingcourse.com/antibot-challenge` (**10.19 s**), and `nopecha.com/demo/cloudflare` (**13.57 s**); embedded interactive Turnstile token acquired on `2captcha.com/demo/cloudflare-turnstile` (`tabs_till_verify=1`); and **`24/25`** on `bot.sannysoft.com` with SwiftShader WebGL enabled. Full results — including headed raw engine tests (`nodriver`, `zendriver`, `patchright`, `camoufox`) — are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+For upgrades, review the [v3.9.3 changes](CHANGELOG.md) and [release checks and rollback](docs/RELEASE.md). Browser certificate verification is enabled by default, idle cleanup is active, and the server limits persistent sessions to eight by default.
 
 ## Built-in stats dashboard
 
@@ -57,7 +55,7 @@ This starts the published image, gives Chrome enough shared memory (`--shm-size 
 
 ```bash
 docker run -d --name bypassarr \
-  --shm-size 1g \
+  --shm-size 1g --stop-timeout 35 --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8191:8191 \
   -v bypassarr-config:/config \
   --restart unless-stopped \
@@ -74,6 +72,9 @@ services:
     image: ghcr.io/ooflyeyesoo/bypassarr:latest
     container_name: bypassarr
     restart: unless-stopped
+    stop_grace_period: 35s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     shm_size: 1gb
     ports:
       - "127.0.0.1:8191:8191"
@@ -119,12 +120,13 @@ The defaults work for most setups. To change one, add it as an environment varia
 | `TURNSTILE_CACHE_TTL` | `240` | Seconds to cache solved Turnstile tokens (`0` disables) |
 | `HTTP_PROBE_FIRST` | `false` | Try a plain HTTP request first and skip Chrome when there's no Cloudflare challenge |
 | `MAX_CONCURRENT_SOLVES` | auto (~1 per 3 cores) | Limit how many Chrome instances solve at the same time (`0` disables) |
+| `MAX_SESSIONS` | `8` | Maximum persistent sessions, including browsers starting up. Existing sessions can still be reused at capacity. Set `0` to disable. |
 | `SESSION_MAX_MEMORY_MB` | `2048` | Restart a session browser on Linux if its RAM exceeds this ceiling (`0` disables) |
-| `SESSION_IDLE_TTL_SECONDS` | `1800` | Auto-close idle sessions after this many seconds (`0` disables) |
+| `SESSION_IDLE_TTL_SECONDS` | `1800` | Seconds of inactivity after use before the server closes a session and discards its browser state (`0` disables). The server checks every 60 seconds or once per TTL, whichever is shorter. Busy sessions are skipped. |
 | `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | *(none)* | Default outbound proxy (can still be overridden per request) |
 | `CAPTCHA_SOLVER` / `CAPTCHA_API_KEY` | `none` / *(none)* | Optional `capsolver` or `twocaptcha` fallback for tough challenges |
 | `ALLOW_PRIVATE_URLS` | `false` | Allow local/private network target URLs (enable only on a trusted network) |
-| `IGNORE_CERTIFICATE_ERRORS` | `true` | Set `false` for stricter TLS certificate checks |
+| `IGNORE_CERTIFICATE_ERRORS` | `false` | Setting `true` disables browser certificate checks. Prefer installing a trusted CA. |
 | `PROMETHEUS_ENABLED` / `PROMETHEUS_PORT` | `false` / `8192` | Turn on Prometheus metrics at `/metrics` |
 | `TZ` | `UTC` | Timezone for log timestamps |
 

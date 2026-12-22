@@ -139,8 +139,6 @@ def create_proxy_extension(proxy: dict) -> str:
         "name": "Chrome Proxy",
         "permissions": [
             "proxy",
-            "tabs",
-            "storage",
             "webRequest",
             "webRequestAuthProvider"
         ],
@@ -159,8 +157,8 @@ def create_proxy_extension(proxy: dict) -> str:
         mode: "fixed_servers",
         rules: {
             singleProxy: {
-                scheme: "%s",
-                host: "%s",
+                scheme: %s,
+                host: %s,
                 port: %d
             },
             bypassList: ["localhost"]
@@ -169,19 +167,25 @@ def create_proxy_extension(proxy: dict) -> str:
 
     chrome.proxy.settings.set({value: config, scope: "regular"}, function() {});
 
-    function callbackFn(details) {
-        return {
+    function callbackFn(details, respond) {
+        const proxy = config.rules.singleProxy;
+        const peer = details.challenger;
+        if (!details.isProxy || !peer || peer.host !== proxy.host || peer.port !== proxy.port) {
+            respond({});
+            return;
+        }
+        respond({
             authCredentials: {
-                username: "%s",
-                password: "%s"
+                username: %s,
+                password: %s
             }
-        };
+        });
     }
 
     chrome.webRequest.onAuthRequired.addListener(
         callbackFn,
         { urls: ["<all_urls>"] },
-        ['blocking']
+        ['asyncBlocking']
     );
     """ % (
         # json.dumps gives us a valid JS string literal even when the
@@ -197,11 +201,14 @@ def create_proxy_extension(proxy: dict) -> str:
 
     proxy_extension_dir = tempfile.mkdtemp()
 
-    with open(os.path.join(proxy_extension_dir, "manifest.json"), "w") as f:
-        f.write(manifest_json)
-
-    with open(os.path.join(proxy_extension_dir, "background.js"), "w") as f:
-        f.write(background_js)
+    try:
+        with open(os.path.join(proxy_extension_dir, "manifest.json"), "w") as f:
+            f.write(manifest_json)
+        with open(os.path.join(proxy_extension_dir, "background.js"), "w") as f:
+            f.write(background_js)
+    except OSError:
+        shutil.rmtree(proxy_extension_dir, ignore_errors=True)
+        raise
 
     return proxy_extension_dir
 
@@ -228,9 +235,7 @@ async def get_browser(proxy: dict = None):
             '--enable-unsafe-swiftshader',
         ])
 
-    # '--ignore-certificate-errors' is a TLS-fingerprint tell, but users
-    # behind MITM proxies need it; opt out with IGNORE_CERTIFICATE_ERRORS=false.
-    if os.environ.get('IGNORE_CERTIFICATE_ERRORS', 'true').lower() != 'false':
+    if os.environ.get('IGNORE_CERTIFICATE_ERRORS', 'false').lower() == 'true':
         browser_args.append('--ignore-certificate-errors')
 
     IS_ARMARCH = platform.machine().startswith(('arm', 'aarch'))
@@ -288,12 +293,25 @@ async def get_browser(proxy: dict = None):
 
 
 async def close_browser(browser):
-    """Gracefully close a browser (stop() is sync on nodriver, async on zendriver)."""
+    """Let Chrome remove its singleton socket before falling back to termination."""
     process = getattr(browser, '_process', None)
+    native = isinstance(browser, nodriver.Browser)
+    if native and process is not None and process.returncode is None:
+        try:
+            # nodriver.stop sends SIGTERM immediately, leaving one socket
+            # directory outside the profile for every browser on Linux.
+            await asyncio.wait_for(browser.send(nodriver.cdp.browser.close()), timeout=0.5)
+            await asyncio.wait_for(process.wait(), timeout=1)
+        except Exception:
+            # Partial startup or a dead connection can prevent a clean exit.
+            logging.debug('Graceful browser exit unavailable')
     try:
-        result = browser.stop()
-        if asyncio.iscoroutine(result):
-            await asyncio.wait_for(result, timeout=2)
+        if native and process is not None and process.returncode is not None:
+            await asyncio.wait_for(browser.aclose(), timeout=1)
+        else:
+            result = browser.stop()
+            if asyncio.iscoroutine(result):
+                await asyncio.wait_for(result, timeout=2)
     except Exception as exc:
         lifecycle.cleanup_failed()
         logging.warning("Browser stop failed (%s)", type(exc).__name__)
@@ -309,7 +327,7 @@ async def close_browser(browser):
                     pass  # Chrome exited between the wait and the kill.
                 await asyncio.wait_for(process.wait(), timeout=1)
         # nodriver otherwise retains each browser and temporary profile until exit.
-        if isinstance(browser, nodriver.Browser):
+        if native:
             await nodriver.util.deconstruct_browser(browser)
             nodriver.util.get_registered_instances().discard(browser)
     except Exception as exc:

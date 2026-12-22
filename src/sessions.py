@@ -7,7 +7,7 @@ import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional, Tuple
-from uuid import uuid1
+from uuid import uuid4
 
 import utils
 import lifecycle
@@ -36,6 +36,9 @@ def _session_idle_ttl_seconds() -> int:
 
 
 SESSION_IDLE_TTL_SECONDS = _session_idle_ttl_seconds()
+MAX_SESSIONS = int(os.environ.get('MAX_SESSIONS', '8'))
+if MAX_SESSIONS < 0:
+    raise ValueError('MAX_SESSIONS must be non-negative')
 
 
 @dataclass
@@ -69,6 +72,7 @@ class Session:
         try:
             yield
         finally:
+            self.last_used_at = time.monotonic()
             self.lock.release()
 
 
@@ -77,6 +81,8 @@ class SessionsStorage:
 
     def __init__(self):
         self.sessions = {}
+        self._capacity_lock = threading.Lock()
+        self._starting = 0
         # Sessions, holders and waiters keep the lock alive across replacement.
         # Removing it explicitly on destroy could split waiters across two locks.
         self._id_locks = weakref.WeakValueDictionary()
@@ -103,9 +109,8 @@ class SessionsStorage:
         and existing session will be returned. Second argument defines if
         new session has been created (True) or an existing one was used (False).
         """
-        session_id = session_id or str(uuid1())
+        session_id = session_id or str(uuid4())
         lifecycle.mark('session_lookup')
-        self.reap_idle()
         with self._locked_id(session_id, deadline):
             return self._create_locked(session_id, proxy=proxy, force_new=force_new,
                                        liveness_timeout=liveness_timeout, deadline=deadline)
@@ -160,18 +165,50 @@ class SessionsStorage:
         timeout = None if deadline is None else deadline - time.monotonic()
         if timeout is not None and timeout <= 0:
             raise TimeoutError('Session startup timed out')
-        lifecycle.mark('browser_start')
-        browser, tab = utils.run_async(utils.get_browser(effective_proxy), timeout=timeout)
-        created_at = datetime.now()
-        session = Session(session_id, browser, tab, created_at, effective_proxy,
-                          lock=self._id_lock(session_id))
-
-        self.sessions[session_id] = session
-
+        # Reserve before launching. Different IDs have different locks and
+        # can start concurrently. Never hold the capacity lock during I/O.
+        with self._capacity_lock:
+            if MAX_SESSIONS and len(self.sessions) + self._starting >= MAX_SESSIONS:
+                raise RuntimeError('Persistent session limit reached. Close an unused session.')
+            self._starting += 1
+        session = None
+        try:
+            lifecycle.mark('browser_start')
+            browser, tab = utils.run_async(utils.get_browser(effective_proxy), timeout=timeout)
+            session = Session(session_id, browser, tab, datetime.now(), effective_proxy,
+                              lock=self._id_lock(session_id))
+        finally:
+            with self._capacity_lock:
+                self._starting -= 1
+                if session is not None:
+                    self.sessions[session_id] = session
         return session, True
 
     def exists(self, session_id: str) -> bool:
         return session_id in self.sessions
+
+    @contextlib.contextmanager
+    def idle_reaper(self):
+        """Run cleanup outside request deadlines for the lifetime of the server."""
+        if SESSION_IDLE_TTL_SECONDS <= 0:
+            yield
+            return
+        stop = threading.Event()
+
+        def sweep():
+            while not stop.wait(min(60, SESSION_IDLE_TTL_SECONDS)):
+                try:
+                    self.reap_idle()
+                except Exception:
+                    logging.warning('Idle session sweep failed')
+
+        worker = threading.Thread(target=sweep, name='session-reaper', daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join(timeout=5)
 
     def reap_idle(self, max_idle_seconds: Optional[float] = None) -> int:
         """Destroy sessions idle longer than max_idle_seconds; skips busy ones."""
@@ -179,18 +216,22 @@ class SessionsStorage:
         if not limit or limit <= 0:
             return 0
         now = time.monotonic()
-        stale = [
-            sid for sid, sess in list(self.sessions.items())
-            if now - getattr(sess, 'last_used_at', now) >= limit
-        ]
         removed = 0
-        for sid in stale:
+        for sid, candidate in self.sessions.copy().items():
+            if now - candidate.last_used_at < limit:
+                continue
+            lock = self._id_lock(sid)
+            if not lock.acquire(blocking=False):
+                continue
             try:
-                if self.destroy(sid, deadline=time.monotonic()):
+                # A caller may have refreshed or replaced it since the snapshot.
+                if (self.sessions.get(sid) is candidate
+                        and now - candidate.last_used_at >= limit
+                        and self.destroy(sid)):
                     removed += 1
                     logging.info('Closed idle session past %ss TTL', int(limit))
-            except TimeoutError:
-                continue  # Active solve holds the lock; leave it alone.
+            finally:
+                lock.release()
         return removed
 
     @staticmethod

@@ -18,7 +18,7 @@ python3.13 -m venv .venv
 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -t .
 ```
 
-The image publishing workflow requires the full suite to pass before registry login. The separate Docker smoke workflow runs a smaller set of checks inside the image. WebTest is a test dependency, not a runtime requirement.
+CI installs Node for the generated proxy callback test. This test skips locally if Node is missing. The publishing workflow requires unit tests, Docker checks and an image scan before registry login. WebTest is only needed for tests.
 
 ## Test inventory
 
@@ -57,9 +57,15 @@ The image publishing workflow requires the full suite to pass before registry lo
 
 ## Docker smoke
 
-The Docker smoke workflow builds the image, checks the non-root runtime and API, and runs cache and redaction tests inside the container. A local HTTP fixture then verifies two distinct pages on the same host, session creation, cookie reuse, session removal and form submission in Chrome. The fixture compares decoded POST fields in order, including duplicate keys, Unicode, empty values and a field named `submit`.
+Run `docker build -t bypassarr:candidate .` and `python tests/smoke.py bypassarr:candidate` from the repository root. The runner starts and removes isolated Linux containers and needs Docker with cgroup v2. The tests deliberately stop a test browser and send SIGTERM to the disposable container. Never run these individual fixtures against a deployed server.
+
+The runner checks the non-root runtime, cache isolation, log redaction, the API body limit, session cookies, recovery after a timeout or browser crash, graceful shutdown, restart and idle expiry. The form fixture compares decoded POST fields in order, including duplicate keys, Unicode, empty values and a field named `submit`.
 
 The same fixture verifies HTTP 404 followed by a successful navigation and a fragment change in one session. The guard test checks startup cancellation, profile removal, and redirect and subresource filtering with Chrome.
+
+### Idle session cleanup
+
+Start a disposable Linux container with `--network none -e SESSION_IDLE_TTL_SECONDS=2`. Once healthy, run `docker exec -i CONTAINER_ID python - < tests/docker_idle.py` from a POSIX shell. In PowerShell use `Get-Content -Raw tests/docker_idle.py | docker exec -i CONTAINER_ID python -`. Keep other clients disconnected. The test creates a session, waits six seconds without making requests, and checks that the browser processes have exited before querying the session list. A passing result confirms cleanup runs without incoming traffic.
 
 ### JavaScript rendering
 
@@ -68,6 +74,8 @@ The same fixture verifies HTTP 404 followed by a successful navigation and a fra
 The dashboard distinguishes browser request deadlines (`timeout`), a challenge still present at the internal deadline (`js_timeout`), and local policy rejections (`invalid_url`, `invalid_proxy`). A timeout alone cannot identify its underlying cause.
 
 ### Browser lifecycle diagnostics
+
+GET and POST admission reserve four seconds of the remaining budget. A very short timeout can return `busy` at `origin_queue` even without contention. The Docker timeout test uses 5,500 ms with a 10-second page wait to exercise cancellation after admission.
 
 Look for `Browser lifecycle` in server logs. Failures and cleanup warnings use WARNING. Successful requests use DEBUG. The summary has no URL, session identifier, browser content, cookies or free-form exception text. It stays out of the API payload and the public dashboard.
 

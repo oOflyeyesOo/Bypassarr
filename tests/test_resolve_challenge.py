@@ -219,6 +219,7 @@ class ResolveChallengeSessionBudgetTest(unittest.TestCase):
         self.assertEqual(storage.get.call_count, 2)
         self.assertEqual(lock1.releases, 1)
         self.assertEqual(lock2.releases, 1)
+        self.assertEqual(session2.last_used_at, 4.0)
         self.assertTrue(lock1.acquires, 'lock1.acquire was not called')
         self.assertTrue(lock2.acquires, 'lock2.acquire was not called')
         self.assertIsNotNone(lock1.acquires[0], 'session lock acquire must be bounded by timeout')

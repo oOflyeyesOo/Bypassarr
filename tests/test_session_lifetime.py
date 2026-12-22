@@ -1,8 +1,10 @@
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta
 from unittest import mock
 
-from sessions import Session
+from sessions import Session, SessionsStorage
 
 
 class SessionLifetimeTests(unittest.TestCase):
@@ -28,12 +30,71 @@ class SessionLifetimeTests(unittest.TestCase):
         self.assertEqual(lifetime, timedelta(0))
 
 
-from sessions import Session, SessionsStorage
-import threading
-import time
+class SessionCapacityTests(unittest.TestCase):
+    @mock.patch('sessions.MAX_SESSIONS', 1)
+    def test_reservation_counts_during_startup_and_releases_after_destroy(self):
+        storage = SessionsStorage()
+
+        def launch(coro, timeout=None):
+            coro.close()
+            with self.assertRaisesRegex(RuntimeError, 'limit reached'):
+                storage.create('other')
+            return object(), object()
+
+        with mock.patch('sessions.utils.run_async', side_effect=launch):
+            storage.create('first')
+            with self.assertRaisesRegex(RuntimeError, 'limit reached'):
+                storage.get('other')
+        with mock.patch.object(storage, '_is_alive', return_value=True), \
+                mock.patch.object(storage, '_over_memory_limit', return_value=False):
+            self.assertFalse(storage.get('first')[1])
+        with mock.patch('sessions.utils.close_browser', new_callable=mock.AsyncMock):
+            storage.destroy('first')
+        with mock.patch('sessions.utils.run_async', side_effect=launch):
+            self.assertTrue(storage.create('other-id')[1])
+
+    @mock.patch('sessions.MAX_SESSIONS', 1)
+    def test_failed_startup_returns_capacity(self):
+        storage = SessionsStorage()
+        with mock.patch('sessions.utils.get_browser', new_callable=mock.AsyncMock) as start:
+            start.side_effect = [TimeoutError(), (object(), object())]
+            with self.assertRaises(TimeoutError):
+                storage.create('failed')
+            storage.get('recovered')
+        self.assertEqual(storage.session_ids(), ['recovered'])
+
+    @mock.patch('sessions.MAX_SESSIONS', 0)
+    def test_zero_disables_limit(self):
+        storage = SessionsStorage()
+        with mock.patch('sessions.utils.get_browser', new_callable=mock.AsyncMock,
+                        return_value=(object(), object())):
+            for index in range(10):
+                storage.create(str(index))
+        self.assertEqual(len(storage.session_ids()), 10)
 
 
 class SessionIdleReapTests(unittest.TestCase):
+    def test_disabled_reaper_starts_no_worker(self):
+        with mock.patch('sessions.SESSION_IDLE_TTL_SECONDS', 0), \
+                mock.patch('sessions.threading.Thread') as thread:
+            with SessionsStorage().idle_reaper():
+                thread.assert_not_called()
+
+    def test_reaper_stops_when_server_exits(self):
+        storage = SessionsStorage()
+        ready = threading.Event()
+        workers = []
+
+        def sweep():
+            workers.append(threading.current_thread())
+            ready.set()
+
+        with mock.patch('sessions.SESSION_IDLE_TTL_SECONDS', 0.01), \
+                mock.patch.object(storage, 'reap_idle', side_effect=sweep):
+            with storage.idle_reaper():
+                self.assertTrue(ready.wait(timeout=2))
+            self.assertFalse(workers[0].is_alive())
+
     def test_reap_idle_destroys_only_expired_sessions(self):
         storage = SessionsStorage()
         now = time.monotonic()
@@ -43,12 +104,32 @@ class SessionIdleReapTests(unittest.TestCase):
                         created_at=datetime.now(), last_used_at=now)
         storage.sessions = {'old': old, 'fresh': fresh}
 
-        with mock.patch.object(storage, 'destroy', return_value=True) as mock_destroy:
+        with mock.patch('sessions.utils.close_browser', new_callable=mock.AsyncMock) as close:
             removed = storage.reap_idle(max_idle_seconds=60)
 
         self.assertEqual(removed, 1)
-        mock_destroy.assert_called_once()
-        self.assertEqual(mock_destroy.call_args.args[0], 'old')
+        close.assert_awaited_once_with(old.browser)
+        self.assertEqual(storage.sessions, {'fresh': fresh})
+
+    def test_recheck_after_snapshot(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                storage = SessionsStorage()
+                old = Session('s', object(), object(), datetime.now(),
+                              last_used_at=time.monotonic() - 100)
+                storage.sessions['s'] = old
+
+                def on_lookup(sid):
+                    if replace:
+                        storage.sessions[sid] = Session(sid, object(), object(), datetime.now(),
+                                                        last_used_at=old.last_used_at)
+                    else:
+                        old.last_used_at = time.monotonic()
+                    return old.lock
+
+                with mock.patch.object(storage, '_id_lock', side_effect=on_lookup):
+                    self.assertEqual(storage.reap_idle(60), 0)
+                self.assertIn('s', storage.sessions)
 
     def test_reap_idle_disabled_when_zero(self):
         storage = SessionsStorage()

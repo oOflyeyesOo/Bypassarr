@@ -5,6 +5,7 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+    stop_grace_period: 35s
     shm_size: 1gb
     ports:
       - "${BYPASSARR_BIND:-127.0.0.1}:${BYPASSARR_PORT:-8191}:8191"
@@ -23,8 +24,9 @@ services:
       - COOKIE_CACHE_TTL=${COOKIE_CACHE_TTL:-1800}
       - TURNSTILE_CACHE_TTL=${TURNSTILE_CACHE_TTL:-240}
       - ALLOW_PRIVATE_URLS=${ALLOW_PRIVATE_URLS:-false}
-      - IGNORE_CERTIFICATE_ERRORS=${IGNORE_CERTIFICATE_ERRORS:-true}
+      - IGNORE_CERTIFICATE_ERRORS=${IGNORE_CERTIFICATE_ERRORS:-false}
       - SESSION_MAX_MEMORY_MB=${SESSION_MAX_MEMORY_MB:-2048}
+      - MAX_SESSIONS=${MAX_SESSIONS:-8}
       - SESSION_IDLE_TTL_SECONDS=${SESSION_IDLE_TTL_SECONDS:-1800}
       - HTTP_PROBE_FIRST=${HTTP_PROBE_FIRST:-false}
       - HTTP_PROBE_TIMEOUT=${HTTP_PROBE_TIMEOUT:-10}

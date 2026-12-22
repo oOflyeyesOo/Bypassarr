@@ -82,6 +82,34 @@ def _no_env_proxy():
 
 
 class ControllerLogTest(unittest.TestCase):
+    def test_invalid_inputs_rejected_before_dispatch_without_logging_values(self):
+        for field, value in (
+            ('session', True), ('session', 1), ('cookies', [{'value': ERR_SECRET}]),
+            ('cookies', [{'name': 'sid', 'value': [ERR_SECRET]}]),
+            ('maxTimeout', ERR_SECRET), ('maxTimeout', True), ('maxTimeout', 10**30),
+            ('waitInSeconds', float('inf')), ('session_ttl_minutes', -1),
+        ):
+            req = V1RequestBase({'cmd': 'request.get', field: value,
+                                 'headers': [{'Authorization': ERR_SECRET}],
+                                 'unknown': ERR_SECRET})
+            with self.subTest(field=field), self.assertLogs(level='DEBUG') as logs, \
+                    mock.patch.object(flaresolverr_service, '_cmd_request_get') as dispatch:
+                dispatch.side_effect = AssertionError('unexpected dispatch')
+                result = flaresolverr_service.controller_v1_endpoint(req)
+                dispatch.assert_not_called()
+                self.assertTrue(result.__error_500__)
+                self.assertIn(field, result.message)
+                self.assertNotIn(ERR_SECRET, result.message + _joined(logs))
+
+    def test_normal_logging_skips_response_serialization(self):
+        req = V1RequestBase({'cmd': 'sessions.list', 'maxTimeout': '1000'})
+        with self.assertLogs(level='INFO'), mock.patch.object(
+                flaresolverr_service.log_redact, 'sanitize_response') as sanitize:
+            result = flaresolverr_service.controller_v1_endpoint(req)
+        self.assertEqual(result.status, 'ok')
+        self.assertEqual(req.maxTimeout, 1000)
+        sanitize.assert_not_called()
+
     def test_incoming_request_log_is_scrubbed(self):
         req = V1RequestBase(dict(SENSITIVE_REQUEST))
         with self.assertLogs(level='DEBUG') as cm:

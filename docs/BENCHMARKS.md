@@ -1,5 +1,25 @@
 # Benchmarks
 
+## v3.9.3 candidate
+
+Linux amd64 image ID `8269e8c80fa4`, Chrome 159.0.8154.112, nodriver 0.50.99. Docker limited the container to two CPUs, 3 GiB of memory and 1 GiB of shared memory. The loopback server returned a unique marker for every page. The [unpaced load run](../bench/results/3.9.3-load.txt) ran after both soaks ended. Host load varies between runs.
+
+| Local workload | Verified | Median (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Fresh browser after warm-up | 10/10 | 912 | 1058 |
+| Persistent sessions, serial | 10/10 | 50 | 325 |
+| Four workers, five rounds of 40 | 200/200 | 231–386 | 297–598 |
+
+The concurrent columns show the range of per-round statistics. Throughput was 14.12 verified requests/s. Peak container memory reached 996 MiB and fell to 69 MiB after teardown. Run `bench/release.py 5` inside the isolated fixture container as described in [the release guide](RELEASE.md). The public comparisons below are historical.
+
+### Two-hour stability run
+
+The [112 recorded samples](../bench/results/3.9.3-soak.jsonl) cover 10,000 verified responses in 7,201.72 seconds, with four sessions replaced every 1,000 requests. The patched container peaked at 1,027 MiB. All ten rotations returned to five processes, 35 open descriptors and zero Chrome singleton sockets. No zombies were observed and Linux recorded zero OOM kills. Both this run and the previous two-hour run passed all requests. The previous image left 41 socket directories behind, including its startup browser.
+
+After session cleanup, anonymous memory rose from 64.69 MiB at the first rotation to 79.59 MiB at the tenth. Total memory was 92 MiB at test exit and approximately 78 MiB after the test driver exited and the service sat idle. These samples include the test driver. They do not establish a long-term memory plateau. Monitor memory across longer deployments.
+
+The same candidate passed the local Docker smoke suite and Prowlarr 3.1.0.5799 integration with a synthetic indexer. The tests included shutdown during an active request, restart, timeout recovery, crash recovery, and cookie isolation.
+
 ## Local JavaScript rendering comparison
 
 ### Lifecycle diagnostics enabled

@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -506,10 +507,23 @@ def health_endpoint() -> HealthResponse:
     return res
 
 
+def _command_label(cmd):
+    if isinstance(cmd, str) and re.fullmatch(r'[a-z.]{1,48}', cmd):
+        return cmd
+    return '[invalid]'
+
+
 def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
     start_ts = int(time.time() * 1000)
+    # Only log known fields. At this point even credential containers may
+    # have arbitrary shapes and the DTO includes unknown client extensions.
+    summary = {'cmd': _command_label(req.cmd)}
+    for field in ('url', 'postData'):
+        value = getattr(req, field)
+        if isinstance(value, str):
+            summary[field] = value
     logging.info("Incoming request => POST /v1 body: %s",
-                 log_redact.sanitize_request(utils.object_to_dict(req)))
+                 log_redact.sanitize_request(summary))
     res: V1ResponseBase
     try:
         with lifecycle.track() as timings:
@@ -526,8 +540,9 @@ def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
     res.startTimestamp = start_ts
     res.endTimestamp = int(time.time() * 1000)
     res.version = utils.get_flaresolverr_version()
-    logging.debug("Response => POST /v1 body: %s",
-                  log_redact.sanitize_response(utils.object_to_dict(res)))
+    if logging.getLogger().isEnabledFor(logging.DEBUG):
+        logging.debug("Response => POST /v1 body: %s",
+                      log_redact.sanitize_response(utils.object_to_dict(res)))
     logging.info(f"Response in {(res.endTimestamp - res.startTimestamp) / 1000} s")
     return res
 
@@ -541,9 +556,31 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
     if req.userAgent is not None:
         logging.warning("Request parameter 'userAgent' was removed in FlareSolverr v2.")
 
-    # set default values
-    if req.maxTimeout is None or int(req.maxTimeout) < 1:
-        req.maxTimeout = 60000
+    if req.session is not None and not isinstance(req.session, str):
+        raise ValueError("Request parameter 'session' must be a string.")
+    try:
+        if isinstance(req.maxTimeout, bool):
+            raise ValueError
+        timeout = 60000 if req.maxTimeout is None else int(req.maxTimeout)
+        if timeout > threading.TIMEOUT_MAX * 1000:
+            raise ValueError
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("Request parameter 'maxTimeout' must be a supported millisecond count.") from None
+    req.maxTimeout = timeout if timeout > 0 else 60000
+    if req.cmd in ('request.get', 'request.post'):
+        for field, limit in (('waitInSeconds', threading.TIMEOUT_MAX),
+                             ('session_ttl_minutes', timedelta.max.days * 1440)):
+            value = getattr(req, field)
+            if value is not None and (type(value) not in (int, float) or not 0 <= value <= limit):
+                raise ValueError(f"Request parameter '{field}' must be a non-negative number within range.")
+        if req.cookies is not None and (not isinstance(req.cookies, list) or any(
+                not isinstance(cookie, dict)
+                or not isinstance(cookie.get('name'), str)
+                or not isinstance(cookie.get('value'), str)
+                or any(cookie.get(k) is not None and not isinstance(cookie[k], str)
+                       for k in ('domain', 'path'))
+                for cookie in req.cookies)):
+            raise ValueError("Request parameter 'cookies' must be a list of cookies with string names and values.")
     lifecycle.set_budget(req.maxTimeout)
 
     # execute the command
@@ -559,7 +596,7 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
     elif req.cmd == 'request.post':
         res = _cmd_request_post(req)
     else:
-        raise Exception(f"Request parameter 'cmd' = '{req.cmd}' is invalid.")
+        raise Exception(f"Request parameter 'cmd' = '{_command_label(req.cmd)}' is invalid.")
 
     return res
 
@@ -836,12 +873,24 @@ def _validate_proxy(proxy):
     proxy_url = proxy.get('url') if isinstance(proxy, dict) else None
     if not proxy_url:
         raise Exception("[invalid_proxy] 'proxy.url' is mandatory when 'proxy' is used.")
+    if 'username' in proxy or 'password' in proxy:
+        if not all(isinstance(proxy.get(key), str) for key in ('username', 'password')):
+            raise ValueError('[invalid_proxy] Provide both username and password as strings.')
     _validated_url_parts(
         proxy_url,
         allowed_schemes=_PROXY_SCHEMES,
         bad_url_message="[invalid_proxy] Only http, https, socks4 and socks5 proxies are supported.",
         label='invalid_proxy',
     )
+
+
+def _remaining_browser_budget(deadline):
+    remaining = deadline - time.monotonic()
+    minimum = CHALLENGE_SOLVE_MARGIN + 1
+    if remaining <= minimum:
+        raise Exception("[busy] Request budget exhausted before browser work. "
+                        f"More than {minimum} seconds must remain.")
+    return int(remaining * 1000)
 
 
 def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
@@ -883,11 +932,7 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
         res = _cached_cookie_response(req)
         if res is not None:
             return res
-        remaining = deadline - time.monotonic()
-        if remaining <= CHALLENGE_SOLVE_MARGIN + 1:
-            raise Exception("[busy] Request budget exhausted while waiting for an "
-                            "earlier solve for this origin.")
-        req.maxTimeout = int(remaining * 1000)
+        req.maxTimeout = _remaining_browser_budget(deadline)
         challenge_res = _resolve_challenge(req, 'GET')
 
         # Populate the cache from anonymous, successful GETs only.
@@ -925,11 +970,7 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
     # served from the cache and never populates it.
     lifecycle.mark('origin_queue')
     with _origin_solve_lock(req.url, max(0.0, deadline - time.monotonic())):
-        remaining = deadline - time.monotonic()
-        if remaining <= CHALLENGE_SOLVE_MARGIN + 1:
-            raise Exception("[busy] Request budget exhausted while waiting for an "
-                            "earlier solve for this origin.")
-        req.maxTimeout = int(remaining * 1000)
+        req.maxTimeout = _remaining_browser_budget(deadline)
         challenge_res = _resolve_challenge(req, 'POST')
     res = V1ResponseBase({})
     res.status = challenge_res.status
@@ -1059,6 +1100,7 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
                     remaining = _require_budget('starting solve')
                     return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=remaining)
                 finally:
+                    session.last_used_at = time.monotonic()
                     session.lock.release()
             else:
                 lifecycle.mark('browser_start')
