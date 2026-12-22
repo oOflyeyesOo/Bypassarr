@@ -2,7 +2,17 @@
 
 Sanitized local benchmark records. Single runs are point-in-time observations. Compare medians across repeated runs and note the browser/image build used.
 
-## Layout
+## v3.9.3 candidate
+
+[Read the benchmark summary and December timeout follow-up](../../docs/BENCHMARKS.md).
+
+- [Load test](3.9.3-load.txt) records time per request in milliseconds. `p50` is the median. `p95` is the time within which 95% of correct requests finished. `seconds` covers the entire batch.
+- [Two-hour stability test](3.9.3-soak.jsonl) records 112 snapshots. `verified` counts successful pages since the start. Repeated counts show the same milestone before and after cleanup. `mib` measures container memory in mebibytes, `fds` counts open file descriptors and `sockets` counts Chrome singleton sockets.
+
+## Historical records
+
+Pass counts below include **all services in each file**. Each row of a JSONL file is a separate record.
+
 
 - [`challenges/`](challenges/) — records from `bench/bench.ps1 -Challenges` against the Scraping Course Cloudflare demos (`cloudflare-challenge`, `cf-antibot`).
 - [`stacks/`](stacks/) — records from `bench/stack_bench.py --json <file>` comparing alternate browser stacks.
@@ -15,8 +25,9 @@ Sanitized local benchmark records. Single runs are point-in-time observations. C
 
 | File | Records | Pass | Notes |
 | --- | ---: | ---: | --- |
+| [2026-12-21-suite-repeat3.jsonl](challenges/2026-12-21-suite-repeat3.jsonl) | 24 | 24 of 24 | Four services passed both demos three times each. The file omits build IDs. |
 | [2026-12-20-release.jsonl](challenges/2026-12-20-release.jsonl) | 10 | 4/10 | Five images, two demos each. FlareSolverr and Byparr passed both. |
-| [2026-12-20-recheck.jsonl](challenges/2026-12-20-recheck.jsonl) | 2 | 1/2 | Bypassarr `8ee164304613` passed the login demo. JavaScript timed out. |
+| [2026-12-20-recheck.jsonl](challenges/2026-12-20-recheck.jsonl) | 2 | 1/2 | Bypassarr `8ee164304613` passed the login demo. JavaScript timed out. All three JavaScript attempts passed the following day. |
 | [2026-12-20-baseline.jsonl](challenges/2026-12-20-baseline.jsonl) | 2 | 0/2 | Earlier Bypassarr `bcd10addf544` timed out on both. |
 | `2026-12-18-bypassarr-challenges.jsonl` | 2 | 2/2 | Initial Bypassarr demo run (`cloudflare-challenge`, `cf-antibot`). |
 | `2026-12-18-bypassarr-challenges-latest.jsonl` | 2 | 2/2 | Fresh `bypassarr:latest` build after cache-read gate (`185fe9d`). |
