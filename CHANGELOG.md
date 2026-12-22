@@ -1,6 +1,6 @@
 # Bypassarr changelog
 
-## 3.9.3 — release candidate
+## 3.9.3
 
 ### Upgrade notes
 
