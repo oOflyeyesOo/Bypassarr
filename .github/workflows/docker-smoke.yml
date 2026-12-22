@@ -43,6 +43,8 @@ jobs:
         run: |
           set -euo pipefail
           docker save -o "$RUNNER_TEMP/candidate.tar" bypassarr:candidate
+          # Docker exports with mode 0600. The isolated scanner has no DAC override.
+          chmod 0644 "$RUNNER_TEMP/candidate.tar"
           docker run --rm --cap-drop ALL -v "$RUNNER_TEMP/candidate.tar:/image.tar:ro" \
             aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
             image --input /image.tar --scanners vuln --severity HIGH,CRITICAL --format json > findings.json
