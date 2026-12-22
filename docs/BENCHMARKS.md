@@ -2,7 +2,7 @@
 
 **41 ms** fastest response   ·   **43 ms** median with session reuse   ·   **10,000** pages verified over two hours
 
-[Run Bypassarr](../README.md#quick-start) · [Compare services](#public-demo-comparison) · [Reproduce the tests](RELEASE.md#reproduce-local-validation)
+[Run Bypassarr](../README.md#quick-start) · [Local comparison](#local-javascript-rendering) · [Public demos](#public-demo-comparison) · [Reproduce the tests](RELEASE.md#reproduce-local-validation)
 
 ## What session reuse saves
 
@@ -37,6 +37,36 @@ Four browser sessions delivered **200 of 200 correct pages** at **13.94 requests
 The v3.9.3 release candidate verified **10,000 of 10,000 pages**. Every 1,000 pages, the test closed all four sessions. At each of the ten checks, Chrome left zero singleton sockets and the container returned to its starting five processes and 35 open file handles.
 
 The test deliberately spaced requests over two hours. Peak container memory was 1,027 MiB, about 1 GiB. [Memory measurements and sizing guidance](RELEASE.md#upgrade-and-sizing) cover longer deployments.
+
+## Local JavaScript rendering
+
+| Service | Render on load | Delayed update | Delayed redirect | Verified |
+| :--- | ---: | ---: | ---: | ---: |
+| **Bypassarr v3.9.3** | **899 ms** | **1,793 ms** | **1,797 ms** | 9 of 9 |
+| FlareSolverr v3.5.2 | 2,247 ms | 3,163 ms | 3,207 ms | 9 of 9 |
+| Byparr | 2,081 ms | 2,634 ms | 4,287 ms | 9 of 9 |
+
+Each cell is the median of three requests in milliseconds, including browser startup and cleanup. We tested one service at a time with Docker networking disabled, two CPUs, 3 GiB of RAM and 1 GiB of shared memory. A client sharing the container network served the same [local pages](../tests/docker_javascript.py). Each check verified generated text, the final URL and HTTP status. The update and redirect happened after 250 ms. Both requested a one-second wait. All services received `LOG_LEVEL=debug`.
+
+The [raw timings](../bench/results/3.9.3-rendering.jsonl) identify the exact images. Bypassarr used the published v3.9.3 digest `984fed9b9f74`, FlareSolverr used `c80ae007ce2c` and Byparr used `c66fa161187b`. The container stayed running between rounds. The three services may handle startup and page readiness differently. In particular, Byparr's first update took 13,896 ms and the next two took 2,618 and 2,634 ms.
+
+### Where the time went
+
+Across nine Bypassarr requests, the [diagnostic logs](../bench/results/3.9.3-rendering-lifecycle.txt) showed median browser startup of **380 ms**, document readiness of **16 ms** and cleanup of **96 ms**. Startup was the largest measured stage apart from the explicit wait. These medians come from different requests and do not add up to the end-to-end median.
+
+The tested Byparr revision creates a [browser context and page](https://github.com/ThePhaseless/Byparr/blob/b041dd2998110fc61789ae65e2506bd5b79edba5/src/utils.py#L261-L278) and [waits for the document and network activity to settle](https://github.com/ThePhaseless/Byparr/blob/b041dd2998110fc61789ae65e2506bd5b79edba5/src/endpoints.py#L131-L148). The local timings cannot explain the historical public demo gap. The published v3.9.3 image has only been verified on these local JavaScript pages in this comparison.
+
+### Reusing a session
+
+We repeated the same three rounds on Bypassarr with one named session per round. All nine checks passed. Session creation and destruction happen outside the per-page timings, so reuse pays off when a client can share browser state across multiple requests.
+
+| Local page | Fresh browser | Existing session |
+| --- | ---: | ---: |
+| Render on load | 899 ms | **334 ms** |
+| Delayed update | 1,793 ms | **1,054 ms** |
+| Delayed redirect | 1,797 ms | **1,059 ms** |
+
+[Session timings](../bench/results/3.9.3-rendering-reused.jsonl) · [Session diagnostics](../bench/results/3.9.3-rendering-reused-lifecycle.txt) · [Reproduce locally](TESTING.md#javascript-rendering)
 
 ## Browser and client compatibility
 

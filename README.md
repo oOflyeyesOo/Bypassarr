@@ -1,51 +1,39 @@
 # Bypassarr
 
-![Bypassarr banner: Prowlarr and AIOStreams requests passing through a Cloudflare shield into real Chrome via nodriver](resources/bypassarr-banner.svg)
+**A FlareSolverr-compatible browser service for Prowlarr and AIOStreams.** Run Chrome in one Docker container and connect through the familiar `/v1` API.
 
-## A drop-in FlareSolverr replacement powered by real Chrome
-
-Bypassarr runs alongside **Prowlarr**, **AIOStreams**, or any other app that supports FlareSolverr and helps them get past Cloudflare checks automatically. Just point your existing FlareSolverr URL at Bypassarr — everything else stays the same.
-
-Under the hood, a single Docker container drives real Chrome directly via `nodriver` (no Selenium), caches solved clearances to avoid repeat waits, and gives you a built-in status page to see what it's doing.
-
-### Why use Bypassarr
-
-- **Drop-in compatible.** Speaks the exact same `/v1` API FlareSolverr clients expect (`request.get`, `request.post`, and browser sessions).
-- **Real Chrome on `amd64`, Chromium on `arm64`.** Runs on Intel/AMD servers and ARM devices like Raspberry Pi or Apple Silicon.
-- **Fast on repeat requests.** Reuses `cf_clearance` cookies and Turnstile tokens where safe, and supports persistent browser sessions.
-- **Proxy & captcha ready.** Works with HTTP/HTTPS/SOCKS proxies (global or per request) and optional CapSolver / 2Captcha keys.
-- **Built-in visibility.** Includes a simple `/stats` dashboard, a `/health` check, and optional Prometheus metrics.
-
-### Extra features beyond stock FlareSolverr
-
-- **Direct CDP automation (`nodriver`):** Drives real Google Chrome on `amd64` and Debian Chromium on `arm64` with no Selenium layer in the solve path.
-- **Per-origin `cf_clearance` cookie cache:** Reuses clearances for eligible anonymous cookie-only reads (`COOKIE_CACHE_TTL`).
-- **Turnstile token cache & widget finder:** Caches solved Turnstile tokens per sitekey/origin (`TURNSTILE_CACHE_TTL`), finds iframes inside closed shadow roots, and clicks via real X11 (`xdotool`) or CDP events.
-- **Optional no-browser HTTP probe (`HTTP_PROBE_FIRST`):** Tries a fast GET first and skips launching Chrome when no Cloudflare challenge is present — automatically using `curl_cffi` Chrome TLS impersonation when installed, or stdlib `urllib` otherwise.
-- **Smart session lifecycle:** Reuses persistent browser sessions with TTL, auto-recreates dead browsers, serializes per-session access cleanly (`weakref` locks), auto-closes forgotten idle sessions (`SESSION_IDLE_TTL_SECONDS`), and recycles Linux Chrome subtrees that exceed `SESSION_MAX_MEMORY_MB`.
-- **Per-origin solve locking & bounded concurrency:** Prevents duplicate concurrent solves on the same site and caps parallel browsers with `MAX_CONCURRENT_SOLVES`.
-- **Live `/stats` dashboard & failure breakdown:** Dark-mode web page at `/stats` (plus `/stats?format=json`) showing request counts, cache hit rate, uptime, concurrency, browser versions, and recent failures.
-- **Proxy & captcha solver support:** Global or per-request HTTP/HTTPS/SOCKS proxies, plus optional `capsolver` and `twocaptcha` hooks with bounded timeouts and redacted errors.
-- **SSRF protection & log redaction:** Blocks private, loopback, link-local, and cloud-metadata targets/redirects by default (`ALLOW_PRIVATE_URLS=false`) and masks credentials, cookies, and tokens in logs.
-- **Accurate `User-Agent` detection:** Reads the browser UA directly via CDP `Browser.getVersion` (with `navigator.userAgent` fallback).
-- **Optional Prometheus metrics & tuning:** Exposes `/metrics` (`PROMETHEUS_ENABLED`), media/font blocking (`DISABLE_MEDIA`), post-solve wait (`SOLVE_WAIT`), and TLS strictness (`IGNORE_CERTIFICATE_ERRORS`).
-- **Hardened container defaults:** Non-root runtime, loopback-only Compose binding (`127.0.0.1:8191`), `dumb-init` zombie reaping, and built-in `/health` check.
+[Quick start](#quick-start) · [Prowlarr](#connect-prowlarr) · [AIOStreams](#connect-aiostreams) · [Benchmarks](docs/BENCHMARKS.md) · [Latest release](https://github.com/oOflyeyesOo/Bypassarr/releases/latest)
 
 ## Performance
 
-On local pages, reusing a Chrome session cut the median response time from **866 ms to 43 ms**. The fastest verified response took **41 ms**. Four workers handled **13.94 requests per second** across 200 verified pages. [See v3.9.3 benchmarks and comparisons](docs/BENCHMARKS.md).
+| **41 ms** | **43 ms** | **13.94 pages/s** | **10,000 of 10,000** |
+| :---: | :---: | :---: | :---: |
+| Fastest session request | Median session request | Four workers | Pages verified in two hours |
 
-For upgrades, review the [v3.9.3 changes](CHANGELOG.md) and [release checks and rollback](docs/RELEASE.md). Browser certificate verification is enabled by default, idle cleanup is active, and the server limits persistent sessions to eight by default.
+On local pages, reusing a browser cut the median request time from **866 ms to 43 ms**. The timings come from the published v3.9.3 image. The two-hour run used the release candidate.
 
-## Built-in stats dashboard
+### JavaScript rendering on local pages
 
-Open `http://127.0.0.1:8191/stats` to monitor Bypassarr at a glance (or fetch `GET /stats?format=json` from scripts):
+Bypassarr had the **lowest median time in all three tests**. Each service rendered the same pages three times without a named session. Lower times are better.
 
-The dashboard is unauthenticated. Recent failures show the target origin when available and a standard error label. Paths, query strings and raw error messages are omitted. Keep the service on a trusted network if target hostnames are sensitive.
+| Service | Render on load | Delayed update | Delayed redirect | Verified |
+| :--- | ---: | ---: | ---: | ---: |
+| **Bypassarr v3.9.3** | **899 ms** | **1,793 ms** | **1,797 ms** | 9 of 9 |
+| FlareSolverr v3.5.2 | 2,247 ms | 3,163 ms | 3,207 ms | 9 of 9 |
+| Byparr | 2,081 ms | 2,634 ms | 4,287 ms | 9 of 9 |
 
-![Bypassarr /stats dark-mode dashboard showing request counts, cache hit rate, uptime, concurrency, Chrome/nodriver versions, and failure summary](resources/stats-dashboard.png)
+Both delayed tests requested a one-second wait. These numbers measure local rendering in isolated containers. In the [earlier public demo comparison](docs/BENCHMARKS.md#public-demo-comparison), Byparr had the lowest medians. [See test conditions and raw timings](docs/BENCHMARKS.md#local-javascript-rendering).
 
-**Jump to:** [Performance](#performance) · [Quick start](#quick-start) · [Connect Prowlarr](#connect-prowlarr) · [Connect AIOStreams](#connect-aiostreams) · [Settings](#settings) · [Safety basics](#safety-basics) · [Troubleshooting](#troubleshooting) · [Reference](#reference)
+![Bypassarr banner: Prowlarr and AIOStreams requests passing through a Cloudflare shield into real Chrome via nodriver](resources/bypassarr-banner.svg)
+
+## Why Bypassarr
+
+- **Keep your existing clients.** Use the FlareSolverr API for GET, POST and named sessions. The release candidate passed a Prowlarr registration and search test with a synthetic indexer.
+- **Reuse Chrome across requests.** Named sessions preserve cookies and browser state. Idle cleanup closes unused browsers after 30 minutes by default.
+- **Control resource use.** Set limits for concurrent work and persistent sessions. Bypassarr recreates crashed session browsers and checks session memory on Linux.
+- **Monitor one container.** Check `/health`, open the [stats dashboard](#built-in-stats-dashboard) or enable Prometheus metrics. The container runs as a non-root user.
+
+[Settings](#settings) · [Safety basics](#safety-basics) · [Troubleshooting](#troubleshooting) · [Upgrade notes](CHANGELOG.md) · [Rollback](docs/RELEASE.md)
 
 ## Quick start
 
@@ -106,6 +94,12 @@ Open `http://127.0.0.1:8191/stats` in your browser to see request counts, cache 
 ## Connect AIOStreams
 
 For AIOStreams stacks that use Prowlarr, configure the FlareSolverr indexer proxy in Prowlarr. The AIOStreams All Local bootstrap reads `FLARESOLVERR_URL`. Use `http://bypassarr:8191` when both services share a Docker network and Bypassarr has that service name. Use `http://127.0.0.1:8191` only when the client and solver share a host network namespace. Supply the base URL without `/v1`.
+
+## Built-in stats dashboard
+
+Open [the local dashboard](http://127.0.0.1:8191/stats) for request counts, cache hits, active browsers and recent errors. For automation use `GET /stats?format=json`. Keep this unauthenticated endpoint private because it can show target hostnames.
+
+![Bypassarr dashboard with request counts, cache hits and browser versions](resources/stats-dashboard.png)
 
 ## Settings
 

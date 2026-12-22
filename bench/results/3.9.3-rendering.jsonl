@@ -1,0 +1,9 @@
+{"service":"Bypassarr","image":"ghcr.io/ooflyeyesoo/bypassarr@sha256:984fed9b9f74bf290583524cf45b4e9859c6a54e1a63cd24d8ccda7c8262fd78","round":1,"ready_ms":899,"update_ms":1784,"redirect_ms":1797}
+{"service":"Bypassarr","image":"ghcr.io/ooflyeyesoo/bypassarr@sha256:984fed9b9f74bf290583524cf45b4e9859c6a54e1a63cd24d8ccda7c8262fd78","round":2,"ready_ms":926,"update_ms":1808,"redirect_ms":1784}
+{"service":"Bypassarr","image":"ghcr.io/ooflyeyesoo/bypassarr@sha256:984fed9b9f74bf290583524cf45b4e9859c6a54e1a63cd24d8ccda7c8262fd78","round":3,"ready_ms":896,"update_ms":1793,"redirect_ms":1870}
+{"service":"FlareSolverr","image":"sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767","round":1,"ready_ms":2361,"update_ms":3163,"redirect_ms":3207}
+{"service":"FlareSolverr","image":"sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767","round":2,"ready_ms":2116,"update_ms":3025,"redirect_ms":3167}
+{"service":"FlareSolverr","image":"sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767","round":3,"ready_ms":2247,"update_ms":3486,"redirect_ms":3405}
+{"service":"Byparr","image":"sha256:c66fa161187b8fa527bfad7eefa2647ea1c553f77df68cbffd6fe83366d1787b","round":1,"ready_ms":7548,"update_ms":13896,"redirect_ms":4373}
+{"service":"Byparr","image":"sha256:c66fa161187b8fa527bfad7eefa2647ea1c553f77df68cbffd6fe83366d1787b","round":2,"ready_ms":2081,"update_ms":2618,"redirect_ms":4287}
+{"service":"Byparr","image":"sha256:c66fa161187b8fa527bfad7eefa2647ea1c553f77df68cbffd6fe83366d1787b","round":3,"ready_ms":2069,"update_ms":2634,"redirect_ms":3791}

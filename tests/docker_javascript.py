@@ -1,4 +1,5 @@
 """Plain JavaScript rendering contract. Run with Docker networking disabled."""
+import argparse
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -27,13 +28,19 @@ class Page(BaseHTTPRequestHandler):
         </script></body>""".encode())
 
 
-def check(base, path, wait):
-    payload = dict(cmd='request.get', url=base + path, maxTimeout=15000, waitInSeconds=wait)
+def api(payload):
     req = Request('http://127.0.0.1:8191/v1', json.dumps(payload).encode(),
                   {'Content-Type': 'application/json'})
-    start = monotonic()
     with urlopen(req, timeout=20) as response:
-        result = json.load(response)
+        return json.load(response)
+
+
+def check(base, path, wait, session=None):
+    payload = dict(cmd='request.get', url=base + path, maxTimeout=15000, waitInSeconds=wait)
+    if session:
+        payload['session'] = session
+    start = monotonic()
+    result = api(payload)
     page = result.get('solution') or {}
     target = '/ready' if path == '/redirect' else path
     rendered = 'rendered-42' in (page.get('response') or '')
@@ -44,6 +51,9 @@ def check(base, path, wait):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--reuse', action='store_true', help='Create one session for all three pages')
+    args = parser.parse_args()
     for attempt in range(40):
         try:
             with urlopen('http://127.0.0.1:8191/', timeout=2):
@@ -54,12 +64,17 @@ if __name__ == '__main__':
             sleep(1)
     with ThreadingHTTPServer(('127.0.0.1', 0), Page) as server:
         Thread(target=server.serve_forever, daemon=True).start()
+        session = None
         try:
+            if args.reuse:
+                session = api(dict(cmd='sessions.create'))['session']
+                if not session:
+                    raise RuntimeError('Missing session identifier')
             base = f'http://127.0.0.1:{server.server_port}'
             failures = 0
             for path, wait in (('/ready', 0), ('/delayed', 1), ('/redirect', 1)):
                 try:
-                    if not check(base, path, wait):
+                    if not check(base, path, wait, session):
                         failures += 1
                 except (OSError, ValueError) as exc:
                     print(path, type(exc).__name__)
@@ -68,3 +83,5 @@ if __name__ == '__main__':
                 raise SystemExit(f'{failures} JavaScript checks failed')
         finally:
             server.shutdown()
+            if session and api(dict(cmd='sessions.destroy', session=session))['status'] != 'ok':
+                raise RuntimeError('Session cleanup failed')

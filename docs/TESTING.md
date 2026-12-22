@@ -71,6 +71,8 @@ Start a disposable Linux container with `--network none -e SESSION_IDLE_TTL_SECO
 
 `tests/docker_javascript.py` serves local pages that change the DOM when ready, update it after 250 ms, or redirect after 250 ms. The latter two requests ask for a one-second wait. Each check verifies generated text, HTTP status and final URL. Run it with `docker compose exec -T bypassarr python - < tests/docker_javascript.py` from a POSIX shell in the disposable smoke setup. Private URLs must be enabled for the loopback fixture.
 
+For a comparison with a retained session, pass `--reuse` after `python -`. The test creates a session before timing the first page and destroys it after the last page. Run the script three times in each mode for the median.
+
 The dashboard distinguishes browser request deadlines (`timeout`), a challenge still present at the internal deadline (`js_timeout`), and local policy rejections (`invalid_url`, `invalid_proxy`). A timeout alone cannot identify its underlying cause.
 
 ### Browser lifecycle diagnostics
