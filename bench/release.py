@@ -61,6 +61,7 @@ def measure(servers, count, workers, sessions):
     elapsed = time.monotonic() - start
     print(json.dumps(dict(session=bool(sessions), workers=workers, count=count,
                           ok=len(samples), seconds=round(elapsed, 2),
+                          fastest_ms=round(samples[0]) if samples else None,
                           p50=round(statistics.median(samples)) if samples else None,
                           p95=round(samples[math.ceil(.95 * len(samples)) - 1]) if samples else None,
                           current_mib=memory(), peak_mib=memory("peak"))), flush=True)

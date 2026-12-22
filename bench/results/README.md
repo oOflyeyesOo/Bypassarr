@@ -4,9 +4,10 @@ Sanitized local benchmark records. Single runs are point-in-time observations. C
 
 ## v3.9.3 candidate
 
-[Read the benchmark summary and December timeout follow-up](../../docs/BENCHMARKS.md).
+[Read the benchmark summary and comparisons](../../docs/BENCHMARKS.md).
 
-- [Load test](3.9.3-load.txt) records time per request in milliseconds. `p50` is the median. `p95` is the time within which 95% of correct requests finished. `seconds` covers the entire batch.
+- [Published Docker image](3.9.3-published.txt) includes `fastest_ms`, the quickest verified response in each batch.
+- [Candidate load test](3.9.3-load.txt) records time per request in milliseconds. `p50` is the median. `p95` is the time within which 95% of correct requests finished. `seconds` covers the entire batch.
 - [Two-hour stability test](3.9.3-soak.jsonl) records 112 snapshots. `verified` counts successful pages since the start. Repeated counts show the same milestone before and after cleanup. `mib` measures container memory in mebibytes, `fds` counts open file descriptors and `sockets` counts Chrome singleton sockets.
 
 ## Historical records

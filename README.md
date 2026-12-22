@@ -33,7 +33,7 @@ Under the hood, a single Docker container drives real Chrome directly via `nodri
 
 ## Performance
 
-Bypassarr v3.9.3 served local test pages in a median **912 ms with a fresh browser** and **50 ms with a reused session**. Four workers verified **all 200 responses** at **14.12 requests per second**. A separate two-hour test verified **all 10,000 responses**. These measurements cover loopback pages on a two-CPU container. External services add network delays and can behave differently. See [how to read the results](docs/BENCHMARKS.md) and the [December JavaScript timeout follow-up](docs/BENCHMARKS.md#december-javascript-timeout).
+On local pages, reusing a Chrome session cut the median response time from **866 ms to 43 ms**. The fastest verified response took **41 ms**. Four workers handled **13.94 requests per second** across 200 verified pages. [See v3.9.3 benchmarks and comparisons](docs/BENCHMARKS.md).
 
 For upgrades, review the [v3.9.3 changes](CHANGELOG.md) and [release checks and rollback](docs/RELEASE.md). Browser certificate verification is enabled by default, idle cleanup is active, and the server limits persistent sessions to eight by default.
 

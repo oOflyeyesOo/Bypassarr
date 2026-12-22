@@ -6,6 +6,8 @@ Review [the changelog](../CHANGELOG.md) before upgrading. Check existing environ
 
 Start with two CPUs, 3 GiB of memory and 1 GiB shared memory for four simultaneous local browser sessions. Set both `MAX_SESSIONS=4` and `MAX_CONCURRENT_SOLVES=4` for this starting point. Reduce both on smaller hosts. The 1 GiB smoke test covers a limited workload. Page size and browser activity affect memory. The per-session RSS setting only checks on reuse and cannot enforce a container-wide memory budget.
 
+During the two-hour candidate test, anonymous memory after session cleanup rose from 64.69 MiB at the first rotation to 79.59 MiB at the tenth. The container used 92 MiB at test exit and approximately 78 MiB later while idle. These readings include the test driver while it was running. Monitor memory over longer deployments.
+
 Keep the unauthenticated API private. The Docker image runs as a non-root user. Chrome runs with its internal sandbox disabled. Drop capabilities, enable no-new-privileges and restrict outbound traffic. Keep private URLs blocked in production.
 
 ## Reproduce local validation

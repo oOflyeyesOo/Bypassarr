@@ -1,0 +1,11 @@
+version 3.9.3
+{"session": false, "workers": 1, "count": 1, "ok": 1, "seconds": 0.87, "fastest_ms": 868, "p50": 868, "p95": 868, "current_mib": 70, "peak_mib": 286}
+{"session": false, "workers": 1, "count": 10, "ok": 10, "seconds": 8.76, "fastest_ms": 817, "p50": 866, "p95": 956, "current_mib": 72, "peak_mib": 295}
+{"session": true, "workers": 1, "count": 10, "ok": 10, "seconds": 0.93, "fastest_ms": 41, "p50": 43, "p95": 387, "current_mib": 975, "peak_mib": 976}
+{"session": true, "workers": 4, "count": 40, "ok": 40, "seconds": 2.76, "fastest_ms": 144, "p50": 277, "p95": 397, "current_mib": 905, "peak_mib": 991}
+{"session": true, "workers": 4, "count": 40, "ok": 40, "seconds": 3.71, "fastest_ms": 186, "p50": 393, "p95": 509, "current_mib": 922, "peak_mib": 991}
+{"session": true, "workers": 4, "count": 40, "ok": 40, "seconds": 2.6, "fastest_ms": 142, "p50": 267, "p95": 305, "current_mib": 938, "peak_mib": 991}
+{"session": true, "workers": 4, "count": 40, "ok": 40, "seconds": 2.71, "fastest_ms": 116, "p50": 286, "p95": 314, "current_mib": 956, "peak_mib": 991}
+{"session": true, "workers": 4, "count": 40, "ok": 40, "seconds": 2.58, "fastest_ms": 179, "p50": 252, "p95": 301, "current_mib": 976, "peak_mib": 991}
+concurrent 200 of 200 verified, 13.94 verified requests/s
+after_cleanup_mib 70
