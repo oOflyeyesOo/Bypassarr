@@ -85,6 +85,22 @@ class WidgetFinderTest(unittest.TestCase):
         # 6 Bezier mouseMoved steps + mousePressed + mouseReleased
         self.assertEqual(tab.sent.count('Input'), 8)
 
+    def test_uses_frame_element_rect_when_available(self):
+        class FrameTab(FakeTab):
+            async def turnstile_iframe_rect(self):
+                return 10, 20, 100, 40
+
+        self.assertEqual(asyncio.run(svc._turnstile_iframe_box_pierced(FrameTab({}))),
+                         (40.0, 40.0))
+
+    def test_falls_back_to_dom_when_frame_rect_raises(self):
+        class BrokenTab(FakeTab):
+            async def turnstile_iframe_rect(self):
+                raise RuntimeError('no frames')
+
+        x, y = asyncio.run(svc._turnstile_iframe_box_pierced(BrokenTab(widget_tree())))
+        self.assertEqual((x, y), (40.0, 40.0))
+
 
 if __name__ == '__main__':
     unittest.main()

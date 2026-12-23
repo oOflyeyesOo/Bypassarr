@@ -5,6 +5,7 @@ from unittest import mock
 
 import engine as engine_module
 from nodriver.cdp import fetch as cdp_fetch
+from nodriver.cdp import input_ as cdp_input
 from nodriver.cdp import network as cdp_network
 from nodriver.cdp import page as cdp_page
 
@@ -33,6 +34,40 @@ class FakeContext:
         self.closed = True
 
 
+class FakeMouse:
+    def __init__(self):
+        self.calls = []
+
+    async def move(self, x, y):
+        self.calls.append(('move', x, y))
+
+    async def down(self, button='left'):
+        self.calls.append(('down', button))
+
+    async def up(self, button='left'):
+        self.calls.append(('up', button))
+
+
+class FakeKeyboard:
+    def __init__(self):
+        self.calls = []
+
+    async def down(self, key):
+        self.calls.append(('down', key))
+
+    async def up(self, key):
+        self.calls.append(('up', key))
+
+
+class FakeLocator:
+    def __init__(self, page):
+        self._page = page
+        self.first = self
+
+    async def click(self):
+        self._page.calls.append(('click',))
+
+
 class FakePage:
     def __init__(self):
         self.context = FakeContext()
@@ -42,6 +77,9 @@ class FakePage:
         self.listeners = {}
         self.route_handlers = []
         self.screenshot_bytes = b'shot'
+        self.mouse = FakeMouse()
+        self.keyboard = FakeKeyboard()
+        self.frames = []
 
     def on(self, event, callback):
         self.events.append(('on', event, callback))
@@ -65,6 +103,10 @@ class FakePage:
         self.calls.append(('query_selector', selector))
         return 'element'
 
+    def get_by_text(self, text, exact=False):
+        self.calls.append(('get_by_text', text))
+        return FakeLocator(self)
+
     async def content(self):
         return '<html>content</html>'
 
@@ -78,10 +120,22 @@ class FakePage:
         self.calls.append(('close',))
 
 
+class FakeElement:
+    def __init__(self, box):
+        self.box = box
+
+    async def bounding_box(self):
+        return self.box
+
+
 class FakeFrame:
-    def __init__(self, url='', parent_frame=None):
+    def __init__(self, url='', parent_frame=None, element=None):
         self.url = url
         self.parent_frame = parent_frame
+        self.element = element
+
+    async def frame_element(self):
+        return self.element
 
 
 class FakeResponse:
@@ -276,6 +330,38 @@ class EngineBrowserTests(unittest.IsolatedAsyncioTestCase):
         cookies = await browser.cookies.get_all()
         self.assertEqual([cookie.name for cookie in cookies], ['cf_clearance'])
         self.assertEqual(cookies[0].domain, '.site.test')
+        self.assertFalse(cookies[0].http_only)
+        self.assertIsNone(cookies[0].same_site)
+
+    async def test_cookie_jar_preserves_fields_the_service_serializes(self):
+        browser = engine_module.EngineBrowser()
+        await browser.start()
+        live = await browser.create_context()
+        live.context.cookies_value = [{
+            'name': 'cf_clearance', 'value': 'v', 'domain': '.site.test', 'path': '/',
+            'expires': 9, 'httpOnly': True, 'secure': True, 'sameSite': 'Lax'}]
+        cookie = (await browser.cookies.get_all())[0]
+        self.assertTrue(cookie.http_only)
+        self.assertTrue(cookie.secure)
+        self.assertEqual(cookie.same_site.value, 'Lax')
+
+
+class EngineTabTurnstileTests(unittest.IsolatedAsyncioTestCase):
+    def make_tab(self):
+        return EngineTab(SimpleNamespace(contexts=[]), FakePage())
+
+    async def test_turnstile_iframe_rect_reads_frame_element_box(self):
+        tab = self.make_tab()
+        tab._page.frames = [
+            FakeFrame('https://example.test/'),
+            FakeFrame('https://challenges.cloudflare.com/turnstile',
+                      element=FakeElement({'x': 10, 'y': 20, 'width': 100, 'height': 40}))]
+        self.assertEqual(await tab.turnstile_iframe_rect(), (10, 20, 100, 40))
+
+    async def test_turnstile_iframe_rect_none_without_matching_frame(self):
+        tab = self.make_tab()
+        tab._page.frames = [FakeFrame('https://example.test/')]
+        self.assertIsNone(await tab.turnstile_iframe_rect())
 
 
 class FakeRoute:
@@ -360,3 +446,39 @@ class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
         await handler(second)
         self.assertEqual(first.actions, ['continue'])
         self.assertEqual(second.actions, ['abort'])
+
+    async def test_send_fetch_without_guard_continues_route(self):
+        tab = self.make_tab()
+        await tab.send(cdp_fetch.enable())
+        route = FakeRoute('https://site.test/')
+        await tab._page.route_handlers[0](route)
+        self.assertEqual(route.actions, ['continue'])
+
+    async def test_mouse_events_map(self):
+        tab = self.make_tab()
+        await tab.send(cdp_input.dispatch_mouse_event(
+            'mouseMoved', x=10, y=20, button=cdp_input.MouseButton.NONE))
+        await tab.send(cdp_input.dispatch_mouse_event(
+            'mousePressed', x=10, y=20, button=cdp_input.MouseButton.LEFT, click_count=1))
+        await tab.send(cdp_input.dispatch_mouse_event(
+            'mouseReleased', x=10, y=20, button=cdp_input.MouseButton.LEFT, click_count=1))
+        self.assertEqual(tab._page.mouse.calls,
+                         [('move', 10, 20), ('down', 'left'), ('up', 'left')])
+
+    async def test_key_events_map(self):
+        tab = self.make_tab()
+        await tab.send(cdp_input.dispatch_key_event('keyDown', key='Tab'))
+        await tab.send(cdp_input.dispatch_key_event('keyUp', key='Tab'))
+        self.assertEqual(tab._page.keyboard.calls, [('down', 'Tab'), ('up', 'Tab')])
+
+    async def test_unsupported_command_raises(self):
+        tab = self.make_tab()
+        with self.assertRaises(NotImplementedError):
+            await tab.send(cdp_page.reload())
+
+    async def test_find_returns_element_with_click(self):
+        tab = self.make_tab()
+        element = await tab.find('Verify you are human', best_match=True, timeout=1)
+        await element.click()
+        self.assertIn(('get_by_text', 'Verify you are human'), tab._page.calls)
+        self.assertIn(('click',), tab._page.calls)

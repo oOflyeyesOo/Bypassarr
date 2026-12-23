@@ -1,5 +1,8 @@
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -13,6 +16,9 @@ class GetBrowserLaunchOptionsTests(unittest.IsolatedAsyncioTestCase):
         browser.main_tab = object()
         with mock.patch.dict(os.environ, env or {}, clear=True), \
                 mock.patch.object(utils, 'get_config_headless', return_value=True), \
+                mock.patch.object(utils, '_fingerprint_path',
+                                  return_value=Path(tempfile.gettempdir()) / 'bypassarr-test-fingerprint.json'), \
+                mock.patch.object(utils, '_generate_fingerprint', return_value={}), \
                 mock.patch.object(utils, 'EngineBrowser', return_value=browser) as ctor:
             result, tab = await utils.get_browser(proxy)
         self.assertIs(result, browser)
@@ -47,3 +53,31 @@ class GetBrowserLaunchOptionsTests(unittest.IsolatedAsyncioTestCase):
 
     def test_chrome_only_helpers_are_gone(self):
         self.assertFalse(hasattr(utils, 'create_proxy_extension'))
+
+    async def test_fingerprint_is_pinned(self):
+        with mock.patch.object(utils, '_pinned_fingerprint', return_value={'fp': 1}):
+            kwargs = await self._capture()
+        self.assertEqual(kwargs['launch_options']['fingerprint'], {'fp': 1})
+
+
+class PinnedFingerprintTests(unittest.TestCase):
+    def test_reuses_saved_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'fingerprint.json'
+            path.write_text(json.dumps({'navigator': {'userAgent': 'pinned'}}))
+            with mock.patch.object(utils, '_fingerprint_path', return_value=path):
+                self.assertEqual(utils._pinned_fingerprint(),
+                                 {'navigator': {'userAgent': 'pinned'}})
+                self.assertEqual(utils._pinned_fingerprint(),
+                                 {'navigator': {'userAgent': 'pinned'}})
+
+    def test_generates_and_persists_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'fingerprint.json'
+            with mock.patch.object(utils, '_fingerprint_path', return_value=path), \
+                    mock.patch.object(utils, '_generate_fingerprint',
+                                      return_value={'fp': 1}) as generate:
+                self.assertEqual(utils._pinned_fingerprint(), {'fp': 1})
+                self.assertEqual(utils._pinned_fingerprint(), {'fp': 1})
+            generate.assert_called_once()
+            self.assertEqual(json.loads(path.read_text()), {'fp': 1})

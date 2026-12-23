@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import threading
+from pathlib import Path
 from time import perf_counter
 
 import log_redact
@@ -116,12 +117,44 @@ def _playwright_proxy(proxy: dict) -> dict:
     return options
 
 
+def _fingerprint_path() -> Path:
+    """Where the pinned browser identity is persisted between launches."""
+    configured = os.environ.get('FINGERPRINT_FILE')
+    if configured:
+        return Path(configured)
+    config_dir = Path('/config')
+    if config_dir.is_dir():
+        return config_dir / 'fingerprint.json'
+    return Path.home() / '.bypassarr' / 'fingerprint.json'
+
+
+def _generate_fingerprint() -> dict:
+    from camoucat.fingerprints import generate_fingerprint
+    return generate_fingerprint()
+
+
+def _pinned_fingerprint() -> dict:
+    """Load the saved identity, or generate and persist one on first use."""
+    path = _fingerprint_path()
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        pass
+    fingerprint = _generate_fingerprint()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(fingerprint), encoding='utf-8')
+    except OSError as exc:
+        logging.warning('Could not persist fingerprint to %s: %s', path, exc)
+    return fingerprint
+
+
 async def get_browser(proxy: dict = None):
     """Launch a browser with the active engine and return (browser, tab)."""
     started = perf_counter()
     logging.debug('Launching web browser...')
 
-    launch_options = {'main_world_eval': True}
+    launch_options = {'main_world_eval': True, 'fingerprint': _pinned_fingerprint()}
     context_options = {'viewport': {'width': 1920, 'height': 1080}}
 
     language = os.environ.get('LANG', None)

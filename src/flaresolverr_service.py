@@ -1216,11 +1216,21 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
 
 
 async def _turnstile_iframe_box_pierced(tab):
-    """Find the Turnstile iframe through shadow roots via the DOM domain.
+    """Find the Turnstile iframe through shadow roots.
 
-    document.querySelector() cannot see into closed shadow roots; a pierced
-    DOM.getDocument can.  Returns (x, y) of the checkbox or None.
+    Engines with a frame tree expose the iframe element even inside a closed
+    shadow root; CDP-only engines fall back to a pierced DOM.getDocument.
+    Returns (x, y) of the checkbox or None.
     """
+    try:
+        frame_rect = getattr(tab, 'turnstile_iframe_rect', None)
+        if frame_rect is not None:
+            rect = await frame_rect()
+            if rect is not None:
+                x, y, _, height = rect
+                return x + 30, y + height / 2
+    except Exception:
+        pass
     try:
         root = await tab.send(cdp_dom.get_document(depth=-1, pierce=True))
         stack, iframe_id = [root], None

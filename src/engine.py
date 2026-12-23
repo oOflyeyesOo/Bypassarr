@@ -12,15 +12,28 @@ import itertools
 from types import SimpleNamespace
 
 from nodriver.cdp import fetch as cdp_fetch
+from nodriver.cdp import input_ as cdp_input
 from nodriver.cdp import network as cdp_network
 from nodriver.cdp import page as cdp_page
 
 from camoucat.async_api import AsyncCamoucat
 
+_MOUSE_BUTTONS = {cdp_input.MouseButton.LEFT: 'left',
+                  cdp_input.MouseButton.RIGHT: 'right',
+                  cdp_input.MouseButton.MIDDLE: 'middle'}
+
 
 def _module_stem(command):
     filename = getattr(getattr(command, 'gi_code', None), 'co_filename', '') or ''
     return filename.replace('\\', '/').rsplit('/', 1)[-1].removesuffix('.py')
+
+
+class _EngineElement:
+    def __init__(self, locator):
+        self._locator = locator
+
+    async def click(self):
+        await self._locator.click()
 
 
 class EngineTab:
@@ -44,6 +57,23 @@ class EngineTab:
     async def get(self, url):
         await self._page.goto(url, wait_until='domcontentloaded')
         return self
+
+    async def find(self, text, best_match=False, timeout=10):
+        return _EngineElement(self._page.get_by_text(text, exact=False).first)
+
+    async def turnstile_iframe_rect(self, host='challenges.cloudflare.com'):
+        """Bounding box of the Turnstile iframe via the frame tree.
+
+        The frame tree reaches iframes inside closed shadow roots, which DOM
+        queries cannot see. Returns (x, y, width, height) or None.
+        """
+        for frame in self._page.frames:
+            if host in (frame.url or ''):
+                element = await frame.frame_element()
+                box = await element.bounding_box()
+                if box is not None:
+                    return box['x'], box['y'], box['width'], box['height']
+        return None
 
     async def evaluate(self, expression, await_promise=False):
         return await self._page.evaluate(expression)
@@ -140,6 +170,23 @@ class EngineTab:
                 else:
                     await route.continue_()
             return None
+        if stem == 'input_' and name == 'dispatch_mouse_event':
+            kind = args.get('type_')
+            button = _MOUSE_BUTTONS.get(args.get('button'), 'left')
+            if kind == 'mouseMoved':
+                await self._page.mouse.move(args['x'], args['y'])
+            elif kind == 'mousePressed':
+                await self._page.mouse.down(button=button)
+            elif kind == 'mouseReleased':
+                await self._page.mouse.up(button=button)
+            return None
+        if stem == 'input_' and name == 'dispatch_key_event':
+            kind = args.get('type_')
+            if kind == 'keyDown':
+                await self._page.keyboard.down(args['key'])
+            elif kind == 'keyUp':
+                await self._page.keyboard.up(args['key'])
+            return None
         raise NotImplementedError(f'send({stem}.{name})')
 
     # -- route-backed operations ---------------------------------------
@@ -160,7 +207,8 @@ class EngineTab:
                 frame_id=('main' if request.frame == self._page.main_frame else 'sub'),
                 request_id=request_id)
             try:
-                await self._request_guard(event)
+                if self._request_guard is not None:
+                    await self._request_guard(event)
             finally:
                 leftover = self._routes.pop(request_id, None)
                 if leftover is not None:
@@ -210,12 +258,16 @@ class CookieJar:
             except Exception:
                 continue
             for cookie in raw:
+                same_site = cookie.get('sameSite')
                 cookies.append(SimpleNamespace(
                     name=cookie.get('name', ''),
                     value=cookie.get('value', ''),
                     domain=cookie.get('domain', ''),
                     path=cookie.get('path', '/'),
-                    expires=cookie.get('expires')))
+                    expires=cookie.get('expires'),
+                    http_only=bool(cookie.get('httpOnly')),
+                    secure=bool(cookie.get('secure')),
+                    same_site=SimpleNamespace(value=same_site) if same_site else None))
         return cookies
 
 
