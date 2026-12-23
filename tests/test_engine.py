@@ -1,7 +1,9 @@
 import base64
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
+import engine as engine_module
 from nodriver.cdp import fetch as cdp_fetch
 from nodriver.cdp import network as cdp_network
 from nodriver.cdp import page as cdp_page
@@ -21,6 +23,11 @@ class FakeContext:
 
     async def add_cookies(self, entries):
         self.added_cookies = entries
+
+    async def new_page(self):
+        page = FakePage()
+        page.context = self
+        return page
 
     async def close(self):
         self.closed = True
@@ -179,6 +186,96 @@ class EngineTabHandlerTests(unittest.IsolatedAsyncioTestCase):
         tab.add_handler(cdp_page.FrameNavigated, callback)
         tab.remove_handler(cdp_page.FrameNavigated, callback)
         self.assertEqual(page.listeners['framenavigated'], [])
+
+
+class FakeBrowser:
+    def __init__(self):
+        self.connected = True
+        self.contexts = []
+        self.close_calls = 0
+        self.version = 'Firefox/159.0'
+
+    def is_connected(self):
+        return self.connected
+
+    async def new_context(self, **kwargs):
+        context = FakeContext()
+        context.options = kwargs
+        self.contexts.append(context)
+        return context
+
+    async def close(self):
+        self.close_calls += 1
+        self.connected = False
+
+
+class FakeCamoucat:
+    instances = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.browser = FakeBrowser()
+        self.exited = 0
+        FakeCamoucat.instances.append(self)
+
+    async def __aenter__(self):
+        return self.browser
+
+    async def __aexit__(self, *exc):
+        self.exited += 1
+
+
+class EngineBrowserTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        FakeCamoucat.instances = []
+        self.patch = mock.patch.object(engine_module, 'AsyncCamoucat', FakeCamoucat)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    async def test_start_passes_options_and_creates_main_tab(self):
+        browser = engine_module.EngineBrowser(
+            headless=False, launch_options={'locale': 'en-US'},
+            context_options={'ignore_https_errors': True})
+        await browser.start()
+        launch = FakeCamoucat.instances[0]
+        self.assertEqual(launch.kwargs, {'headless': False, 'locale': 'en-US'})
+        self.assertIsNotNone(browser.main_tab)
+        self.assertEqual(launch.browser.contexts[0].options, {'ignore_https_errors': True})
+
+    async def test_stopped_mirrors_connection(self):
+        browser = engine_module.EngineBrowser()
+        await browser.start()
+        self.assertFalse(browser.stopped)
+        await browser.close()
+        self.assertTrue(browser.stopped)
+
+    async def test_create_context_navigates_only_for_real_urls(self):
+        browser = engine_module.EngineBrowser()
+        await browser.start()
+        tab = await browser.create_context()
+        self.assertEqual(tab._page.calls, [])
+        tab = await browser.create_context(url='https://site.test/')
+        self.assertIn(('goto', 'https://site.test/', 'domcontentloaded'), tab._page.calls)
+
+    async def test_close_is_idempotent(self):
+        browser = engine_module.EngineBrowser()
+        await browser.start()
+        await browser.close()
+        await browser.close()
+        self.assertEqual(FakeCamoucat.instances[0].browser.close_calls, 1)
+        self.assertEqual(FakeCamoucat.instances[0].exited, 1)
+
+    async def test_cookie_jar_aggregates_and_skips_closed_contexts(self):
+        browser = engine_module.EngineBrowser()
+        await browser.start()
+        live = await browser.create_context()
+        live.context.cookies_value = [{'name': 'cf_clearance', 'value': 'v',
+                                       'domain': '.site.test', 'path': '/', 'expires': 9}]
+        dead = await browser.create_context()
+        dead.context.closed = True
+        cookies = await browser.cookies.get_all()
+        self.assertEqual([cookie.name for cookie in cookies], ['cf_clearance'])
+        self.assertEqual(cookies[0].domain, '.site.test')
 
 
 class FakeRoute:

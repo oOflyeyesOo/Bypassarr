@@ -15,6 +15,8 @@ from nodriver.cdp import fetch as cdp_fetch
 from nodriver.cdp import network as cdp_network
 from nodriver.cdp import page as cdp_page
 
+from camoucat.async_api import AsyncCamoucat
+
 
 def _module_stem(command):
     filename = getattr(getattr(command, 'gi_code', None), 'co_filename', '') or ''
@@ -192,3 +194,77 @@ class EngineTab:
                 entry['domain'] = cookie.domain or ''
             translated.append(entry)
         await self.context.add_cookies(translated)
+
+
+class CookieJar:
+    """browser.cookies.get_all() over every open Playwright context."""
+
+    def __init__(self, owner):
+        self._owner = owner
+
+    async def get_all(self):
+        cookies = []
+        for context in list(self._owner.contexts):
+            try:
+                raw = await context.cookies()
+            except Exception:
+                continue
+            for cookie in raw:
+                cookies.append(SimpleNamespace(
+                    name=cookie.get('name', ''),
+                    value=cookie.get('value', ''),
+                    domain=cookie.get('domain', ''),
+                    path=cookie.get('path', '/'),
+                    expires=cookie.get('expires')))
+        return cookies
+
+
+class EngineBrowser:
+    """Browser facade over a Camoucat launch and its Playwright contexts."""
+
+    def __init__(self, headless=True, launch_options=None, context_options=None):
+        self._headless = headless
+        self._launch_options = dict(launch_options or {})
+        self._context_options = dict(context_options or {})
+        self._launch_cm = None
+        self._browser = None
+        self._main_tab = None
+        self.contexts = []
+        self.cookies = CookieJar(self)
+
+    @property
+    def stopped(self):
+        return self._browser is None or not self._browser.is_connected()
+
+    @property
+    def main_tab(self):
+        return self._main_tab
+
+    @property
+    def version(self):
+        return self._browser.version if self._browser is not None else None
+
+    async def start(self):
+        self._launch_cm = AsyncCamoucat(headless=self._headless, **self._launch_options)
+        self._browser = await self._launch_cm.__aenter__()
+        self._main_tab = await self.create_context()
+        return self
+
+    async def create_context(self, url='about:blank'):
+        context = await self._browser.new_context(**self._context_options)
+        self.contexts.append(context)
+        tab = EngineTab(self, await context.new_page())
+        if url and url != 'about:blank':
+            await tab.get(url)
+        return tab
+
+    async def close(self):
+        if self._browser is None:
+            return
+        browser, self._browser = self._browser, None
+        try:
+            await browser.close()
+        finally:
+            if self._launch_cm is not None:
+                launch_cm, self._launch_cm = self._launch_cm, None
+                await launch_cm.__aexit__(None, None, None)
