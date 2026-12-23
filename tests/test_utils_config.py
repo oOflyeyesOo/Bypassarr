@@ -76,17 +76,19 @@ class GetUserAgentTests(unittest.TestCase):
     def tearDown(self):
         utils.USER_AGENT = self._orig_ua
 
-    def test_prefers_browser_get_version_and_strips_headless(self):
-        browser = object()
+    def test_evaluates_navigator_user_agent_and_strips_headless(self):
+        browser = mock.Mock()
+        browser.version = 'Firefox/159.0'
         tab = mock.MagicMock()
-        tab.send.return_value = 'send_coro'
+        tab.evaluate.return_value = 'eval_coro'
 
         def _fake_run(coro, timeout=None):
             if coro == 'browser_coro':
                 self.assertEqual(timeout, 60)
                 return browser, tab
-            if coro == 'send_coro':
-                return ('1.3', 'Chrome/159.0', 'rev', 'Mozilla/5.0 HeadlessChrome/159.0', 'V8')
+            if coro == 'eval_coro':
+                self.assertEqual(timeout, 5)
+                return 'Mozilla/5.0 HeadlessChrome/159.0'
             return None
 
         close_mock = mock.Mock(return_value='close_coro')
@@ -96,22 +98,20 @@ class GetUserAgentTests(unittest.TestCase):
             ua = utils.get_user_agent()
 
         self.assertEqual(ua, 'Mozilla/5.0 Chrome/159.0')
-        tab.evaluate.assert_not_called()
+        tab.evaluate.assert_called_once_with('navigator.userAgent')
         close_mock.assert_called_once_with(browser)
 
-    def test_falls_back_to_navigator_user_agent_on_cdp_error(self):
-        browser = object()
+    def test_falls_back_to_browser_version_on_evaluate_error(self):
+        browser = mock.Mock()
+        browser.version = 'Firefox/158.0'
         tab = mock.MagicMock()
-        tab.send.return_value = 'send_coro'
         tab.evaluate.return_value = 'eval_coro'
 
         def _fake_run(coro, timeout=None):
             if coro == 'browser_coro':
                 return browser, tab
-            if coro == 'send_coro':
-                raise RuntimeError('cdp unsupported')
             if coro == 'eval_coro':
-                return 'Mozilla/5.0 HeadlessChrome/158.0'
+                raise RuntimeError('evaluate unsupported')
             return None
 
         close_mock = mock.Mock(return_value='close_coro')
@@ -120,7 +120,7 @@ class GetUserAgentTests(unittest.TestCase):
                 mock.patch.object(utils, 'run_async', side_effect=_fake_run):
             ua = utils.get_user_agent()
 
-        self.assertEqual(ua, 'Mozilla/5.0 Chrome/158.0')
+        self.assertEqual(ua, 'Firefox/158.0')
         tab.evaluate.assert_called_once_with('navigator.userAgent')
         close_mock.assert_called_once_with(browser)
 
