@@ -2283,7 +2283,10 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         logging.debug("Error getting cookies: %s", type(e).__name__)
         challenge_res.cookies = []
 
-    challenge_res.userAgent = utils.get_user_agent()
+    try:
+        challenge_res.userAgent = await tab.evaluate('navigator.userAgent')
+    except Exception:
+        challenge_res.userAgent = utils.get_user_agent()
     challenge_res.turnstile_token = turnstile_token
 
     if not req.returnOnlyCookies:

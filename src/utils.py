@@ -173,6 +173,10 @@ def get_user_agent() -> str:
     global USER_AGENT
     if USER_AGENT is not None:
         return USER_AGENT
+    if _loop_thread is not None and threading.current_thread() is _loop_thread:
+        # Already inside the browser event loop: blocking on it would deadlock.
+        # Callers running on the loop read the UA from their own tab instead.
+        return ''
 
     browser = None
     try:

@@ -1,4 +1,5 @@
 import os
+import threading
 import unittest
 from unittest import mock
 
@@ -130,6 +131,12 @@ class GetUserAgentTests(unittest.TestCase):
             with self.assertRaises(Exception) as ctx:
                 utils.get_user_agent()
         self.assertIn('launch boom', str(ctx.exception))
+
+    def test_returns_empty_on_event_loop_thread_without_blocking(self):
+        with mock.patch.object(utils, '_loop_thread', threading.current_thread()), \
+                mock.patch.object(utils, 'run_async',
+                                  side_effect=AssertionError('must not block on its own loop')):
+            self.assertEqual(utils.get_user_agent(), '')
 
 
 if __name__ == '__main__':
