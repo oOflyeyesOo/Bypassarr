@@ -1,4 +1,5 @@
 """Offline tests for _has_cf_clearance (the clearance-cookie exit signal)."""
+import json
 import sys
 import types
 import unittest
@@ -59,28 +60,127 @@ class HasCfClearanceTest(unittest.IsolatedAsyncioTestCase):
 
 
 class _ChallengeTab:
-    def __init__(self, title, scripts_gone):
+    def __init__(self, title, html):
         self._title = title
-        self._scripts_gone = scripts_gone
+        self._html = html
 
     async def evaluate(self, expression, **kwargs):
-        if 'document.title' in expression:
-            return self._title
-        return self._scripts_gone
+        if 'JSON.stringify' in expression and 'outerHTML' in expression:
+            return json.dumps({'title': self._title, 'html': self._html})
+        raise AssertionError('unexpected evaluate: %s' % expression)
+
+
+_BENIGN_HTML = ('<html><head><title>Example Domain</title></head><body>'
+                '<h1>Example Domain</h1><p>This domain is for use in examples.</p>'
+                '</body></html>')
 
 
 class PageIsChallengeTest(unittest.IsolatedAsyncioTestCase):
     async def test_interstitial_title_is_challenge(self):
         self.assertTrue(await svc._page_is_challenge(
-            _ChallengeTab('Just a moment...', True)))
+            _ChallengeTab('Just a moment...', _BENIGN_HTML)))
 
     async def test_active_orchestrate_script_is_challenge(self):
+        html = ('<html><head><script src="https://challenges.cloudflare.com/'
+                'cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=1">'
+                '</script></head><body></body></html>')
         self.assertTrue(await svc._page_is_challenge(
-            _ChallengeTab('Example', False)))
+            _ChallengeTab('Example', html)))
 
     async def test_normal_page_is_not_challenge(self):
         self.assertFalse(await svc._page_is_challenge(
-            _ChallengeTab('Example', True)))
+            _ChallengeTab('Example', _BENIGN_HTML)))
+
+    async def test_evaluate_failure_is_not_challenge(self):
+        class _BrokenTab:
+            async def evaluate(self, expression, **kwargs):
+                raise RuntimeError('detached')
+
+        self.assertFalse(await svc._page_is_challenge(_BrokenTab()))
+
+
+class HtmlChallengeClassifierTest(unittest.TestCase):
+    def test_interstitial_title_matches_case_insensitively(self):
+        self.assertTrue(svc._html_is_challenge('  just a moment... ', _BENIGN_HTML))
+
+    def test_ddos_guard_title_matches(self):
+        self.assertTrue(svc._html_is_challenge('DDoS-Guard', _BENIGN_HTML))
+
+    def test_normal_page_is_not_challenge(self):
+        self.assertFalse(svc._html_is_challenge('Example Domain', _BENIGN_HTML))
+
+    def test_active_orchestrate_script_is_challenge(self):
+        html = ('<html><head><script src="https://challenges.cloudflare.com/'
+                'cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=1">'
+                '</script></head><body></body></html>')
+        self.assertTrue(svc._html_is_challenge('Example', html))
+
+    def test_active_platform_iframe_is_challenge(self):
+        html = ('<html><body><iframe src="https://challenges.cloudflare.com/'
+                'cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1">'
+                '</iframe></body></html>')
+        self.assertTrue(svc._html_is_challenge('Example', html))
+
+    def test_inline_cf_chl_opt_is_challenge(self):
+        html = ('<html><head><script>window._cf_chl_opt = {"cvId": "3"};'
+                '</script></head><body>wait</body></html>')
+        self.assertTrue(svc._html_is_challenge('Example', html))
+
+    def test_active_challenge_id_is_challenge(self):
+        html = ('<html><body><div id="challenge-running">One moment...</div>'
+                '</body></html>')
+        self.assertTrue(svc._html_is_challenge('Example', html))
+
+    def test_turnstile_wrapper_is_challenge_but_embedded_widget_is_not(self):
+        wrapper = '<html><body><div id="turnstile-wrapper"></div></body></html>'
+        self.assertTrue(svc._html_is_challenge('Example', wrapper))
+        widget = ('<html><body><form><div class="cf-turnstile" data-sitekey="k">'
+                  '</div></form><script src="https://challenges.cloudflare.com/'
+                  'turnstile/v0/api.js"></script></body></html>')
+        self.assertFalse(svc._html_is_challenge('Example', widget))
+
+    def test_noise_blocks_are_stripped_before_marker_search(self):
+        html = ('<html><head><style>.challenge-running{width:100%}</style>'
+                '<title>Example</title></head><body>'
+                '<!-- _cf_chl_opt = {} challenge-platform orchestrate -->'
+                '<noscript><div id="challenge-running">Checking your browser</div></noscript>'
+                '<template><div class="cf-error-details">Just a moment...</div></template>'
+                '<textarea>_cf_chl_opt = {}</textarea>'
+                '<p>Normal content here.</p></body></html>')
+        self.assertFalse(svc._html_is_challenge('Example', html))
+
+    def test_jsd_telemetry_on_tiny_page_is_challenge(self):
+        html = ('<html><head><script src="https://challenges.cloudflare.com/'
+                'cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></head>'
+                '<body></body></html>')
+        self.assertTrue(svc._html_is_challenge('Example', html))
+
+    def test_jsd_telemetry_on_content_page_is_not_challenge(self):
+        body = '<p>' + ('Real content paragraph. ' * 200) + '</p>'
+        html = ('<html><head><script src="https://challenges.cloudflare.com/'
+                'cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></head>'
+                '<body>' + body + '</body></html>')
+        self.assertFalse(svc._html_is_challenge('Example', html))
+
+    def test_cv_params_telemetry_only_counts_on_tiny_page(self):
+        tiny = ('<html><head><script>window.__CF$cv$params={r:"1",t:"2"};'
+                '</script></head><body></body></html>')
+        self.assertTrue(svc._html_is_challenge('Example', tiny))
+        big = ('<html><head><script>window.__CF$cv$params={r:"1",t:"2"};'
+               '</script></head><body><p>' + ('Real content. ' * 300)
+               + '</p></body></html>')
+        self.assertFalse(svc._html_is_challenge('Example', big))
+
+    def test_small_interstitial_phrase_is_challenge(self):
+        html = ('<html><body><p>Checking your browser before accessing the site.'
+                '</p></body></html>')
+        self.assertTrue(svc._html_is_challenge('Example', html))
+
+    def test_phrase_in_large_article_is_not_challenge(self):
+        html = ('<html><body><h1>Just a moment</h1><p>'
+                + ('This is a normal article body. ' * 200)
+                + '</p></body></html>')
+        self.assertFalse(svc._html_is_challenge('Example', html))
 
 
 if __name__ == '__main__':

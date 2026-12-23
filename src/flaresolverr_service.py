@@ -1747,15 +1747,89 @@ async def _challenge_scripts_gone(tab) -> bool:
     """)
 
 
+_CHALLENGE_STATE_JS = r"""(() => JSON.stringify({
+    title: String(document.title || ''),
+    html: (document.documentElement ? String(document.documentElement.outerHTML || '') : '').slice(0, 32768),
+}))()"""
+
+_HTML_COMMENT_RE = re.compile(r'<!--.*?-->', re.DOTALL)
+_HTML_NOISE_BLOCK_RE = re.compile(
+    r'<(template|noscript|style|textarea)\b[^>]*>.*?</\1\s*>', re.IGNORECASE | re.DOTALL)
+_HTML_SCRIPT_BLOCK_RE = re.compile(
+    r'<script\b[^>]*>.*?</script\s*>|<script\b[^>]*/>', re.IGNORECASE | re.DOTALL)
+_ACTIVE_CHALLENGE_RESOURCE_RE = re.compile(
+    r'(?:src|href)\s*=\s*["\'][^"\']*(?:orchestrate|challenge-platform|chl_page)[^"\']*["\']',
+    re.IGNORECASE)
+_CF_CHL_OPT_RE = re.compile(r'_cf_chl_opt\s*=\s*\{', re.IGNORECASE)
+# Active interstitial DOM identifiers. A solved content page may still embed a
+# Turnstile login widget (.cf-turnstile / turnstile/v0/api.js), so the generic
+# widget markers are deliberately not on this list.
+_ACTIVE_CHALLENGE_MARKERS = (
+    'challenge-running', 'cf-challenge-running', 'turnstile-wrapper',
+    'challenge-form', 'cf-error-details', 'challenge-stage',
+    'challenge-spinner', 'cf-please-wait', 'challenge-body-text',
+    'cf-browser-verification', 'trk_jschal_js', 'cf-error-overview',
+)
+_TELEMETRY_MARKERS = ('__cf$cv$params', 'jsd/main.js')
+_SMALL_CHALLENGE_PAGE_BYTES = 3000
+_SMALL_CHALLENGE_PHRASES = (
+    'just a moment', 'checking your browser', 'attention required', 'ddos-guard',
+)
+_CHALLENGE_TITLES_LOWER = tuple(t.lower() for t in CHALLENGE_TITLES)
+
+
+def _html_is_challenge(title, html) -> bool:
+    """Strict interstitial classifier over a document title and its HTML.
+
+    Ignores comments, <template>/<noscript>/<style>/<textarea> blocks, and
+    treats telemetry (__CF$cv$params, jsd/main.js) as a challenge signal only
+    on a small stripped page. Active orchestration resources, inline
+    _cf_chl_opt setup, and active challenge DOM markers always count.
+    """
+    title_text = (title or '').strip().lower()
+    if title_text and title_text in _CHALLENGE_TITLES_LOWER:
+        return True
+    raw = html or ''
+    if not raw:
+        return False
+    no_comments = _HTML_COMMENT_RE.sub(' ', raw)
+    without_noise = _HTML_NOISE_BLOCK_RE.sub(' ', no_comments)
+    for match in _ACTIVE_CHALLENGE_RESOURCE_RE.finditer(without_noise):
+        if 'jsd' not in match.group(0).lower():
+            return True
+    if _CF_CHL_OPT_RE.search(without_noise):
+        return True
+    visible = _HTML_SCRIPT_BLOCK_RE.sub(' ', without_noise).lower()
+    for marker in _ACTIVE_CHALLENGE_MARKERS:
+        if marker in visible:
+            return True
+    if len(visible) < _SMALL_CHALLENGE_PAGE_BYTES:
+        flat = without_noise.lower()
+        if any(m in flat for m in _TELEMETRY_MARKERS):
+            return True
+        if any(p in visible for p in _SMALL_CHALLENGE_PHRASES):
+            return True
+    return False
+
+
 async def _page_is_challenge(tab) -> bool:
-    """True when the current document still looks like a Cloudflare interstitial."""
+    """True when the current document still looks like a Cloudflare interstitial.
+
+    One evaluate collects title + trimmed outerHTML; the strict classifier
+    rejects comment/template/noscript noise and passive JSD telemetry on
+    content pages, so a solved page is not misread as a challenge.
+    """
     try:
-        title = await tab.evaluate("document.title")
+        state = await tab.evaluate(_CHALLENGE_STATE_JS)
     except Exception:
         return False
-    if title and title.strip().lower() in [t.lower() for t in CHALLENGE_TITLES]:
-        return True
-    return not await _challenge_scripts_gone(tab)
+    try:
+        info = json.loads(state) if isinstance(state, str) else state
+    except Exception:
+        return False
+    if not isinstance(info, dict):
+        return False
+    return _html_is_challenge(info.get('title'), info.get('html'))
 
 
 async def _has_cf_clearance(browser, url: str) -> bool:
