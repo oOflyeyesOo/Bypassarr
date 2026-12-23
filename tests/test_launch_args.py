@@ -51,6 +51,17 @@ class GetBrowserLaunchOptionsTests(unittest.IsolatedAsyncioTestCase):
     async def test_main_world_eval_enabled(self):
         self.assertTrue((await self._capture())['launch_options']['main_world_eval'])
 
+    async def test_firefox_tuning_prefs(self):
+        prefs = (await self._capture())['launch_options']['firefox_user_prefs']
+        self.assertFalse(prefs['dom.security.https_first'])
+        self.assertFalse(prefs['browser.tabs.remote.useCrossOriginOpenerPolicy'])
+        self.assertFalse(prefs['browser.tabs.remote.useCrossOriginEmbedderPolicy'])
+
+    async def test_excludes_ublock_origin_addon(self):
+        from camoucat import DefaultAddons
+        kwargs = await self._capture()
+        self.assertEqual(kwargs['launch_options']['exclude_addons'], [DefaultAddons.UBO])
+
     def test_chrome_only_helpers_are_gone(self):
         self.assertFalse(hasattr(utils, 'create_proxy_extension'))
 

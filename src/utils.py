@@ -154,16 +154,29 @@ async def get_browser(proxy: dict = None):
     started = perf_counter()
     logging.debug('Launching web browser...')
 
-    launch_options = {'main_world_eval': True, 'fingerprint': _pinned_fingerprint()}
+    from camoucat import DefaultAddons
+
+    launch_options = {
+        'main_world_eval': True,
+        'fingerprint': _pinned_fingerprint(),
+        'exclude_addons': [DefaultAddons.UBO],
+    }
     context_options = {'viewport': {'width': 1920, 'height': 1080}}
 
     language = os.environ.get('LANG', None)
     if language is not None:
         launch_options['locale'] = language
 
+    firefox_prefs = {
+        # Keep plain-http test pages and redirects on http, let the solver
+        # reach cross-origin challenge iframes, and skip the JSON viewer.
+        'dom.security.https_first': False,
+        'browser.tabs.remote.useCrossOriginOpenerPolicy': False,
+        'browser.tabs.remote.useCrossOriginEmbedderPolicy': False,
+    }
     if USER_AGENT is not None:
-        launch_options.setdefault('firefox_user_prefs', {})[
-            'general.useragent.override'] = USER_AGENT
+        firefox_prefs['general.useragent.override'] = USER_AGENT
+    launch_options['firefox_user_prefs'] = firefox_prefs
 
     if os.environ.get('IGNORE_CERTIFICATE_ERRORS', 'false').lower() == 'true':
         context_options['ignore_https_errors'] = True

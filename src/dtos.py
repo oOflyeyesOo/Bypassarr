@@ -49,11 +49,15 @@ class V1RequestBase(object):
     waitInSeconds: int = None
     # Optional resource blocking flag (blocks images, CSS, and fonts)
     disableMedia: bool = None
+    # Byparr-compatible alias for disableMedia
+    blockMedia: bool = None
     # Optional when you've got a turnstile captcha that needs to be clicked after X number of Tab presses
     tabs_till_verify : int = None
 
     def __init__(self, _dict):
         self.__dict__.update(_dict)
+        if self.disableMedia is None and self.blockMedia is not None:
+            self.disableMedia = self.blockMedia
 
 
 class V1ResponseBase(object):
