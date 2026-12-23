@@ -14,6 +14,9 @@ Firefox-based fingerprint. The Chrome version on `main` must stay intact.
 
 The copy lives in the worktree `C:\Users\oofly\Bypassarr-camoufox` on
 branch `camoufox-port`, based on `main` @ cb53401. All work happens there.
+This is meant to become a publishable parallel build (its own compose
+service/image naming, README, CHANGELOG, eventually a release), not a
+throwaway experiment.
 
 ## Goals
 
@@ -35,6 +38,7 @@ branch `camoufox-port`, based on `main` @ cb53401. All work happens there.
 - Exact CDP semantics that Firefox does not have (DOM piercing, Fetch
   domain, Input domain).
 - Rotating fingerprints or persistent contexts.
+- Multi-arch Docker images. The copy targets Linux amd64 only.
 
 ## Anti-goals
 
@@ -115,6 +119,13 @@ Owns the Playwright/Camoucat lifecycle and the nodriver-shaped facades:
 - Command dispatch keys off the nodriver command generator's module file and
   qualname (`gi_code.co_filename`, `co_qualname`). This is the shim's least
   clean point; it is confined to one function and covered by tests.
+- Ownership model: unchanged from the Chrome build - each session owns its
+  browser (`get_browser` per session), and the warm pool holds its own
+  browser with context tabs. Playwright proxies are launch-level, so a
+  proxied session needs its own browser anyway. To keep cross-session
+  `cf_clearance` cache reuse coherent, every launch uses one pinned identity
+  (fixed fingerprint config/seed, OS, locale, screen) instead of a
+  re-randomized fingerprint per launch.
 
 ### Native rewrites (not shimmed)
 
@@ -122,7 +133,11 @@ Owns the Playwright/Camoucat lifecycle and the nodriver-shaped facades:
   blocked URLs abort, allowed continue. Document status via
   `page.on('response')`. Keeps `_validate_request_url` and the
   `_blocked_document` flag. (The spike already ran this mapping through the
-  shim; the port moves it into the adapter/service directly.)
+  shim; the port moves it into the adapter/service directly.) Coverage
+  matches today: HTTP(S) requests including each redirect hop; service
+  workers are blocked while the guard is active; WebSocket handshakes are
+  not interceptable on Firefox (the same gap the CDP Fetch guard has today)
+  and are documented as such.
 - **Media blocking**: `page.route` abort matching the existing glob list
   (fnmatch), installed once and toggled by pattern list.
 - **Cookie seeding**: `context.add_cookies` with url/domain translation.
@@ -135,7 +150,10 @@ Owns the Playwright/Camoucat lifecycle and the nodriver-shaped facades:
   path. Closed shadow roots are unreachable on Firefox - accepted, documented.
 - **Screenshot**: `page.screenshot()` base64-encoded into the response DTO.
 - **Proxy**: Playwright proxy dict (`server`, `username`, `password`) from
-  the existing PROXY_* env; the MV3 Chrome extension is deleted.
+  the existing PROXY_* env or the per-request proxy. Full parity kept:
+  authenticated HTTP(S), SOCKS5 (Camoucat passes auth), per-session proxy
+  affinity, and warm-pool bypass for proxied requests. The MV3 Chrome
+  extension is deleted.
 - **X11 click**: the xdotool path only runs when `DISPLAY` exists. Headless
   Linux runs without Xvfb now, so Turnstile clicking may need Xvfb + headed
   Firefox to keep the real-OS-click path. Builder should test both; prefer
@@ -162,9 +180,10 @@ Owns the Playwright/Camoucat lifecycle and the nodriver-shaped facades:
 
 New runtime base with Firefox/Playwright deps (libgtk-3-0, libasound2,
 libx11-xcb1, libdbus-glib-1-2, libxt6, fonts, ... - use the Playwright Firefox
-apt list). Bake the browser at build time with `camoucat fetch` (expect a
-multi-GB layer), GeoIP included. Keep dumb-init, healthcheck, non-root user,
-EXPOSE 8191/8192. Remove Chrome install and Xvfb unless Turnstile needs it.
+apt list). Linux amd64 only. Bake the browser at build time with
+`camoucat fetch` (expect a multi-GB layer), GeoIP included. Keep dumb-init,
+healthcheck, non-root user, EXPOSE 8191/8192. Remove Chrome install and
+Xvfb unless Turnstile needs it.
 
 ### Tests
 
@@ -182,10 +201,15 @@ EXPOSE 8191/8192. Remove Chrome install and Xvfb unless Turnstile needs it.
 1. Adapter + launch + local page smoke (spike already proves the shape).
 2. Service boots on Camoucat; `/v1 GET` solves a simple page; sessions and
    warm pool work.
-3. Challenge solving: CF interstitial on public test pages; Turnstile;
-   cookie caches and clearance grace.
-4. Docker image builds and runs headless on Linux.
-5. Benchmarks vs the Chrome build; docs/README for the copy.
+3. Challenge solving, benchmark-grade: the same CF-protected site list the
+   Chrome build is tested against, a fixed trial count per site, recording
+   success rate and median solve latency for both engines. Proposed
+   threshold: success rate no worse than the Chrome baseline by more than
+   one site, median latency no worse than 2x Chrome. Turnstile, cookie
+   caches and clearance grace included.
+4. Docker image builds and runs headless on Linux (amd64).
+5. Benchmarks vs the Chrome build; publishable packaging (own compose
+   service/image naming, README, CHANGELOG) and adapted `stack_bench.py`.
 
 ## Left to the builder
 
