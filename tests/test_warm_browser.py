@@ -21,7 +21,7 @@ def _tab(value=1):
 
 def _browser(stopped=False):
     browser = type('B', (), {'stopped': stopped})()
-    browser.create_context = mock.AsyncMock(side_effect=lambda url='about:blank': _tab())
+    browser.create_context = mock.AsyncMock(side_effect=lambda url='about:blank', **kwargs: _tab())
     return browser
 
 
@@ -364,7 +364,7 @@ class FillTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.standby.ready)
         browser, tab = self.standby.ready
         self.assertIs(browser, self.browser)
-        self.browser.create_context.assert_awaited_once_with(url='about:blank')
+        self.browser.create_context.assert_awaited_once_with(url='about:blank', new_window=False)
         self.assertFalse(self.standby.refill.is_set())
         worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):

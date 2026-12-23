@@ -47,7 +47,9 @@ class Standby:
             self.worker = asyncio.create_task(self._fill())
 
     async def _new_context_tab(self):
-        return await self.browser.create_context(url='about:blank')
+        # new_window=False: the prepared context must not steal the window
+        # focus from the tab that is still solving.
+        return await self.browser.create_context(url='about:blank', new_window=False)
 
     async def _fill(self):
         while True:
