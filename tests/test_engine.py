@@ -1,3 +1,4 @@
+import base64
 import unittest
 from types import SimpleNamespace
 
@@ -178,3 +179,87 @@ class EngineTabHandlerTests(unittest.IsolatedAsyncioTestCase):
         tab.add_handler(cdp_page.FrameNavigated, callback)
         tab.remove_handler(cdp_page.FrameNavigated, callback)
         self.assertEqual(page.listeners['framenavigated'], [])
+
+
+class FakeRoute:
+    def __init__(self, url):
+        self.request = SimpleNamespace(url=url, resource_type='document', frame=None)
+        self.actions = []
+
+    async def abort(self):
+        self.actions.append('abort')
+
+    async def continue_(self):
+        self.actions.append('continue')
+
+    async def fallback(self):
+        self.actions.append('fallback')
+
+
+class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
+    def make_tab(self):
+        return EngineTab(SimpleNamespace(contexts=[]), FakePage())
+
+    async def test_send_navigate_returns_loader_tuple(self):
+        tab = self.make_tab()
+        result = await tab.send(cdp_page.navigate('https://site.test/'))
+        self.assertEqual(result, ('main', 'loader', None))
+        self.assertIn(('goto', 'https://site.test/', 'commit'), tab._page.calls)
+
+    async def test_send_bring_to_front(self):
+        tab = self.make_tab()
+        self.assertIsNone(await tab.send(cdp_page.bring_to_front()))
+        self.assertIn(('bring_to_front',), tab._page.calls)
+
+    async def test_send_capture_screenshot_returns_base64(self):
+        tab = self.make_tab()
+        tab._page.screenshot_bytes = b'shot'
+        result = await tab.send(cdp_page.capture_screenshot())
+        self.assertEqual(result, base64.b64encode(b'shot').decode())
+
+    async def test_send_get_frame_tree(self):
+        tab = self.make_tab()
+        result = await tab.send(cdp_page.get_frame_tree())
+        self.assertEqual(result.frame.id_, 'main')
+
+    async def test_send_blocked_urls_aborts_only_matching(self):
+        tab = self.make_tab()
+        await tab.send(cdp_network.set_blocked_ur_ls(['*.png']))
+        handler = tab._page.route_handlers[0]
+        blocked = FakeRoute('https://cdn.test/a.png')
+        allowed = FakeRoute('https://cdn.test/a.js')
+        await handler(blocked)
+        await handler(allowed)
+        self.assertEqual(blocked.actions, ['abort'])
+        self.assertEqual(allowed.actions, ['fallback'])
+
+    async def test_send_set_cookies_adds_to_context(self):
+        tab = self.make_tab()
+        await tab.send(cdp_network.set_cookies([
+            cdp_network.CookieParam(name='cf_clearance', value='x',
+                                    url='https://site.test/', path='/')]))
+        self.assertEqual(tab._page.context.added_cookies, [
+            {'name': 'cf_clearance', 'value': 'x', 'path': '/',
+             'url': 'https://site.test/'}])
+
+    async def test_send_fetch_routes_continue_or_fail(self):
+        tab = self.make_tab()
+        handled = []
+
+        async def guard(event):
+            handled.append(event)
+            if len(handled) == 1:
+                await tab.send(cdp_fetch.continue_request(event.request_id))
+            else:
+                await tab.send(cdp_fetch.fail_request(
+                    event.request_id, cdp_network.ErrorReason.BLOCKED_BY_CLIENT))
+
+        tab.add_handler(cdp_fetch.RequestPaused, guard)
+        await tab.send(cdp_fetch.enable())
+        handler = tab._page.route_handlers[0]
+        first = FakeRoute('https://site.test/')
+        second = FakeRoute('https://site.test/bad')
+        await handler(first)
+        await handler(second)
+        self.assertEqual(first.actions, ['continue'])
+        self.assertEqual(second.actions, ['abort'])

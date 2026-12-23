@@ -6,11 +6,19 @@ on top of Playwright so the tuned solve loop runs unchanged on Camoufox.
 """
 from __future__ import annotations
 
+import base64
+import fnmatch
+import itertools
 from types import SimpleNamespace
 
 from nodriver.cdp import fetch as cdp_fetch
 from nodriver.cdp import network as cdp_network
 from nodriver.cdp import page as cdp_page
+
+
+def _module_stem(command):
+    filename = getattr(getattr(command, 'gi_code', None), 'co_filename', '') or ''
+    return filename.replace('\\', '/').rsplit('/', 1)[-1].removesuffix('.py')
 
 
 class EngineTab:
@@ -21,6 +29,11 @@ class EngineTab:
         self._page = page
         self._listeners = []
         self._request_guard = None
+        self._routes = {}
+        self._route_ids = itertools.count(1)
+        self._route_installed = False
+        self._block_route_installed = False
+        self._blocked_patterns = []
 
     @property
     def context(self):
@@ -84,3 +97,98 @@ class EngineTab:
             if entry[0] is event_type and entry[1] is callback:
                 self._page.remove_listener(entry[2], entry[3])
                 self._listeners.remove(entry)
+
+    # -- command translation -------------------------------------------
+    async def send(self, command):
+        stem = _module_stem(command)
+        name = getattr(getattr(command, 'gi_code', None), 'co_qualname', '')
+        args = command.gi_frame.f_locals if getattr(command, 'gi_frame', None) else {}
+
+        if stem == 'page' and name == 'navigate':
+            await self._page.goto(args['url'], wait_until='commit')
+            return 'main', 'loader', None
+        if stem == 'page' and name == 'capture_screenshot':
+            return base64.b64encode(await self._page.screenshot()).decode()
+        if stem == 'page' and name == 'bring_to_front':
+            await self._page.bring_to_front()
+            return None
+        if stem == 'page' and name == 'get_frame_tree':
+            return SimpleNamespace(frame=SimpleNamespace(id_='main'))
+        if stem == 'page' and name == 'enable':
+            return None
+        if stem == 'network' and name == 'enable':
+            return None
+        if stem == 'network' and name == 'set_bypass_service_worker':
+            return None
+        if stem == 'network' and name == 'set_blocked_ur_ls':
+            patterns = args.get('url_patterns') or args.get('urls') or []
+            await self._set_blocked_urls(patterns)
+            return None
+        if name == 'set_cookies' and stem in ('storage', 'network'):
+            await self._set_cookies(args.get('cookies') or [])
+            return None
+        if stem == 'fetch' and name == 'enable':
+            await self._install_route()
+            return None
+        if stem == 'fetch' and name in ('fail_request', 'continue_request'):
+            route = self._routes.pop(args.get('request_id'), None)
+            if route is not None:
+                if name == 'fail_request':
+                    await route.abort()
+                else:
+                    await route.continue_()
+            return None
+        raise NotImplementedError(f'send({stem}.{name})')
+
+    # -- route-backed operations ---------------------------------------
+    async def _install_route(self):
+        if self._route_installed:
+            return
+        self._route_installed = True
+
+        async def handle(route):
+            request = route.request
+            request_id = next(self._route_ids)
+            self._routes[request_id] = route
+            event = SimpleNamespace(
+                request=SimpleNamespace(url=request.url),
+                resource_type=(cdp_network.ResourceType.DOCUMENT
+                               if request.resource_type == 'document'
+                               else cdp_network.ResourceType.OTHER),
+                frame_id=('main' if request.frame == self._page.main_frame else 'sub'),
+                request_id=request_id)
+            try:
+                await self._request_guard(event)
+            finally:
+                leftover = self._routes.pop(request_id, None)
+                if leftover is not None:
+                    await leftover.continue_()
+
+        await self._page.route('**/*', handle)
+
+    async def _set_blocked_urls(self, urls):
+        self._blocked_patterns = list(urls)
+        if self._block_route_installed:
+            return
+        self._block_route_installed = True
+
+        async def handle(route):
+            url = route.request.url.lower()
+            if any(fnmatch.fnmatch(url, pattern.lower()) for pattern in self._blocked_patterns):
+                await route.abort()
+            else:
+                await route.fallback()
+
+        await self._page.route('**/*', handle)
+
+    async def _set_cookies(self, cookies):
+        translated = []
+        for cookie in cookies:
+            entry = {'name': cookie.name, 'value': cookie.value,
+                     'path': cookie.path or '/'}
+            if getattr(cookie, 'url', None):
+                entry['url'] = cookie.url
+            else:
+                entry['domain'] = cookie.domain or ''
+            translated.append(entry)
+        await self.context.add_cookies(translated)
