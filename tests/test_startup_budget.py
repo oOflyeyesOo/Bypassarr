@@ -9,6 +9,43 @@ import utils
 from dtos import V1RequestBase
 
 
+class _FakeCookies:
+    async def get_all(self):
+        return []
+
+
+class _FakeTab:
+    """EngineTab-shaped tab: evaluate/send/close are awaitable."""
+
+    def __init__(self):
+        self.evaluate = AsyncMock(return_value=1)
+        self.send = AsyncMock()
+        self.close = AsyncMock()
+
+
+class _FakeBrowser:
+    """EngineBrowser-shaped fake whose launch can be cancelled mid-start."""
+
+    def __init__(self, headless=True, launch_options=None, context_options=None):
+        self.headless = headless
+        self.launch_options = launch_options or {}
+        self.context_options = context_options or {}
+        self.contexts = []
+        self.version = 'Firefox/159.0'
+        self.main_tab = _FakeTab()
+        self.cookies = _FakeCookies()
+        self._stopped = True
+        self.close = AsyncMock()
+        self.start = AsyncMock(side_effect=asyncio.CancelledError)
+
+    @property
+    def stopped(self):
+        return self._stopped
+
+    async def create_context(self, url='about:blank'):
+        return _FakeTab()
+
+
 class StartupTimeoutTests(unittest.TestCase):
     def test_failed_probe_does_not_restart_the_request_budget(self):
         req = V1RequestBase({'url': 'https://1.1.1.1/', 'maxTimeout': 10000})
@@ -48,16 +85,16 @@ class StartupTimeoutTests(unittest.TestCase):
 
 
 class PartialLaunchTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cancellation_closes_partial_browser_and_cleans_proxy_files(self):
+    async def test_cancellation_closes_partial_browser(self):
         proxy = dict(url='http://example.com:8080', username='test', password='test')
+        fake = _FakeBrowser()
         with patch.object(utils, 'get_config_headless', return_value=False), \
-                patch.object(utils, 'get_chrome_exe_path', return_value='/chrome'), \
-                patch.object(utils, 'create_proxy_extension', return_value='fake-dir'), \
-                patch.object(utils.shutil, 'rmtree') as remove, \
-                patch.object(utils.nodriver, 'Config'), patch.object(utils.nodriver, 'Browser') as factory, \
-                patch.object(utils, 'close_browser') as close:
-            factory.return_value.start = AsyncMock(side_effect=asyncio.CancelledError)
+                patch.object(utils, 'EngineBrowser', return_value=fake) as ctor, \
+                patch.object(utils, 'close_browser', new_callable=AsyncMock) as close:
             with self.assertRaises(asyncio.CancelledError):
                 await utils.get_browser(proxy)
-            close.assert_awaited_once_with(factory.return_value)
-            remove.assert_called_once_with('fake-dir', ignore_errors=True)
+            close.assert_awaited_once_with(fake)
+        fake.start.assert_awaited_once()
+        self.assertFalse(ctor.call_args.kwargs['headless'])
+        self.assertEqual(ctor.call_args.kwargs['launch_options']['proxy'], {
+            'server': 'http://example.com:8080', 'username': 'test', 'password': 'test'})

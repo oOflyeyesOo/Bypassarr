@@ -1,11 +1,46 @@
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 import flaresolverr_service as svc
 import lifecycle
 import utils
 from dtos import V1RequestBase
+
+
+class _FakeCookies:
+    async def get_all(self):
+        return []
+
+
+class _FakeTab:
+    """EngineTab-shaped tab: evaluate/send/close are awaitable."""
+
+    def __init__(self):
+        self.evaluate = AsyncMock(return_value=1)
+        self.send = AsyncMock()
+        self.close = AsyncMock()
+
+
+class _FakeBrowser:
+    """EngineBrowser-shaped fake: stopped property, create_context, cookies, close."""
+
+    def __init__(self, stopped=False, close_side_effect=None):
+        self._stopped = stopped
+        self.contexts = []
+        self.version = 'Firefox/159.0'
+        self.cookies = _FakeCookies()
+        self.close = AsyncMock(side_effect=close_side_effect)
+        self.create_context = AsyncMock(
+            side_effect=lambda url='about:blank': _FakeTab())
+
+    @property
+    def stopped(self):
+        return self._stopped
+
+
+def _pair():
+    return _FakeBrowser(), _FakeTab()
 
 
 class LifecycleTests(unittest.TestCase):
@@ -17,7 +52,7 @@ class LifecycleTests(unittest.TestCase):
         request = V1RequestBase(dict(cmd='request.get', url='https://example.com/PRIVATE_PATH',
                                      maxTimeout=10000))
         with patch.object(svc, '_validate_request_url'), patch.object(svc, 'HTTP_PROBE_FIRST', False), \
-                patch.object(utils, 'get_browser', return_value=(object(), object())), \
+                patch.object(utils, 'get_browser', return_value=_pair()), \
                 patch.object(svc, '_evil_logic_async', fail), \
                 patch.object(utils, 'close_browser', side_effect=RuntimeError('PRIVATE_CLEANUP')), \
                 self.assertLogs(level='WARNING') as logs:
@@ -55,12 +90,10 @@ class LifecycleTests(unittest.TestCase):
 
 
 class BrowserCleanupTests(unittest.IsolatedAsyncioTestCase):
-    async def test_stop_failure_still_reaps_process_and_records_failure(self):
-        process = Mock(wait=AsyncMock(side_effect=[asyncio.TimeoutError(), 0]))
-        browser = Mock(_process=process, stop=Mock(side_effect=RuntimeError('PRIVATE_DETAIL')))
+    async def test_close_failure_records_failure_without_leaking_detail(self):
+        browser = _FakeBrowser(close_side_effect=RuntimeError('PRIVATE_DETAIL'))
         with lifecycle.track() as trace, self.assertLogs(level='WARNING') as logs:
             await utils.close_browser(browser)
         self.assertTrue(trace.cleanup_failed)
         self.assertNotIn('PRIVATE_DETAIL', str(logs.output))
-        process.kill.assert_called_once()
-        self.assertEqual(process.wait.await_count, 2)
+        browser.close.assert_awaited_once()

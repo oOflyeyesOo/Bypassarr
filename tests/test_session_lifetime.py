@@ -7,10 +7,54 @@ from unittest import mock
 from sessions import Session, SessionsStorage
 
 
+class _FakeCookies:
+    async def get_all(self):
+        return []
+
+
+class _FakeTab:
+    """EngineTab-shaped tab: evaluate/send/close are awaitable."""
+
+    def __init__(self):
+        self.evaluate = mock.AsyncMock(return_value=1)
+        self.send = mock.AsyncMock()
+        self.close = mock.AsyncMock()
+
+
+class _FakeBrowser:
+    """EngineBrowser-shaped fake: stopped property, create_context, cookies, close."""
+
+    def __init__(self, stopped=False):
+        self._stopped = stopped
+        self._process_pid = None
+        self.contexts = []
+        self.version = 'Firefox/159.0'
+        self.cookies = _FakeCookies()
+        self.close = mock.AsyncMock()
+        self.create_context = mock.AsyncMock(
+            side_effect=lambda url='about:blank': _FakeTab())
+
+    @property
+    def stopped(self):
+        return self._stopped
+
+
+def _tab():
+    return _FakeTab()
+
+
+def _browser():
+    return _FakeBrowser()
+
+
+def _pair():
+    return _browser(), _tab()
+
+
 class SessionLifetimeTests(unittest.TestCase):
     def test_lifetime_uses_current_time_minus_created_at(self):
         created = datetime(2026, 1, 1, 12, 0, 0)
-        session = Session(session_id='s1', browser=object(), tab=object(), created_at=created)
+        session = Session(session_id='s1', browser=_browser(), tab=_tab(), created_at=created)
         fixed_now = datetime(2026, 1, 1, 12, 0, 30)
 
         with mock.patch('sessions.datetime') as mock_datetime:
@@ -21,7 +65,7 @@ class SessionLifetimeTests(unittest.TestCase):
 
     def test_lifetime_zero_when_same_time(self):
         created = datetime(2026, 1, 1, 12, 0, 0)
-        session = Session(session_id='s1', browser=object(), tab=object(), created_at=created)
+        session = Session(session_id='s1', browser=_browser(), tab=_tab(), created_at=created)
 
         with mock.patch('sessions.datetime') as mock_datetime:
             mock_datetime.now.return_value = created
@@ -39,7 +83,7 @@ class SessionCapacityTests(unittest.TestCase):
             coro.close()
             with self.assertRaisesRegex(RuntimeError, 'limit reached'):
                 storage.create('other')
-            return object(), object()
+            return _pair()
 
         with mock.patch('sessions.utils.run_async', side_effect=launch):
             storage.create('first')
@@ -57,7 +101,7 @@ class SessionCapacityTests(unittest.TestCase):
     def test_failed_startup_returns_capacity(self):
         storage = SessionsStorage()
         with mock.patch('sessions.utils.get_browser', new_callable=mock.AsyncMock) as start:
-            start.side_effect = [TimeoutError(), (object(), object())]
+            start.side_effect = [TimeoutError(), _pair()]
             with self.assertRaises(TimeoutError):
                 storage.create('failed')
             storage.get('recovered')
@@ -67,7 +111,7 @@ class SessionCapacityTests(unittest.TestCase):
     def test_zero_disables_limit(self):
         storage = SessionsStorage()
         with mock.patch('sessions.utils.get_browser', new_callable=mock.AsyncMock,
-                        return_value=(object(), object())):
+                        return_value=_pair()):
             for index in range(10):
                 storage.create(str(index))
         self.assertEqual(len(storage.session_ids()), 10)
@@ -98,9 +142,9 @@ class SessionIdleReapTests(unittest.TestCase):
     def test_reap_idle_destroys_only_expired_sessions(self):
         storage = SessionsStorage()
         now = time.monotonic()
-        old = Session(session_id='old', browser=object(), tab=object(),
+        old = Session(session_id='old', browser=_browser(), tab=_tab(),
                       created_at=datetime.now(), last_used_at=now - 100)
-        fresh = Session(session_id='fresh', browser=object(), tab=object(),
+        fresh = Session(session_id='fresh', browser=_browser(), tab=_tab(),
                         created_at=datetime.now(), last_used_at=now)
         storage.sessions = {'old': old, 'fresh': fresh}
 
@@ -115,13 +159,13 @@ class SessionIdleReapTests(unittest.TestCase):
         for replace in (False, True):
             with self.subTest(replace=replace):
                 storage = SessionsStorage()
-                old = Session('s', object(), object(), datetime.now(),
+                old = Session('s', _browser(), _tab(), datetime.now(),
                               last_used_at=time.monotonic() - 100)
                 storage.sessions['s'] = old
 
                 def on_lookup(sid):
                     if replace:
-                        storage.sessions[sid] = Session(sid, object(), object(), datetime.now(),
+                        storage.sessions[sid] = Session(sid, _browser(), _tab(), datetime.now(),
                                                         last_used_at=old.last_used_at)
                     else:
                         old.last_used_at = time.monotonic()
@@ -133,7 +177,7 @@ class SessionIdleReapTests(unittest.TestCase):
 
     def test_reap_idle_disabled_when_zero(self):
         storage = SessionsStorage()
-        old = Session(session_id='old', browser=object(), tab=object(),
+        old = Session(session_id='old', browser=_browser(), tab=_tab(),
                       created_at=datetime.now(), last_used_at=time.monotonic() - 9999)
         storage.sessions = {'old': old}
         with mock.patch.object(storage, 'destroy') as mock_destroy:
@@ -142,7 +186,7 @@ class SessionIdleReapTests(unittest.TestCase):
 
     def test_reap_idle_skips_busy_session(self):
         storage = SessionsStorage()
-        busy = Session(session_id='busy', browser=object(), tab=object(),
+        busy = Session(session_id='busy', browser=_browser(), tab=_tab(),
                        created_at=datetime.now(), last_used_at=time.monotonic() - 100)
         storage.sessions = {'busy': busy}
         lock = storage._id_lock('busy')

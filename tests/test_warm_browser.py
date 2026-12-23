@@ -11,18 +11,43 @@ sys.path.insert(0, 'src')
 import warm_browser
 
 
+class _FakeCookies:
+    async def get_all(self):
+        return []
+
+
+class _FakeTab:
+    """EngineTab-shaped tab: evaluate/send/close are awaitable."""
+
+    def __init__(self, value=1):
+        self.close = mock.AsyncMock()
+        self.send = mock.AsyncMock()
+        self.evaluate = mock.AsyncMock(return_value=value)
+
+
 def _tab(value=1):
-    tab = mock.Mock()
-    tab.close = mock.AsyncMock()
-    tab.send = mock.AsyncMock()
-    tab.evaluate = mock.AsyncMock(return_value=value)
-    return tab
+    return _FakeTab(value)
+
+
+class _FakeBrowser:
+    """EngineBrowser-shaped fake: stopped property, create_context, cookies, close."""
+
+    def __init__(self, stopped=False):
+        self._stopped = stopped
+        self.contexts = []
+        self.version = 'Firefox/159.0'
+        self.cookies = _FakeCookies()
+        self.close = mock.AsyncMock()
+        self.create_context = mock.AsyncMock(
+            side_effect=lambda url='about:blank': _tab())
+
+    @property
+    def stopped(self):
+        return self._stopped
 
 
 def _browser(stopped=False):
-    browser = type('B', (), {'stopped': stopped})()
-    browser.create_context = mock.AsyncMock(side_effect=lambda url='about:blank': _tab())
-    return browser
+    return _FakeBrowser(stopped=stopped)
 
 
 def _pair(stopped=False, evaluate=None):
@@ -639,7 +664,7 @@ class SessionsDoNotUseStandbyTest(unittest.TestCase):
         import sessions
         storage = sessions.SessionsStorage()
         with mock.patch.object(sessions.utils, 'get_browser', new=mock.Mock()) as get_browser, \
-             mock.patch.object(sessions.utils, 'run_async', return_value=(object(), object())), \
+             mock.patch.object(sessions.utils, 'run_async', return_value=(_browser(), _tab())), \
              mock.patch.object(warm_browser, 'acquire') as acquire:
             storage.create('s1')
         get_browser.assert_called_once()
