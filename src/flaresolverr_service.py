@@ -509,6 +509,549 @@ def _cache_cookies(url, cookies, user_agent):
 _origin_locks = {}  # origin -> [lock, participants]
 _origin_locks_guard = threading.Lock()
 
+# Bounded HTTP response cache (anonymous GET probe results only).
+#
+# Populated exclusively from a successful no-browser probe result in
+# _cmd_request_get; browser-solved, POST and identity-bearing responses
+# are never stored. Keys are ('resp', 'GET', normalized_url,
+# proxy_identity, user_agent); only admitted requests (see
+# _is_admitted_req) may read or write. Expiry is monotonic with lazy
+# pop, both per-entry and total sizes are capped, and eviction is LRU
+# (least-recently-used first, tracked by _response_cache_lru).
+MAX_RESPONSE_CACHE_ENTRIES = int(os.environ.get('MAX_RESPONSE_CACHE_ENTRIES', '256'))
+MAX_RESPONSE_CACHE_BODY_BYTES = int(os.environ.get('MAX_RESPONSE_CACHE_BODY_BYTES', str(3 * 1024 * 1024)))
+MAX_RESPONSE_CACHE_TOTAL_BYTES = int(os.environ.get('MAX_RESPONSE_CACHE_TOTAL_BYTES', str(64 * 1024 * 1024)))
+RESPONSE_CACHE_TTL = int(os.environ.get('RESPONSE_CACHE_TTL', '1740'))
+
+_response_cache = {}
+response_cache = _response_cache
+_response_cache_lock = threading.Lock()
+_response_cache_lru = {}
+_response_cache_total_bytes = 0
+_metrics.setdefault('response_cache_hits', 0)
+_metrics.setdefault('response_cache_misses', 0)
+
+
+def _response_cache_cap(name, default):
+    try:
+        return int(globals().get(name, default))
+    except Exception:
+        return default
+
+
+def _response_cache_ttl():
+    try:
+        return float(globals().get('RESPONSE_CACHE_TTL', 1740))
+    except Exception:
+        return 1740.0
+
+
+def _response_cache_ua(req=None):
+    explicit = None
+    if isinstance(req, dict):
+        explicit = req.get('userAgent') or req.get('user_agent')
+    elif req is not None and not isinstance(req, (str, tuple, list)):
+        explicit = getattr(req, 'userAgent', None) or getattr(req, 'user_agent', None)
+    if explicit:
+        return explicit
+    cached = getattr(utils, 'USER_AGENT', None)
+    if cached:
+        return cached
+    getter = getattr(utils, 'get_user_agent', None)
+    # Never launch a real browser just to compute a probe/cache key.
+    if getter is None or (getattr(getter, '__module__', None) == 'utils' and getattr(getter, '__name__', None) == 'get_user_agent'):
+        return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    try:
+        ua = getter()
+    except Exception:
+        return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    return ua or 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+
+def _normalize_response_url(url):
+    if not isinstance(url, str):
+        return url
+    text = url.strip()
+    if not text:
+        return text
+    try:
+        parts = urlparse(text)
+    except Exception:
+        return text.split('#', 1)[0]
+    scheme = (parts.scheme or '').lower()
+    host = (parts.hostname or '').lower()
+    if not scheme or not host:
+        return text.split('#', 1)[0]
+    try:
+        port = parts.port
+    except Exception:
+        port = None
+    if (scheme == 'https' and port == 443) or (scheme == 'http' and port == 80):
+        port = None
+    authority = ''
+    if parts.username:
+        authority += parts.username
+        if parts.password:
+            authority += ':' + parts.password
+        authority += '@'
+    authority += '[%s]' % host if ':' in host else host
+    if port is not None:
+        authority += ':%d' % port
+    normalized = '%s://%s%s' % (scheme, authority, parts.path or '/')
+    if parts.query:
+        params = sorted(parse_qsl(parts.query, keep_blank_values=True))
+        normalized += '?' + '&'.join('%s=%s' % (quote(k, safe=''), quote(v, safe='')) for k, v in params)
+    return normalized
+
+
+def _response_cache_proxy_identity(req):
+    proxy = None
+    if isinstance(req, dict):
+        proxy = req.get('proxy')
+    elif req is not None and not isinstance(req, (str, tuple, list)):
+        proxy = getattr(req, 'proxy', None)
+    if not proxy:
+        return None
+    if isinstance(proxy, dict):
+        if proxy.get('url'):
+            return str(proxy.get('url'))
+        try:
+            return tuple(sorted((str(k), str(v)) for k, v in proxy.items()))
+        except Exception:
+            return str(proxy)
+    return str(proxy)
+
+
+def _response_cache_key(req):
+    if isinstance(req, tuple) and len(req) == 5 and req[0] == 'resp':
+        return tuple(req)
+    if isinstance(req, str):
+        url = req
+    elif isinstance(req, dict):
+        url = req.get('url')
+    else:
+        url = getattr(req, 'url', None)
+    return ('resp', 'GET', _normalize_response_url(url), _response_cache_proxy_identity(req), _response_cache_ua(req))
+
+
+def _is_admitted_req(req) -> bool:
+    if isinstance(req, str):
+        return bool(req)
+    def field(name):
+        if isinstance(req, dict):
+            return req.get(name)
+        return getattr(req, name, None)
+    if field('session') or field('proxy') or field('cookies') or field('headers') or field('userAgent'):
+        return False
+    if field('returnScreenshot') or field('returnOnlyCookies'):
+        return False
+    if field('waitInSeconds') is not None:
+        return False
+    if field('tabs_till_verify') is not None:
+        return False
+    if field('cmd') == 'request.post':
+        return False
+    if field('postData') is not None:
+        return False
+    return True
+
+
+def _headers_to_dict(headers):
+    out = {}
+    if not headers:
+        return out
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if isinstance(v, (list, tuple)):
+                v = ', '.join(str(x) for x in v)
+            out[str(k).lower()] = str(v)
+        return out
+    if isinstance(headers, (list, tuple)):
+        for item in headers:
+            if isinstance(item, dict):
+                name = item.get('name') or item.get('key')
+                value = item.get('value', '')
+                if name:
+                    out[str(name).lower()] = str(value)
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                out[str(item[0]).lower()] = str(item[1])
+            elif isinstance(item, str) and ':' in item:
+                name, value = item.split(':', 1)
+                out[name.strip().lower()] = value.strip()
+        return out
+    return out
+
+
+def _headers_to_list(headers):
+    if headers is None:
+        return []
+    if isinstance(headers, (list, tuple)):
+        out = []
+        for item in headers:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict):
+                name = item.get('name') or item.get('key') or ''
+                out.append('%s: %s' % (name, item.get('value', '')))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                out.append('%s: %s' % (item[0], item[1]))
+            else:
+                out.append(str(item))
+        return out
+    if isinstance(headers, dict):
+        return ['%s: %s' % (k, v) for k, v in headers.items()]
+    return [str(headers)]
+
+
+def _challenge_marker_status(status, body, headers) -> bool:
+    headers_dict = _headers_to_dict(headers)
+    if isinstance(body, (bytes, bytearray)):
+        body_text = bytes(body).decode('utf-8', 'replace')
+    else:
+        body_text = body or ''
+    if not isinstance(body_text, str):
+        body_text = str(body_text)
+    if 'challenge' in str(headers_dict.get('cf-mitigated', '')).lower():
+        return True
+    looks = globals().get('_looks_like_challenge')
+    if callable(looks):
+        try:
+            return bool(looks(status, body_text, headers_dict))
+        except Exception:
+            pass
+    markers = globals().get('_PROBE_CHALLENGE_MARKERS') or (
+        'just a moment', 'challenge-platform', 'cf-challenge', '_cf_chl_opt',
+        'checking your browser', 'attention required', 'cf-error-details')
+    lower = body_text[:200000].lower()
+    if any(marker in lower for marker in markers):
+        return True
+    if status in (403, 429, 503) and 'cloudflare' in str(headers_dict.get('server', '')).lower():
+        return True
+    try:
+        return int(status) >= 400
+    except Exception:
+        return False
+
+
+def _entry_fields(entry):
+    fields = {'body': '', 'status': None, 'headers': None, 'cookies': None,
+              'url': None, 'user_agent': None, 'timestamp': None}
+    if entry is None:
+        return fields
+    if isinstance(entry, dict):
+        nested = entry.get('solution') if entry.get('solution') is not None else entry.get('result')
+        if nested is not None and 'body' not in entry and 'response' not in entry:
+            return _entry_fields(nested)
+        fields['body'] = entry.get('body', entry.get('response', '')) or ''
+        fields['status'] = entry.get('status')
+        fields['headers'] = entry.get('headers')
+        fields['cookies'] = entry.get('cookies')
+        fields['url'] = entry.get('final_url') or entry.get('url')
+        fields['user_agent'] = entry.get('user_agent') or entry.get('userAgent')
+        fields['timestamp'] = entry.get('timestamp')
+        return fields
+    if isinstance(entry, (list, tuple)):
+        # Probe fetch tuple: (status, body, headers, final_url, cookies).
+        if len(entry) >= 1:
+            fields['status'] = entry[0]
+        if len(entry) >= 2:
+            fields['body'] = entry[1] or ''
+        if len(entry) >= 3:
+            fields['headers'] = entry[2]
+        if len(entry) >= 4:
+            fields['url'] = entry[3]
+        if len(entry) >= 5:
+            fields['cookies'] = entry[4]
+        return fields
+    solution = getattr(entry, 'solution', None)
+    if solution is not None:
+        return _entry_fields(solution)
+    result = getattr(entry, 'result', None)
+    if result is not None and (getattr(result, 'response', None) is not None or getattr(result, 'body', None) is not None):
+        return _entry_fields(result)
+    fields['body'] = getattr(entry, 'body', None) or getattr(entry, 'response', '') or ''
+    status = getattr(entry, 'status', None)
+    fields['status'] = None if isinstance(status, str) and status in ('ok', 'error') else status
+    fields['headers'] = getattr(entry, 'headers', None)
+    fields['cookies'] = getattr(entry, 'cookies', None)
+    fields['url'] = getattr(entry, 'final_url', None) or getattr(entry, 'url', None)
+    fields['user_agent'] = getattr(entry, 'user_agent', None) or getattr(entry, 'userAgent', None)
+    fields['timestamp'] = getattr(entry, 'timestamp', None)
+    return fields
+
+
+def _entry_size(entry) -> int:
+    if entry is None:
+        return 0
+    if isinstance(entry, int):
+        return int(entry)
+    fields = _entry_fields(entry)
+    body = fields.get('body') or ''
+    if isinstance(body, (bytes, bytearray)):
+        size = len(body)
+    elif isinstance(body, str):
+        size = len(body.encode('utf-8', 'replace'))
+    else:
+        size = len(str(body).encode('utf-8', 'replace'))
+    headers = fields.get('headers')
+    if isinstance(headers, dict):
+        try:
+            size += len(json.dumps(headers, default=str, sort_keys=True).encode('utf-8', 'replace'))
+        except Exception:
+            size += len(str(headers).encode('utf-8', 'replace'))
+    elif headers:
+        try:
+            size += sum(len(str(h).encode('utf-8', 'replace')) for h in headers)
+        except TypeError:
+            size += len(str(headers).encode('utf-8', 'replace'))
+    cookies = fields.get('cookies')
+    if cookies:
+        try:
+            size += len(json.dumps(cookies, default=str, sort_keys=True).encode('utf-8', 'replace'))
+        except Exception:
+            size += len(str(cookies).encode('utf-8', 'replace'))
+    return int(size)
+
+
+def _response_cache_sync_locked():
+    global _response_cache_total_bytes
+    for key in list(_response_cache_lru.keys()):
+        if key not in _response_cache:
+            _response_cache_lru.pop(key, None)
+    for key in list(_response_cache.keys()):
+        if key not in _response_cache_lru:
+            _response_cache_lru[key] = True
+    total = 0
+    for cached_entry in list(_response_cache.values()):
+        try:
+            total += _entry_size(cached_entry)
+        except Exception:
+            pass
+    _response_cache_total_bytes = int(total)
+    return _response_cache_total_bytes
+
+
+def _is_cacheable_response_url(url) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if (parsed.scheme or '').lower() not in ('http', 'https') or not parsed.hostname:
+        return False
+    origin, _host = _origin_and_host(url)
+    return origin is not None
+
+
+def _cache_response(req, probe_result, *args, **kwargs):
+    explicit_ua = kwargs.get('user_agent') or kwargs.get('userAgent')
+    if args and isinstance(args[0], str):
+        explicit_ua = args[0]
+    if not isinstance(req, str) and not _is_admitted_req(req):
+        return None
+    fields = _entry_fields(probe_result)
+    body = fields.get('body') or ''
+    if isinstance(body, (bytes, bytearray)):
+        body = bytes(body).decode('utf-8', 'replace')
+    elif not isinstance(body, str):
+        body = str(body)
+    if not body:
+        return None
+    status = fields.get('status')
+    if isinstance(status, str) and status in ('ok', 'error'):
+        status = None
+    try:
+        status_code = int(status) if status is not None else 200
+    except Exception:
+        return None
+    if status_code != 200:
+        return None
+    if isinstance(req, str):
+        request_url = req
+    elif isinstance(req, dict):
+        request_url = req.get('url') or fields.get('url')
+    else:
+        request_url = getattr(req, 'url', None) or fields.get('url')
+    final_url = fields.get('url') or request_url
+    if not _is_cacheable_response_url(request_url):
+        return None
+    if final_url and not _is_cacheable_response_url(final_url):
+        return None
+    if _challenge_marker_status(status_code, body, fields.get('headers')):
+        return None
+    body_bytes = len(body.encode('utf-8', 'replace'))
+    if body_bytes > _response_cache_cap('MAX_RESPONSE_CACHE_BODY_BYTES', 3 * 1024 * 1024):
+        return None
+    headers_dict = _headers_to_dict(fields.get('headers'))
+    content_type = str(headers_dict.get('content-type', '')).lower().split(';', 1)[0].strip()
+    if content_type:
+        if content_type not in ('text/html', 'application/xhtml+xml'):
+            return None
+    else:
+        sniff = body.lstrip()[:2048].lower()
+        if not sniff.startswith('<'):
+            return None
+    user_agent = explicit_ua or fields.get('user_agent') or _response_cache_ua(req)
+    now = time.monotonic()
+    ttl = _response_cache_ttl()
+    entry = {
+        'body': body,
+        'response': body,
+        'headers': copy.deepcopy(fields.get('headers')) if fields.get('headers') is not None else [],
+        'cookies': copy.deepcopy(fields.get('cookies') or []),
+        'user_agent': user_agent,
+        'userAgent': user_agent,
+        'url': final_url,
+        'final_url': final_url,
+        'status': status_code,
+        'timestamp': now,
+        'expires_at': now + ttl,
+        'size': 0,
+    }
+    entry['size'] = _entry_size(entry)
+    max_total = _response_cache_cap('MAX_RESPONSE_CACHE_TOTAL_BYTES', 64 * 1024 * 1024)
+    if max_total <= 0 or _response_cache_cap('MAX_RESPONSE_CACHE_ENTRIES', 256) <= 0:
+        return None
+    if entry['size'] > max_total:
+        return None
+    if explicit_ua:
+        key = ('resp', 'GET', _normalize_response_url(request_url), _response_cache_proxy_identity(req), explicit_ua)
+    else:
+        try:
+            key = _response_cache_key(req)
+        except Exception:
+            key = ('resp', 'GET', _normalize_response_url(request_url), _response_cache_proxy_identity(req), user_agent)
+    with _response_cache_lock:
+        _response_cache_sync_locked()
+        if key in _response_cache:
+            _response_cache.pop(key, None)
+            _response_cache_lru.pop(key, None)
+            _response_cache_sync_locked()
+        _response_cache[key] = entry
+        _response_cache_lru[key] = True
+        total = _response_cache_sync_locked()
+        max_entries = _response_cache_cap('MAX_RESPONSE_CACHE_ENTRIES', 256)
+        while _response_cache and (len(_response_cache) > max_entries or total > max_total):
+            oldest = next(iter(_response_cache_lru), None)
+            if oldest is None:
+                break
+            _response_cache.pop(oldest, None)
+            _response_cache_lru.pop(oldest, None)
+            total = _response_cache_sync_locked()
+    return None
+
+
+def _lookup_cached_response(req, count_metrics):
+    if isinstance(req, str):
+        request_url = req
+    elif isinstance(req, dict):
+        request_url = req.get('url')
+    else:
+        request_url = getattr(req, 'url', None)
+    if not isinstance(req, str) and not _is_admitted_req(req):
+        return None
+    if not request_url or _origin_and_host(request_url)[0] is None:
+        return None
+    try:
+        key = _response_cache_key(req)
+    except Exception:
+        return None
+    ttl = _response_cache_ttl()
+    with _response_cache_lock:
+        _response_cache_sync_locked()
+        entry = _response_cache.get(key)
+        if entry is None:
+            if count_metrics:
+                _metrics['response_cache_misses'] = int(_metrics.get('response_cache_misses', 0) or 0) + 1
+            return None
+        fields = _entry_fields(entry)
+        timestamp = fields.get('timestamp')
+        if timestamp is None and isinstance(entry, dict):
+            timestamp = entry.get('timestamp')
+        expired = False
+        if timestamp is not None:
+            try:
+                expired = (time.monotonic() - float(timestamp)) >= ttl
+            except Exception:
+                expired = False
+        if expired:
+            _response_cache.pop(key, None)
+            _response_cache_lru.pop(key, None)
+            _response_cache_sync_locked()
+            if count_metrics:
+                _metrics['response_cache_misses'] = int(_metrics.get('response_cache_misses', 0) or 0) + 1
+            return None
+        _response_cache_lru.pop(key, None)
+        _response_cache_lru[key] = True
+        if count_metrics:
+            _metrics['response_cache_hits'] = int(_metrics.get('response_cache_hits', 0) or 0) + 1
+        body = fields.get('body') or ''
+        if isinstance(body, (bytes, bytearray)):
+            body = bytes(body).decode('utf-8', 'replace')
+        status = fields.get('status')
+        try:
+            status_code = int(status) if status is not None and not (isinstance(status, str) and status in ('ok', 'error')) else 200
+        except Exception:
+            status_code = 200
+        stored_ua = fields.get('user_agent')
+        solution = ChallengeResolutionResultT({})
+        solution.url = fields.get('url') or request_url
+        solution.status = status_code
+        solution.headers = copy.deepcopy(_headers_to_list(fields.get('headers')))
+        solution.response = body
+        solution.cookies = copy.deepcopy(fields.get('cookies') or [])
+        solution.userAgent = stored_ua or ''
+        res = V1ResponseBase({})
+        res.status = STATUS_OK
+        res.message = 'Challenge not detected! (cached response)'
+        res.solution = solution
+        return res
+
+
+def _get_cached_response(req) -> V1ResponseBase:
+    return _lookup_cached_response(req, True)
+
+
+def _peek_cached_response(req):
+    return _lookup_cached_response(req, False)
+
+
+def _pop_cached_response(req) -> None:
+    if isinstance(req, (list, tuple)) and len(req) == 5 and req and req[0] == 'resp':
+        candidate_keys = [tuple(req)]
+        norm_url = req[2]
+        proxy_identity = req[3]
+    else:
+        candidate_keys = []
+        try:
+            candidate_keys.append(_response_cache_key(req))
+        except Exception:
+            pass
+        if isinstance(req, str):
+            raw_url = req
+        elif isinstance(req, dict):
+            raw_url = req.get('url')
+        else:
+            raw_url = getattr(req, 'url', None)
+        norm_url = _normalize_response_url(raw_url)
+        proxy_identity = _response_cache_proxy_identity(req)
+    with _response_cache_lock:
+        _response_cache_sync_locked()
+        popped = False
+        for key in candidate_keys:
+            if key in _response_cache:
+                _response_cache.pop(key, None)
+                _response_cache_lru.pop(key, None)
+                popped = True
+        if not popped:
+            for key in list(_response_cache.keys()):
+                if isinstance(key, tuple) and len(key) >= 4 and key[2] == norm_url and key[3] == proxy_identity:
+                    _response_cache.pop(key, None)
+                    _response_cache_lru.pop(key, None)
+        _response_cache_sync_locked()
+    return None
+
 
 @contextlib.contextmanager
 def _origin_solve_lock(url, timeout):
@@ -687,7 +1230,7 @@ _PROBE_CHALLENGE_MARKERS = (
 def _probe_allowed(req: V1RequestBase) -> bool:
     return not (req.session or req.proxy or req.cookies or req.headers
                 or req.userAgent or req.returnOnlyCookies or req.returnScreenshot
-                or req.waitInSeconds or req.tabs_till_verify is not None)
+                or req.waitInSeconds is not None or req.tabs_till_verify is not None)
 
 
 def _looks_like_challenge(status: int, body: str, headers: dict) -> bool:
@@ -777,10 +1320,13 @@ def _probe_without_browser(req: V1RequestBase):
         parsed = urlparse(req.url)
         if parsed.scheme not in ('http', 'https'):
             return None
+        ua = _response_cache_ua(req)
+        if not ua:
+            ua = getattr(utils, 'USER_AGENT', None) or 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
         probe_headers = {
-            'User-Agent': utils.get_user_agent(),
+            'User-Agent': ua,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': os.environ.get('LANG', 'en-US,en;q=0.9').split('.')[0].replace('_', '-'),
+            'Accept-Language': 'en-US,en;q=0.9',
         }
         timeout = min(HTTP_PROBE_TIMEOUT, int(req.maxTimeout or 60000) / 1000)
         try:
@@ -797,6 +1343,18 @@ def _probe_without_browser(req: V1RequestBase):
 
         cookies = []
         for raw_cookie in raw_set_cookies:
+            if isinstance(raw_cookie, dict) and 'name' in raw_cookie and 'value' in raw_cookie:
+                cookies.append({
+                    'name': raw_cookie.get('name'),
+                    'value': raw_cookie.get('value'),
+                    'domain': raw_cookie.get('domain') or parsed.hostname or '',
+                    'path': raw_cookie.get('path') or '/',
+                    'expires': raw_cookie.get('expires', -1),
+                    'httpOnly': raw_cookie.get('httpOnly', False),
+                    'secure': bool(raw_cookie.get('secure', False)),
+                    'sameSite': raw_cookie.get('sameSite', 'None'),
+                })
+                continue
             jar = http.cookies.SimpleCookie()
             try:
                 jar.load(raw_cookie)
@@ -981,8 +1539,26 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     # final page with no Cloudflare challenge, skip the browser entirely.
     if HTTP_PROBE_FIRST and _probe_allowed(req):
         lifecycle.mark('http_probe')
+        cached_response = _get_cached_response(req)
+        if cached_response is not None:
+            return cached_response
         probed = _probe_without_browser(req)
         if probed is not None:
+            # Extract probe result tuple for caching
+            headers_dict = {}
+            if probed.solution.headers:
+                for h in probed.solution.headers:
+                    if ':' in h:
+                        k, v = h.split(':', 1)
+                        headers_dict[k.strip().lower()] = v.strip()
+            probe_tuple = (
+                probed.solution.status,
+                probed.solution.response or '',
+                headers_dict,
+                probed.solution.url,
+                probed.solution.cookies or [],
+            )
+            _cache_response(req, probe_tuple, user_agent=probed.solution.userAgent)
             return probed
 
     # One solve at a time per origin: concurrent requests for the same domain
@@ -995,6 +1571,10 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
         res = _cached_cookie_response(req)
         if res is not None:
             return res
+        if HTTP_PROBE_FIRST:
+            cached_response = _peek_cached_response(req)
+            if cached_response is not None:
+                return cached_response
         had_cached_entry = _get_cached_cookies(req.url) is not None
         req.maxTimeout = _remaining_browser_budget(deadline)
         challenge_res = _resolve_challenge(req, 'GET')
@@ -1015,6 +1595,19 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
             )
             if solved_challenge_again or solve_failed:
                 _pop_cached_cookies(req.url)
+
+        if _is_admitted_req(req):
+            _response_solve_failed = (
+                challenge_res.status != STATUS_OK
+                or not challenge_res.result
+                or not (200 <= (challenge_res.result.status or 0) < 300)
+            )
+            _response_solved_again = (
+                challenge_res.status == STATUS_OK
+                and challenge_res.message == 'Challenge solved!'
+            )
+            if _response_solve_failed or _response_solved_again:
+                _pop_cached_response(req)
 
         # Populate the cache from anonymous, successful GETs only.
         if (challenge_res.status == STATUS_OK and challenge_res.result
