@@ -2313,9 +2313,13 @@ async def _page_is_challenge(tab) -> bool:
         title = await tab.evaluate("document.title")
     except Exception:
         return False
-    if title and title.strip().lower() in [t.lower() for t in CHALLENGE_TITLES]:
+    if _title_looks_like_challenge(title):
         return True
-    return not await _challenge_scripts_gone(tab)
+    # Existing script-based signal.
+    if not await _challenge_scripts_gone(tab):
+        return True
+    # Hardened marker scan (inactive HTML stripped; passive markers only when near-empty).
+    return await _has_active_challenge_markers(tab)
 
 
 async def _has_cf_clearance(browser, url: str) -> bool:
@@ -2354,7 +2358,85 @@ async def _has_cf_clearance(browser, url: str) -> bool:
     return False
 
 
-async def _navigate(tab, url):
+async def _navigate(tab, url, deadline_monotonic=None):
+    """Navigate with one retry for chrome-error:// or about:blank stuck (bounded by budget)."""
+    if deadline_monotonic is None:
+        deadline_monotonic = getattr(tab, '_nav_deadline_monotonic', None)
+
+    def _remaining_budget():
+        if deadline_monotonic is None:
+            return float('inf')
+        return deadline_monotonic - time.monotonic()
+
+    async def _location_href():
+        try:
+            href = await tab.evaluate("window.location.href")
+            return href if isinstance(href, str) else ''
+        except Exception:
+            return None
+
+    async def _is_chrome_error():
+        href = await _location_href()
+        return isinstance(href, str) and href.lower().startswith('chrome-error://')
+
+    async def _is_about_blank():
+        href = await _location_href()
+        if href is None:
+            return False
+        h = href.strip().lower()
+        return h == '' or h == 'about:blank'
+
+    last_err = None
+    for attempt in range(2):
+        if attempt > 0:
+            backoff = min(0.2, max(0.0, _remaining_budget()))
+            if backoff > 0:
+                try:
+                    await asyncio.sleep(backoff)
+                except Exception:
+                    pass
+            if _remaining_budget() <= 0:
+                break
+        try:
+            await _navigate_once(tab, url)
+            last_err = None
+        except Exception as e:
+            last_err = e
+            # Never retry invalid/blocked URL policy errors.
+            if '[invalid_url]' in str(e):
+                raise
+            if attempt == 0 and _remaining_budget() > 0.2:
+                logging.debug("Navigation attempt failed; retrying once (%s)", type(e).__name__)
+                continue
+            raise
+
+        if await _is_chrome_error():
+            if attempt == 0 and _remaining_budget() > 0.2:
+                logging.debug("Navigation landed on chrome-error://; retrying once")
+                continue
+            return
+
+        if await _is_about_blank():
+            wait_limit = min(5.0, max(0.0, _remaining_budget()))
+            stuck_end = time.monotonic() + wait_limit
+            stuck = True
+            while time.monotonic() < stuck_end:
+                try:
+                    await asyncio.sleep(min(0.2, max(0.0, stuck_end - time.monotonic())))
+                except Exception:
+                    break
+                if not await _is_about_blank():
+                    stuck = False
+                    break
+            if stuck and attempt == 0 and _remaining_budget() > 0.2:
+                logging.debug("Navigation stuck on about:blank; retrying once")
+                continue
+        return
+    if last_err is not None:
+        raise last_err
+
+
+async def _navigate_once(tab, url):
     # Tab.get reattaches to the target, leaving Fetch paused on the old
     # connection. Keep one CDP session for the tab's entire lifetime.
     if '_navigation_enabled' not in vars(tab):
@@ -2445,6 +2527,122 @@ _CHALLENGE_HTML_MARKERS = (
     'checking your browser', 'cf-error-details', '_cf_chl_opt',
 )
 
+_BROAD_CHALLENGE_TITLE_MARKERS = (
+    'just a moment',
+    'please wait',
+    'checking your browser',
+    'attention required',
+    'verify you are human',
+)
+_BROAD_CHALLENGE_TITLE_PREFIXES = (
+    'access denied',
+)
+
+_PASSIVE_CF_MARKERS = ('__cf$cv$params', 'jsd/main.js')
+
+
+def _strip_inactive_html(html: str) -> str:
+    """Remove inactive content before marker decisions (comments/template/noscript/textarea/style)."""
+    if not html:
+        return ''
+    s = re.sub(r'<!--[\s\S]*?-->', ' ', html)
+    s = re.sub(r'<(style|noscript|template|textarea)\b[^>]*>[\s\S]*?<\/\1>', ' ', s, flags=re.I)
+    s = re.sub(r'<(style|noscript|textarea)\b[^>]*/>', ' ', s, flags=re.I)
+    return s
+
+
+def _title_looks_like_challenge(title: str) -> bool:
+    t = (title or '').strip().lower()
+    if not t:
+        return False
+    if t in [x.lower() for x in CHALLENGE_TITLES]:
+        return True
+    if any(marker in t for marker in _BROAD_CHALLENGE_TITLE_MARKERS):
+        return True
+    if any(t.startswith(prefix) for prefix in _BROAD_CHALLENGE_TITLE_PREFIXES):
+        return True
+    return False
+
+
+async def _active_body_near_empty(tab) -> bool:
+    """True when stripped active body is near-empty (<3000 chars)."""
+    try:
+        raw = await tab.evaluate(r"""
+            (() => {
+                const raw = document.documentElement ? String(document.documentElement.outerHTML || '') : '';
+                const strip = (html) => html
+                    .replace(/<!--[\s\S]*?-->/g, ' ')
+                    .replace(/<(style|noscript|template|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+                    .replace(/<(style|noscript|textarea)\b[^>]*\/>/gi, ' ');
+                return strip(raw).length;
+            })()
+        """)
+        return int(raw) < 3000
+    except Exception:
+        return False
+
+
+async def _has_passive_cf_artifacts(tab) -> bool:
+    """True when passive Cloudflare artifacts are present (_cf_chl_opt or challenge-platform script)."""
+    try:
+        return bool(await tab.evaluate(r"""
+            (() => {
+                try {
+                    if (window._cf_chl_opt) return true;
+                } catch (e) {}
+                const scripts = [...document.scripts];
+                return scripts.some(s => String(s.src || '').includes('challenge-platform'));
+            })()
+        """))
+    except Exception:
+        return False
+
+
+async def _has_active_challenge_markers(tab) -> bool:
+    """Inspect stripped active HTML for challenge markers.
+
+    Structural interstitial markers are always active. Script-y/remnant markers
+    (_cf_chl_opt, challenge-platform, challenges.cloudflare.com, turnstile,
+    broad cf-challenge) and passive artifacts count only when the stripped
+    active body is near-empty (<3000 chars), so a cleared page with leftover
+    CF remnants is not treated as a live interstitial.
+    """
+    try:
+        state = await tab.evaluate(r"""
+            (() => {
+                const raw = document.documentElement ? String(document.documentElement.outerHTML || '') : '';
+                const strip = (html) => html
+                    .replace(/<!--[\s\S]*?-->/g, ' ')
+                    .replace(/<(style|noscript|template|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+                    .replace(/<(style|noscript|textarea)\b[^>]*\/>/gi, ' ');
+                const active = strip(raw);
+                const lower = active.toLowerCase();
+                const structuralMarkers = [
+                    'just a moment','attention required','checking your browser',
+                    'verify you are human','please wait','ddos-guard','cf-browser-verification',
+                    'cf-error-details','cf-challenge-running','cf-please-wait',
+                    'challenge-spinner','challenge-form','challenge-body-text'
+                ];
+                const scriptMarkers = [
+                    '_cf_chl_opt','challenge-platform','challenges.cloudflare.com','turnstile','cf-challenge'
+                ];
+                // Don't let jsd script URLs make challenge-platform look like an active interstitial.
+                const forActive = lower.replace(/[^\s"'<>]*jsd\/main\.js[^\s"'<>]*/g, ' ');
+                const hasStructural = structuralMarkers.some(m => forActive.includes(m));
+                const hasScriptMarker = scriptMarkers.some(m => forActive.includes(m));
+                const hasPassive = lower.includes('__cf$cv$params') || lower.includes('jsd/main.js');
+                const nearEmpty = active.length < 3000;
+                return JSON.stringify({hasStructural, hasScriptMarker, hasPassive, nearEmpty, len: active.length});
+            })()
+        """)
+        info = json.loads(state) if isinstance(state, str) else (state or {})
+        if info.get('hasStructural'):
+            return True
+        if info.get('nearEmpty') and (info.get('hasScriptMarker') or info.get('hasPassive')):
+            return True
+        return False
+    except Exception:
+        return False
 
 async def _wait_page_ready(tab, deadline, max_wait=2.0):
     """Short bounded wait for initial page load before challenge checks.
@@ -2568,6 +2766,8 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         await _post_request_async(req, tab)
     else:
         if req.tabs_till_verify is None:
+            nav_deadline_mono = time.monotonic() + max(0.0, (request_start + int(req.maxTimeout or 60000) / 1000) - time.time())
+            tab._nav_deadline_monotonic = nav_deadline_mono
             await _navigate(tab, req.url)
         else:
             turnstile_token = await _resolve_turnstile_captcha_async(
@@ -2601,13 +2801,11 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 raise
             continue
 
-    # Find challenge by title
+    # Find challenge by title (exact + broadened markers)
     challenge_found = False
-    for title in CHALLENGE_TITLES:
-        if page_title and title.lower() == page_title.lower():
-            challenge_found = True
-            logging.info("Challenge detected. Title found")
-            break
+    if _title_looks_like_challenge(page_title):
+        challenge_found = True
+        logging.info("Challenge detected. Title found")
     if not challenge_found:
         # Find challenge by selectors
         found_selector = await _challenge_selector_match(tab)
@@ -2688,6 +2886,8 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         clearance_persist_since = None
                         logging.debug("cf_clearance present but challenge persists; reloading once")
                         try:
+                            reload_deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
+                            tab._nav_deadline_monotonic = reload_deadline_mono
                             await _navigate(tab, req.url)
                             await _wait_page_ready(tab, deadline, max_wait=2.0)
                         except Exception:
@@ -2708,9 +2908,8 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
             logging.debug("Waiting for challenge to be solved (attempt %d, type=%s)...", attempt, challenge_type)
 
-            # Keep the 8s click rate limit; poll at 0.5s for the first few
-            # attempts, then at the short timeout.
-            await asyncio.sleep(0.5 if attempt <= 6 else SHORT_TIMEOUT)
+            # Cheap poll while challenge title is active (100ms). Keep click cooldown semantics.
+            await asyncio.sleep(0.1)
 
             # Check if title has changed
             try:
@@ -2718,9 +2917,23 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             except Exception as e:
                 if not _is_target_detached_error(e):
                     raise
-                # The target navigated mid-poll; re-read the new document.
-                await asyncio.sleep(0.5)
-                continue
+                # The target navigated mid-poll; retry unreadable/detached reads for ~2s.
+                retry_end = time.monotonic() + 2.0
+                recovered = False
+                while time.monotonic() < retry_end and time.time() < deadline:
+                    try:
+                        await asyncio.sleep(0.1)
+                    except Exception:
+                        break
+                    try:
+                        current_title = await tab.evaluate("document.title")
+                        recovered = True
+                        break
+                    except Exception as e2:
+                        if not _is_target_detached_error(e2):
+                            raise
+                if not recovered:
+                    continue
             title_changed = True
             for title in CHALLENGE_TITLES:
                 if current_title and title.lower() == current_title.lower():
@@ -2748,7 +2961,20 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 except Exception as e:
                     if not _is_target_detached_error(e):
                         raise
-                    await asyncio.sleep(0.5)
+                    # Detached during full-state checks; retry briefly.
+                    retry_end = time.monotonic() + 2.0
+                    while time.monotonic() < retry_end and time.time() < deadline:
+                        try:
+                            await asyncio.sleep(0.1)
+                        except Exception:
+                            break
+                        try:
+                            # Probe whether target is readable again.
+                            await tab.evaluate("document.title")
+                            break
+                        except Exception as e2:
+                            if not _is_target_detached_error(e2):
+                                raise
                     continue
 
             # Click verify if stuck, with a shorter 4s retry after the very first
@@ -2818,6 +3044,8 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         # straight through.  POST results are not replayed.
         if method != 'POST':
             try:
+                postsolve_deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
+                tab._nav_deadline_monotonic = postsolve_deadline_mono
                 await _navigate(tab, req.url)
             except Exception as e:
                 logging.debug("Post-solve re-navigation failed (%s); validating current page",
@@ -2835,8 +3063,30 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         logging.info("Challenge solved! (type=%s)", challenge_type)
         res.message = "Challenge solved!"
     else:
-        logging.info("Challenge not detected!")
-        res.message = "Challenge not detected!"
+        # Passive-CF artifact grace (Go solveLoadedPage): artifacts present but no
+        # challenge detected by title/selector - wait briefly for cf_clearance.
+        passive_solved = False
+        if await _has_passive_cf_artifacts(tab):
+            max_budget_s = max(0.0, (request_start + (int(req.maxTimeout or 60000) / 1000)) - time.time())
+            grace_s = min(5.0, max_budget_s)
+            grace_end = time.monotonic() + grace_s
+            logging.debug("Passive CF artifacts present; waiting up to %.2fs for clearance", grace_s)
+            while time.monotonic() < grace_end:
+                if await _has_cf_clearance(browser, req.url):
+                    logging.info("cf_clearance cookie present during passive artifact grace; challenge cleared")
+                    res.message = "Challenge solved!"
+                    passive_solved = True
+                    break
+                remaining = grace_end - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.sleep(min(0.15, remaining))
+                except Exception:
+                    break
+        if not passive_solved:
+            logging.info("Challenge not detected!")
+            res.message = "Challenge not detected!"
 
     if not req.returnOnlyCookies and req.waitInSeconds and req.waitInSeconds > 0:
         lifecycle.mark('requested_wait')
