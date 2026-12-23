@@ -42,17 +42,17 @@ The test deliberately spaced requests over two hours. Peak container memory was 
 
 | Service | Render on load | Delayed update | Delayed redirect | Verified |
 | :--- | ---: | ---: | ---: | ---: |
-| **Bypassarr v3.9.3** | **899 ms** | **1,793 ms** | **1,797 ms** | 9 of 9 |
-| FlareSolverr v3.5.2 | 2,247 ms | 3,163 ms | 3,207 ms | 9 of 9 |
-| Byparr | 2,081 ms | 2,634 ms | 4,287 ms | 9 of 9 |
+| **Bypassarr (main)** | **320 ms** | **2,287 ms** | **1,301 ms** | 9 of 9 |
+| FlareSolverr (latest) | 2,222 ms | 3,196 ms | 3,260 ms | 9 of 9 |
+| Byparr (latest) | 2,138 ms | 2,700 ms | 2,980 ms | 9 of 9 |
 
 Each cell is the median of three requests in milliseconds, including browser startup and cleanup. We tested one service at a time with Docker networking disabled, two CPUs, 3 GiB of RAM and 1 GiB of shared memory. A client sharing the container network served the same [local pages](../tests/docker_javascript.py). Each check verified generated text, the final URL and HTTP status. The update and redirect happened after 250 ms. Both requested a one-second wait. All services received `LOG_LEVEL=debug`.
 
-The [raw timings](../bench/results/3.9.3-rendering.jsonl) identify the exact images. Bypassarr used the published v3.9.3 digest `984fed9b9f74`, FlareSolverr used `c80ae007ce2c` and Byparr used `c66fa161187b`. The container stayed running between rounds. The three services may handle startup and page readiness differently. In particular, Byparr's first update took 13,896 ms and the next two took 2,618 and 2,634 ms.
+The [raw timings](../bench/results/2026-12-23-rendering-fresh.jsonl) identify the exact images. Bypassarr ran the local main build (commit `046dd31`); FlareSolverr's image digest starts `c80ae007` and Byparr's starts `c66fa161`. The container stayed running between rounds. Bypassarr was given `ALLOW_PRIVATE_URLS=true` because the local pages are served on loopback, which its SSRF policy blocks by default; the other services needed no such setting. Measured on December 23, 2026.
 
 ### Where the time went
 
-Across nine Bypassarr requests, the [diagnostic logs](../bench/results/3.9.3-rendering-lifecycle.txt) showed median browser startup of **380 ms**, document readiness of **16 ms** and cleanup of **96 ms**. Startup was the largest measured stage apart from the explicit wait. These medians come from different requests and do not add up to the end-to-end median.
+Across nine Bypassarr requests in the earlier published-image run, the [diagnostic logs](../bench/results/3.9.3-rendering-lifecycle.txt) showed median browser startup of **380 ms**, document readiness of **16 ms** and cleanup of **96 ms**. Startup was the largest measured stage apart from the explicit wait. These medians come from different requests and do not add up to the end-to-end median.
 
 The tested Byparr revision creates a [browser context and page](https://github.com/ThePhaseless/Byparr/blob/b041dd2998110fc61789ae65e2506bd5b79edba5/src/utils.py#L261-L278) and [waits for the document and network activity to settle](https://github.com/ThePhaseless/Byparr/blob/b041dd2998110fc61789ae65e2506bd5b79edba5/src/endpoints.py#L131-L148). The local timings cannot explain the historical public demo gap. The published v3.9.3 image has only been verified on these local JavaScript pages in this comparison.
 
@@ -91,18 +91,27 @@ build measurements, not the published image.
 
 The published image passed all three local JavaScript checks. They verify generated text, a delayed update and a redirect, including the final URL and HTTP status. The release candidate also passed [Prowlarr 3.1.0.5799 integration](TESTING.md#live-prowlarr-integration) with a synthetic indexer.
 
+On the same December 23 run, 20 plain `https://example.com` requests (3 warm-up) per service:
+
+| Service | Median | p95 | Success |
+| --- | ---: | ---: | ---: |
+| **Bypassarr** | **442 ms** | **790 ms** | 20 of 20 |
+| FlareSolverr | 1,141 ms | 1,277 ms | 20 of 20 |
+| Byparr | 2,934 ms | 3,025 ms | 20 of 20 |
+
+Raw records: [Bypassarr](../bench/results/2026-12-23-baseline-bypassarr.jsonl), [FlareSolverr](../bench/results/2026-12-23-baseline-flaresolverr.jsonl), [Byparr](../bench/results/2026-12-23-baseline-byparr.jsonl).
+
 ## Public demo comparison
 
-In the [December 21, 2026 comparison](../bench/results/challenges/2026-12-21-suite-repeat3.jsonl), Bypassarr recorded the **fastest individual login request at 5.49 seconds**. Byparr had the lowest median on both pages. All four services returned the expected content in all six attempts each.
+Fresh comparison on December 23, 2026: one request per public demo, a fresh container per demo, and the three services run one at a time on the same machine. All services returned the expected content on both pages.
 
-| Service | JavaScript fastest | JavaScript median | Login fastest | Login median |
-| --- | ---: | ---: | ---: | ---: |
-| **Bypassarr** | 10.16 s | 10.26 s | **5.49 s** | 10.18 s |
-| Byparr | **8.40 s** | **8.42 s** | 7.95 s | **8.13 s** |
-| FlareSolverr | 12.06 s | 12.17 s | 11.90 s | 11.93 s |
-| Reclassified | 11.74 s | 11.75 s | 11.74 s | 11.79 s |
+| Service | cloudflare-challenge | cf-antibot |
+| --- | ---: | ---: |
+| **Bypassarr** | **6.37 s** | **6.16 s** |
+| Byparr | 10.05 s | 7.55 s |
+| FlareSolverr | 11.96 s | 11.90 s |
 
-Bold times mark the fastest result in each column. These public tests used three attempts per page and predate v3.9.3. The records omit build IDs. Network conditions and site behavior vary, so these times describe that run only.
+The raw records are [Bypassarr](../bench/results/2026-12-23-fresh-bypassarr.jsonl), [Byparr](../bench/results/2026-12-23-fresh-byparr.jsonl) and [FlareSolverr](../bench/results/2026-12-23-fresh-flaresolverr.jsonl). These are single fresh-container runs, not medians. Network conditions and site behavior vary, so these times describe that run only. An earlier three-attempt comparison is archived under [bench/results/challenges](../bench/results/challenges).
 
 ## Test setup and data
 
