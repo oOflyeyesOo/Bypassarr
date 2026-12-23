@@ -28,6 +28,7 @@ from nodriver.cdp.network import CookieParam
 import log_redact
 import lifecycle
 import utils
+import warm_browser
 from captcha_solvers import get_solver
 from dtos import (STATUS_ERROR, STATUS_OK, ChallengeResolutionResultT,
                   ChallengeResolutionT, HealthResponse, IndexResponse,
@@ -1184,7 +1185,7 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
             else:
                 lifecycle.mark('browser_start')
                 remaining = _require_budget('browser startup')
-                browser, tab = utils.run_async(utils.get_browser(req.proxy), timeout=remaining)
+                browser, tab = utils.run_async(warm_browser.acquire(req.proxy), timeout=remaining)
                 logging.debug('New browser instance created to perform the request')
                 remaining = _require_budget('starting solve')
                 return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=remaining)
@@ -1204,7 +1205,8 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         if browser is not None and not req.session:
             try:
                 with lifecycle.cleanup():
-                    utils.run_async(utils.close_browser(browser))
+                    if not utils.run_async(warm_browser.release(browser, tab)):
+                        utils.run_async(utils.close_browser(browser))
             except Exception:
                 logging.debug('A used browser instance could not be closed')
 

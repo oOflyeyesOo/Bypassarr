@@ -68,6 +68,25 @@ We repeated the same three rounds on Bypassarr with one named session per round.
 
 [Session timings](../bench/results/3.9.3-rendering-reused.jsonl) · [Session diagnostics](../bench/results/3.9.3-rendering-reused-lifecycle.txt) · [Reproduce locally](TESTING.md#javascript-rendering)
 
+## Warm browser standby
+
+`WARM_BROWSER` (default on) keeps one Chrome process alive and hands each
+sessionless request a fresh isolated browser context, so the process launch is
+not paid per request. The next context is prepared while the current request is
+still solving. It is skipped automatically when a proxy is configured.
+
+Ten sequential requests to `https://example.com`, local Docker build, fresh
+container per mode:
+
+| Mode | Average | Median | Range |
+|---|---|---|---|
+| `WARM_BROWSER=false` | 694 ms | 607 ms | 561-1534 ms |
+| `WARM_BROWSER=true` | 409 ms | 460 ms | 211-582 ms |
+
+The same pooled Chrome process (verified by PID) also solved five consecutive
+Cloudflare challenge pages, each in a freshly created context. These are local
+build measurements, not the published image.
+
 ## Browser and client compatibility
 
 The published image passed all three local JavaScript checks. They verify generated text, a delayed update and a redirect, including the final URL and HTTP status. The release candidate also passed [Prowlarr 3.1.0.5799 integration](TESTING.md#live-prowlarr-integration) with a synthetic indexer.

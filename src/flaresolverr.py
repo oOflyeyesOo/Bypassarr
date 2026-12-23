@@ -14,6 +14,7 @@ from bottle_plugins import prometheus_plugin
 from dtos import V1RequestBase
 import flaresolverr_service
 import utils
+import warm_browser
 
 env_proxy_url = os.environ.get('PROXY_URL', None)
 env_proxy_username = os.environ.get('PROXY_USERNAME', None)
@@ -318,5 +319,5 @@ if __name__ == "__main__":
     class WaitressServerPoll(ServerAdapter):
         def run(self, handler):
             serve_until_stopped(handler, self.host, self.port)
-    with flaresolverr_service.SESSIONS_STORAGE.idle_reaper():
+    with flaresolverr_service.SESSIONS_STORAGE.idle_reaper(), warm_browser.running():
         run(app, host=server_host, port=server_port, quiet=True, server=WaitressServerPoll)

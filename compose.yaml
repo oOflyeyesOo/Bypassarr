@@ -13,6 +13,7 @@ services:
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - LOG_FILE=${LOG_FILE:-}
       - HEADLESS=${HEADLESS:-true}
+      - WARM_BROWSER=${WARM_BROWSER:-true}
       - DISABLE_MEDIA=${DISABLE_MEDIA:-false}
       - SOLVE_WAIT=${SOLVE_WAIT:-0}
       - PROXY_URL
