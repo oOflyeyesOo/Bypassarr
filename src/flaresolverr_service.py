@@ -1776,6 +1776,18 @@ _SMALL_CHALLENGE_PHRASES = (
     'just a moment', 'checking your browser', 'attention required', 'ddos-guard',
 )
 _CHALLENGE_TITLES_LOWER = tuple(t.lower() for t in CHALLENGE_TITLES)
+_CHALLENGE_TITLE_RE = re.compile(
+    r'^(?:just a moment|please wait|checking your browser(?: before accessing .*)?'
+    r'|attention required|verify you are human)[.!…]*(?:\s*[|-]\s*cloudflare)?$',
+    re.IGNORECASE,
+)
+# Unconditional interstitial/block phrases (lifted from the Go solver's
+# classifier): these always mark a challenge regardless of page size.
+_UNCONDITIONAL_CHALLENGE_PHRASES = (
+    'sorry, you have been blocked', 'you have been blocked', 'error 1020',
+    'please complete the captcha', 'enable javascript and cookies to continue',
+    'checking your browser', 'verify you are human',
+)
 
 
 def _html_is_challenge(title, html) -> bool:
@@ -1787,7 +1799,9 @@ def _html_is_challenge(title, html) -> bool:
     _cf_chl_opt setup, and active challenge DOM markers always count.
     """
     title_text = (title or '').strip().lower()
-    if title_text and title_text in _CHALLENGE_TITLES_LOWER:
+    if title_text and (title_text in _CHALLENGE_TITLES_LOWER
+                       or title_text.startswith('access denied')
+                       or _CHALLENGE_TITLE_RE.match(title_text)):
         return True
     raw = html or ''
     if not raw:
@@ -1800,6 +1814,9 @@ def _html_is_challenge(title, html) -> bool:
     if _CF_CHL_OPT_RE.search(without_noise):
         return True
     visible = _HTML_SCRIPT_BLOCK_RE.sub(' ', without_noise).lower()
+    for phrase in _UNCONDITIONAL_CHALLENGE_PHRASES:
+        if phrase in visible:
+            return True
     for marker in _ACTIVE_CHALLENGE_MARKERS:
         if marker in visible:
             return True

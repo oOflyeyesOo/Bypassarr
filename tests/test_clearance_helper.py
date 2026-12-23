@@ -106,6 +106,42 @@ class HtmlChallengeClassifierTest(unittest.TestCase):
     def test_ddos_guard_title_matches(self):
         self.assertTrue(svc._html_is_challenge('DDoS-Guard', _BENIGN_HTML))
 
+    def test_go_solver_title_variants_match(self):
+        for title in ('Please wait',
+                      'Checking your browser before accessing example.com.',
+                      'Attention Required! | Cloudflare',
+                      'Verify you are human',
+                      'Access denied'):
+            with self.subTest(title=title):
+                self.assertTrue(svc._html_is_challenge(title, _BENIGN_HTML))
+
+    def test_go_solver_unconditional_block_and_phrase_markers(self):
+        for phrase in ('Sorry, you have been blocked',
+                       'Please complete the captcha',
+                       'Enable JavaScript and cookies to continue'):
+            with self.subTest(phrase=phrase):
+                html = '<html><body><p>%s</p></body></html>' % phrase
+                self.assertTrue(svc._html_is_challenge('Example', html))
+
+    def test_go_solver_false_positive_vectors(self):
+        big = 'content ' * 500
+        vectors = {
+            'turnstile docs mention': '<html><body><p>Turnstile widget docs</p></body></html>',
+            'turnstile response input only': (
+                '<html><body><input name="cf-turnstile-response"></body></html>'),
+            'cv params on big page': (
+                '<html><head><script>window.__CF$cv$params={}</script></head><body>'
+                + big + '</body></html>'),
+            'chl_opt docs text on big page': (
+                '<html><body>' + big + ' cf_chl_opt docs</body></html>'),
+            'chl_opt inside template on big page': (
+                '<html><body><template>window._cf_chl_opt = {}</template>'
+                + big + '</body></html>'),
+        }
+        for name, html in vectors.items():
+            with self.subTest(name=name):
+                self.assertFalse(svc._html_is_challenge('Example', html))
+
     def test_normal_page_is_not_challenge(self):
         self.assertFalse(svc._html_is_challenge('Example Domain', _BENIGN_HTML))
 
