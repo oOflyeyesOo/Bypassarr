@@ -101,6 +101,18 @@ class WidgetFinderTest(unittest.TestCase):
         x, y = asyncio.run(svc._turnstile_iframe_box_pierced(BrokenTab(widget_tree())))
         self.assertEqual((x, y), (40.0, 40.0))
 
+    def test_click_prefers_real_checkbox_center(self):
+        class CheckboxTab(FakeTab):
+            async def turnstile_checkbox_center(self):
+                return 40.0, 40.0
+
+        tab = CheckboxTab({})
+        with mock.patch.object(svc.asyncio, 'sleep', new=mock.AsyncMock()):
+            self.assertTrue(asyncio.run(svc._click_turnstile_checkbox_async(tab)))
+        self.assertNotIn('GetDocumentParams', tab.sent)
+        self.assertNotIn('GetBoxModelParams', tab.sent)
+        self.assertEqual(tab.sent.count('Input'), 8)
+
 
 if __name__ == '__main__':
     unittest.main()

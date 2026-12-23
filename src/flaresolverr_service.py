@@ -1262,49 +1262,72 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
     the cross-origin widget; a mouse click at the checkbox is far more reliable.
     """
     try:
-        rect = None
-        # The widget iframe loads asynchronously; poll briefly instead of
-        # assuming it exists the moment the response input appears.
-        deadline = time.time() + 2
-        while time.time() < deadline and not rect:
-            raw = await tab.evaluate("""(() => {
-                const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                if (!f) return null;
-                f.scrollIntoView({block: 'center'});
-                const r = f.getBoundingClientRect();
-                if (!r.width || !r.height) return null;
-                return JSON.stringify({x: r.x, y: r.y, w: r.width, h: r.height,
+        win_geo = None
+        x = y = None
+        # Prefer the real checkbox element inside the Turnstile frame: it
+        # reaches closed-shadow-root and cross-origin widgets that page JS
+        # queries cannot see, and clicks the control itself.
+        checkbox_center = getattr(tab, 'turnstile_checkbox_center', None)
+        if checkbox_center is not None:
+            try:
+                center = await checkbox_center()
+            except Exception:
+                center = None
+            if center:
+                x = float(center[0]) + random.uniform(-2, 2)
+                y = float(center[1]) + random.uniform(-1, 1)
+                try:
+                    raw_win = await tab.evaluate("""JSON.stringify({
                         sx: window.screenX, sy: window.screenY,
                         dx: window.outerWidth - window.innerWidth,
-                        dy: window.outerHeight - window.innerHeight});
-            })()""")
-            rect = json.loads(raw) if raw else None
-            if not rect:
-                await asyncio.sleep(0.1)
-        if rect:
-            # The checkbox sits at the left edge, vertically centered.
-            x = float(rect['x']) + 30 + random.uniform(-2, 2)
-            y = float(rect['y']) + float(rect['h']) / 2 + random.uniform(-1, 1)
-            win_geo = rect
-        else:
-            # The iframe may live in a closed shadow root where page JS
-            # cannot see it; walk the pierced DOM tree instead.
-            box = await _turnstile_iframe_box_pierced(tab)
-            if not box:
-                return False
-            x, y = box
-            x += random.uniform(-2, 2)
-            y += random.uniform(-1, 1)
-            # Still query window geometry so closed-shadow-root widgets get
-            # a real X11 xdotool click instead of falling back to CDP events.
-            try:
-                raw_win = await tab.evaluate("""JSON.stringify({
-                    sx: window.screenX, sy: window.screenY,
-                    dx: window.outerWidth - window.innerWidth,
-                    dy: window.outerHeight - window.innerHeight})""")
-                win_geo = json.loads(raw_win) if raw_win else None
-            except Exception:
-                win_geo = None
+                        dy: window.outerHeight - window.innerHeight})""")
+                    win_geo = json.loads(raw_win) if raw_win else None
+                except Exception:
+                    win_geo = None
+        if x is None:
+            rect = None
+            # The widget iframe loads asynchronously; poll briefly instead of
+            # assuming it exists the moment the response input appears.
+            deadline = time.time() + 2
+            while time.time() < deadline and not rect:
+                raw = await tab.evaluate("""(() => {
+                    const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                    if (!f) return null;
+                    f.scrollIntoView({block: 'center'});
+                    const r = f.getBoundingClientRect();
+                    if (!r.width || !r.height) return null;
+                    return JSON.stringify({x: r.x, y: r.y, w: r.width, h: r.height,
+                            sx: window.screenX, sy: window.screenY,
+                            dx: window.outerWidth - window.innerWidth,
+                            dy: window.outerHeight - window.innerHeight});
+                })()""")
+                rect = json.loads(raw) if raw else None
+                if not rect:
+                    await asyncio.sleep(0.1)
+            if rect:
+                # The checkbox sits at the left edge, vertically centered.
+                x = float(rect['x']) + 30 + random.uniform(-2, 2)
+                y = float(rect['y']) + float(rect['h']) / 2 + random.uniform(-1, 1)
+                win_geo = rect
+            else:
+                # The iframe may live in a closed shadow root where page JS
+                # cannot see it; walk the pierced DOM tree instead.
+                box = await _turnstile_iframe_box_pierced(tab)
+                if not box:
+                    return False
+                x, y = box
+                x += random.uniform(-2, 2)
+                y += random.uniform(-1, 1)
+                # Still query window geometry so closed-shadow-root widgets get
+                # a real X11 xdotool click instead of falling back to CDP events.
+                try:
+                    raw_win = await tab.evaluate("""JSON.stringify({
+                        sx: window.screenX, sy: window.screenY,
+                        dx: window.outerWidth - window.innerWidth,
+                        dy: window.outerHeight - window.innerHeight})""")
+                    win_geo = json.loads(raw_win) if raw_win else None
+                except Exception:
+                    win_geo = None
         # Prefer a real OS-level click: CDP-dispatched clicks carry
         # iframe-relative screenX/screenY, which Turnstile treats as a bot
         # signal. xdotool sends real X11 events with true screen coordinates.

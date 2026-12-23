@@ -10,6 +10,7 @@ import base64
 import fnmatch
 import itertools
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 from nodriver.cdp import fetch as cdp_fetch
 from nodriver.cdp import input_ as cdp_input
@@ -26,6 +27,14 @@ _MOUSE_BUTTONS = {cdp_input.MouseButton.LEFT: 'left',
 def _module_stem(command):
     filename = getattr(getattr(command, 'gi_code', None), 'co_filename', '') or ''
     return filename.replace('\\', '/').rsplit('/', 1)[-1].removesuffix('.py')
+
+
+_CHALLENGE_HOSTS = ('challenges.cloudflare.com',)
+
+
+def _is_challenge_host(url):
+    host = urlparse(url).hostname or ''
+    return any(host == name or host.endswith('.' + name) for name in _CHALLENGE_HOSTS)
 
 
 class _EngineElement:
@@ -73,6 +82,30 @@ class EngineTab:
                 box = await element.bounding_box()
                 if box is not None:
                     return box['x'], box['y'], box['width'], box['height']
+        return None
+
+    async def turnstile_checkbox_center(self, host='challenges.cloudflare.com'):
+        """Centre of the real checkbox input inside the Turnstile frame.
+
+        Playwright reports locator boxes in main-frame viewport coordinates
+        even for out-of-process iframes, so the clicked point is the control
+        itself rather than an edge estimate. Returns (x, y) or None when the
+        checkbox is missing, disabled, or already checked.
+        """
+        for frame in self._page.frames:
+            if host not in (frame.url or ''):
+                continue
+            locator = frame.locator('input[type=checkbox]')
+            if await locator.count() == 0:
+                continue
+            first = locator.first
+            if (await first.is_disabled()
+                    or await first.get_attribute('aria-checked') == 'true'):
+                return None
+            box = await first.bounding_box()
+            if box:
+                return (box['x'] + box['width'] / 2,
+                        box['y'] + box['height'] / 2)
         return None
 
     async def evaluate(self, expression, await_promise=False):
@@ -224,7 +257,8 @@ class EngineTab:
 
         async def handle(route):
             url = route.request.url.lower()
-            if any(fnmatch.fnmatch(url, pattern.lower()) for pattern in self._blocked_patterns):
+            if not _is_challenge_host(url) and any(
+                    fnmatch.fnmatch(url, pattern.lower()) for pattern in self._blocked_patterns):
                 await route.abort()
             else:
                 await route.fallback()

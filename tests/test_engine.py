@@ -128,14 +128,41 @@ class FakeElement:
         return self.box
 
 
+class FakeCheckbox:
+    def __init__(self, box=None, disabled=False, aria_checked=None, present=True):
+        self.box = box
+        self.disabled = disabled
+        self.aria_checked = aria_checked
+        self.present = present
+        self.first = self
+
+    async def count(self):
+        return 1 if self.present else 0
+
+    async def is_disabled(self):
+        return self.disabled
+
+    async def get_attribute(self, name):
+        return self.aria_checked if name == 'aria-checked' else None
+
+    async def bounding_box(self):
+        return self.box
+
+
 class FakeFrame:
-    def __init__(self, url='', parent_frame=None, element=None):
+    def __init__(self, url='', parent_frame=None, element=None, checkbox=None):
         self.url = url
         self.parent_frame = parent_frame
         self.element = element
+        self.checkbox = checkbox
+        self.locator_selectors = []
 
     async def frame_element(self):
         return self.element
+
+    def locator(self, selector):
+        self.locator_selectors.append(selector)
+        return self.checkbox or FakeCheckbox(present=False)
 
 
 class FakeResponse:
@@ -363,6 +390,25 @@ class EngineTabTurnstileTests(unittest.IsolatedAsyncioTestCase):
         tab._page.frames = [FakeFrame('https://example.test/')]
         self.assertIsNone(await tab.turnstile_iframe_rect())
 
+    async def test_turnstile_checkbox_center_reads_checkbox_box(self):
+        tab = self.make_tab()
+        frame = FakeFrame('https://challenges.cloudflare.com/turnstile',
+                          checkbox=FakeCheckbox(
+                              {'x': 12, 'y': 20, 'width': 24, 'height': 20}))
+        tab._page.frames = [FakeFrame('https://example.test/'), frame]
+        self.assertEqual(await tab.turnstile_checkbox_center(), (24.0, 30.0))
+        self.assertEqual(frame.locator_selectors, ['input[type=checkbox]'])
+
+    async def test_turnstile_checkbox_center_skips_disabled_or_checked(self):
+        tab = self.make_tab()
+        for checkbox in (FakeCheckbox(disabled=True),
+                         FakeCheckbox(aria_checked='true'),
+                         FakeCheckbox(present=False)):
+            frame = FakeFrame('https://challenges.cloudflare.com/turnstile',
+                              checkbox=checkbox)
+            tab._page.frames = [frame]
+            self.assertIsNone(await tab.turnstile_checkbox_center())
+
 
 class FakeRoute:
     def __init__(self, url):
@@ -446,6 +492,17 @@ class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
         await handler(second)
         self.assertEqual(first.actions, ['continue'])
         self.assertEqual(second.actions, ['abort'])
+
+    async def test_blocked_urls_never_block_cloudflare_challenge(self):
+        tab = self.make_tab()
+        await tab.send(cdp_network.set_blocked_ur_ls(['*.css']))
+        handler = tab._page.route_handlers[0]
+        challenge = FakeRoute('https://challenges.cloudflare.com/cdn-cgi/styles/cf.css')
+        media = FakeRoute('https://site.test/styles.css')
+        await handler(challenge)
+        await handler(media)
+        self.assertEqual(challenge.actions, ['fallback'])
+        self.assertEqual(media.actions, ['abort'])
 
     async def test_send_fetch_without_guard_continues_route(self):
         tab = self.make_tab()
