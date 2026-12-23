@@ -186,11 +186,22 @@ class Standby:
         lifecycle.mark('browser_start')
         return await utils.get_browser()
 
-    async def _recycle(self, browser, tab):
+    async def _recycle(self, browser, tab, poisoned=False):
         try:
             with contextlib.suppress(Exception):
                 if tab is not None:
                     await tab.close()
+            if poisoned:
+                self.busy = False
+                if self.browser is browser:
+                    self.browser = None
+                    self.ready = None
+                _discard(browser)
+                if self.refill is not None and self.worker is not None:
+                    self.refill.set()
+                if self.ready_event is not None:
+                    self.ready_event.set()
+                return
             if self.browser is not browser or browser.stopped or self.worker is None:
                 return
             fresh = await self._new_context_tab()
@@ -214,12 +225,27 @@ class Standby:
                     if self.ready_event is not None:
                         self.ready_event.set()
 
-    async def _finish_release(self, browser, tab):
+    async def _finish_release(self, browser, tab, poisoned=False):
         prepared = self.prepared
         self.prepared = None
         try:
             with contextlib.suppress(Exception):
                 await tab.close()
+            if poisoned:
+                if prepared is not None:
+                    with contextlib.suppress(Exception):
+                        await prepared.close()
+                    prepared = None
+                self.busy = False
+                if self.browser is browser:
+                    self.browser = None
+                    self.ready = None
+                _discard(browser)
+                if self.refill is not None and self.worker is not None:
+                    self.refill.set()
+                if self.ready_event is not None:
+                    self.ready_event.set()
+                return
             if self.browser is browser and not browser.stopped and prepared is not None:
                 self.ready = (browser, prepared)
                 self.busy = False
@@ -231,6 +257,7 @@ class Standby:
             if prepared is not None:
                 with contextlib.suppress(Exception):
                     await prepared.close()
+                prepared = None
             self.busy = False
             if self.browser is browser and not browser.stopped and self.worker is not None:
                 await self._recycle(browser, None)
@@ -245,6 +272,20 @@ class Standby:
         except Exception as exc:
             logging.warning('Standby recycle failed (%s)', type(exc).__name__)
             self.busy = False
+            if prepared is not None:
+                with contextlib.suppress(Exception):
+                    await prepared.close()
+                prepared = None
+            if poisoned:
+                if self.browser is browser:
+                    self.browser = None
+                    self.ready = None
+                _discard(browser)
+                if self.refill is not None and self.worker is not None:
+                    self.refill.set()
+                if self.ready_event is not None:
+                    self.ready_event.set()
+                return
             if self.browser is browser:
                 self.browser = None
                 self.ready = None
@@ -254,11 +295,11 @@ class Standby:
                     if self.ready_event is not None:
                         self.ready_event.set()
 
-    async def release(self, browser, tab):
+    async def release(self, browser, tab, poisoned=False):
         info = self.handoff.pop(id(browser), None)
         if info is None:
             return False
-        task = asyncio.ensure_future(self._finish_release(browser, tab))
+        task = asyncio.ensure_future(self._finish_release(browser, tab, poisoned=poisoned))
         _recycling.add(task)
         task.add_done_callback(_recycling.discard)
         return True
@@ -273,8 +314,8 @@ def acquire(proxy):
     return _standby.take()
 
 
-def release(browser, tab):
-    return _standby.release(browser, tab)
+def release(browser, tab, poisoned=False):
+    return _standby.release(browser, tab, poisoned=poisoned)
 
 
 @contextlib.contextmanager

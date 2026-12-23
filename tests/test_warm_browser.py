@@ -453,6 +453,149 @@ class ReleaseFailureTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(standby.refill.is_set())
 
 
+class PoisonedReleaseTest(unittest.IsolatedAsyncioTestCase):
+    async def _drain(self):
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    async def test_poisoned_release_discards_and_refills(self):
+        standby = warm_browser.Standby()
+        browser = _browser()
+        ready_tab = _tab()
+        standby.browser = browser
+        standby.ready = (browser, ready_tab)
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        standby.worker = object()
+        close_browser = mock.AsyncMock()
+        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            result = await standby.release(b, t, poisoned=True)
+            self.assertTrue(result)
+            await self._drain()
+
+        close_browser.assert_awaited_once_with(browser)
+        t.close.assert_awaited_once()
+        self.assertIsNone(standby.browser)
+        self.assertIsNone(standby.ready)
+        self.assertFalse(standby.busy)
+        self.assertTrue(standby.refill.is_set())
+        self.assertEqual(standby.handoff, {})
+
+    async def test_normal_release_still_recycles_after_poisoned_api(self):
+        standby = warm_browser.Standby()
+        browser = _browser()
+        ready_tab = _tab()
+        standby.browser = browser
+        standby.ready = (browser, ready_tab)
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        standby.worker = object()
+        close_browser = mock.AsyncMock()
+        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            result = await standby.release(b, t, poisoned=False)
+            self.assertTrue(result)
+            await self._drain()
+
+        close_browser.assert_not_awaited()
+        t.close.assert_awaited_once()
+        self.assertIs(standby.browser, browser)
+        self.assertIsNotNone(standby.ready)
+        self.assertIs(standby.ready[0], browser)
+        self.assertIsNot(standby.ready[1], t)
+        self.assertFalse(standby.busy)
+
+    async def test_poisoned_release_does_not_leak_prepared_tab(self):
+        standby = warm_browser.Standby()
+        browser = _browser()
+        ready_tab = _tab()
+        standby.browser = browser
+        standby.ready = (browser, ready_tab)
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        standby.worker = object()
+        close_browser = mock.AsyncMock()
+        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            await self._drain()  # let prepare() finish during the "solve"
+            prepared = standby.prepared
+            self.assertIsNotNone(prepared)
+
+            result = await standby.release(b, t, poisoned=True)
+            self.assertTrue(result)
+            await self._drain()
+
+        prepared.close.assert_awaited_once()
+        t.close.assert_awaited_once()
+        close_browser.assert_awaited_once_with(browser)
+        self.assertIsNone(standby.prepared)
+        self.assertIsNone(standby.ready)
+        self.assertIsNone(standby.browser)
+        self.assertFalse(standby.busy)
+        self.assertTrue(standby.refill.is_set())
+
+    async def test_poisoned_release_without_prepared_tab_discards_and_refills(self):
+        standby = warm_browser.Standby()
+        browser = _browser()
+        ready_tab = _tab()
+        standby.browser = browser
+        standby.ready = (browser, ready_tab)
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        standby.worker = object()
+        close_browser = mock.AsyncMock()
+        # Make prepare block forever so poisoned release happens with no prepared tab.
+        never = asyncio.Event()
+
+        async def blocked_context(url='about:blank'):
+            await never.wait()
+
+        browser.create_context = mock.AsyncMock(side_effect=blocked_context)
+        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            # prepare is in flight but has not produced a tab
+            self.assertIsNone(standby.prepared)
+            result = await standby.release(b, t, poisoned=True)
+            self.assertTrue(result)
+            await self._drain()
+            never.set()
+            await self._drain()
+
+        close_browser.assert_awaited_once_with(browser)
+        t.close.assert_awaited_once()
+        self.assertIsNone(standby.browser)
+        self.assertIsNone(standby.ready)
+        self.assertFalse(standby.busy)
+        self.assertTrue(standby.refill.is_set())
+
+    async def test_module_release_forwards_poisoned(self):
+        standby = warm_browser.Standby()
+        browser = _browser()
+        ready_tab = _tab()
+        standby.browser = browser
+        standby.ready = (browser, ready_tab)
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        standby.worker = object()
+        close_browser = mock.AsyncMock()
+        with mock.patch.object(warm_browser, '_standby', standby), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            result = await warm_browser.release(b, t, poisoned=True)
+            self.assertTrue(result)
+            await self._drain()
+
+        close_browser.assert_awaited_once_with(browser)
+        self.assertIsNone(standby.browser)
+        self.assertTrue(standby.refill.is_set())
+
+
 class RunningGateTest(unittest.TestCase):
     def setUp(self):
         self.standby = warm_browser.Standby()

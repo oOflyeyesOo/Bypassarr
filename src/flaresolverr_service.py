@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from datetime import timedelta
@@ -1205,7 +1206,10 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         if browser is not None and not req.session:
             try:
                 with lifecycle.cleanup():
-                    if not utils.run_async(warm_browser.release(browser, tab)):
+                    # Any exception escaping the solve leaves the pooled Chrome
+                    # in an unknown state: discard it instead of recycling it.
+                    poisoned = sys.exc_info()[0] is not None
+                    if not utils.run_async(warm_browser.release(browser, tab, poisoned)):
                         utils.run_async(utils.close_browser(browser))
             except Exception:
                 logging.debug('A used browser instance could not be closed')
@@ -1266,7 +1270,7 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
             })()""")
             rect = json.loads(raw) if raw else None
             if not rect:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
         if rect:
             # The checkbox sits at the left edge, vertically centered.
             x = float(rect['x']) + 30 + random.uniform(-2, 2)
@@ -1405,7 +1409,7 @@ async def _submit_turnstile_owner_form_async(tab, deadline_mono=None, max_wait: 
         if deadline_mono is not None and time.monotonic() >= deadline_mono:
             return 'budget'
         try:
-            state = await tab.evaluate("""(() => {
+            state = await tab.evaluate(r"""(() => {
                 const el = document.querySelector("input[name='cf-turnstile-response']");
                 if (!el) return JSON.stringify({present: false, attached: false, value: ''});
                 return JSON.stringify({present: true, attached: !!el.isConnected, value: el.value || ''});
@@ -1842,11 +1846,20 @@ async def _guard_browser_requests(tab):
     tab._blocked_document = False
 
 
+_CHALLENGE_HTML_MARKERS = (
+    'just a moment', 'cf-challenge', 'challenge-platform', 'challenges.cloudflare.com',
+    'ddos-guard', 'cf-browser-verification', 'turnstile', 'attention required',
+    'checking your browser', 'cf-error-details', '_cf_chl_opt',
+)
+
+
 async def _wait_page_ready(tab, deadline, max_wait=2.0):
     """Short bounded wait for initial page load before challenge checks.
 
-    Waits for document.readyState == 'complete' (or returns early on detach/
-    errors). Capped at max_wait and always by the solve deadline. Never hangs.
+    Polls document.title and a stripped HTML scan (comments/template/noscript/
+    style removed) in one evaluate to cut CDP round-trips. Ends on complete, or
+    when page length is stable for 2 rounds at 0.1s. Capped by max_wait and the
+    remaining solve deadline. Never hangs; detach/eval errors are swallowed.
     """
     try:
         limit = min(max_wait, max(0.0, float(deadline) - time.monotonic()))
@@ -1855,13 +1868,51 @@ async def _wait_page_ready(tab, deadline, max_wait=2.0):
     if limit <= 0:
         return
     end = time.monotonic() + limit
-    while time.monotonic() < end:
+    stable_rounds = 0
+    last_len = None
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
         try:
-            state = await tab.evaluate("document.readyState")
-            if str(state).lower() == 'complete':
-                return
+            state = await tab.evaluate(r"""(() => {
+                const rs = String(document.readyState || '');
+                const title = String(document.title || '');
+                const raw = document.documentElement ? String(document.documentElement.outerHTML || '') : '';
+                const strip = (html) => html
+                    .replace(/<!--[\s\S]*?-->/g, ' ')
+                    .replace(/<(script|style|noscript|template)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+                    .replace(/<(script|style|noscript|template)\b[^>]*\/>/gi, ' ');
+                const s = strip(raw).toLowerCase();
+                const markers = ['just a moment','cf-challenge','challenge-platform','challenges.cloudflare.com','ddos-guard','cf-browser-verification','turnstile','attention required','checking your browser','cf-error-details','_cf_chl_opt'];
+                const titleLow = title.toLowerCase();
+                const hasMarker = markers.some(m => s.includes(m) || titleLow.includes(m));
+                return JSON.stringify({rs, title, len: raw.length, hasMarker});
+            })()""")
         except Exception:
             return
+        # Back-compat: fake/legacy tabs may return a plain readyState string.
+        if isinstance(state, str) and not state.lstrip().startswith('{'):
+            if state.lower() == 'complete':
+                return
+            stable_rounds = 0
+            last_len = None
+        else:
+            try:
+                info = json.loads(state) if isinstance(state, str) else (state or {})
+            except Exception:
+                info = {}
+            rs = str((info or {}).get('rs') or '').lower()
+            if rs == 'complete':
+                return
+            cur_len = (info or {}).get('len')
+            if isinstance(cur_len, (int, float)) and cur_len == last_len:
+                stable_rounds += 1
+                if stable_rounds >= 2:
+                    return
+            else:
+                stable_rounds = 0
+                last_len = cur_len if isinstance(cur_len, (int, float)) else last_len
         remaining = end - time.monotonic()
         if remaining <= 0:
             return
@@ -1987,6 +2038,8 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         # Snapshot any pre-existing clearance: only a cookie minted during
         # this solve may serve as the clearance exit signal below.
         clearance_at_start = await _has_cf_clearance(browser, req.url)
+        clearance_persist_since = None
+        stale_clearance_reload_done = False
         await _wait_page_ready(tab, deadline)
         while True:
             attempt += 1
@@ -2022,6 +2075,33 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                     and await _has_cf_clearance(browser, req.url):
                 logging.info("cf_clearance cookie present; challenge cleared")
                 break
+            # Stale-clearance recovery: if clearance is present but the
+            # challenge page persists ~5s, reload the tab ONCE within the
+            # existing deadline (never extend it) and continue.
+            if not title_is_challenge:
+                clearance_persist_since = None
+            else:
+                try:
+                    has_clearance = await _has_cf_clearance(browser, req.url)
+                except Exception:
+                    has_clearance = False
+                if has_clearance:
+                    if clearance_persist_since is None:
+                        clearance_persist_since = time.monotonic()
+                    elif (not stale_clearance_reload_done
+                          and time.monotonic() - clearance_persist_since >= 5.0
+                          and time.time() < deadline):
+                        stale_clearance_reload_done = True
+                        clearance_persist_since = None
+                        logging.debug("cf_clearance present but challenge persists; reloading once")
+                        try:
+                            await _navigate(tab, req.url)
+                            await _wait_page_ready(tab, deadline, max_wait=2.0)
+                        except Exception:
+                            pass
+                        continue
+                else:
+                    clearance_persist_since = None
 
             # Timed out without clearing -> raise a specific, tagged reason
             if time.time() >= deadline:
@@ -2059,6 +2139,18 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 try:
                     selectors_gone = await _challenge_selectors_absent(tab)
                     if selectors_gone and await _challenge_scripts_gone(tab):
+                        # Clearance grace: selectors/scripts gone but cf_clearance
+                        # may not be minted yet. Wait up to 5s (capped by remaining
+                        # budget) for it before declaring solved.
+                        grace_end = min(time.monotonic() + 5.0,
+                                        time.monotonic() + max(0.0, deadline - time.time()))
+                        while not (not clearance_at_start and await _has_cf_clearance(browser, req.url)):
+                            if time.monotonic() >= grace_end or time.time() >= deadline:
+                                break
+                            try:
+                                await asyncio.sleep(min(0.1, grace_end - time.monotonic()))
+                            except Exception:
+                                break
                         break
                 except Exception as e:
                     if not _is_target_detached_error(e):
