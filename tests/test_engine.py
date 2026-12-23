@@ -1,6 +1,10 @@
 import unittest
 from types import SimpleNamespace
 
+from nodriver.cdp import fetch as cdp_fetch
+from nodriver.cdp import network as cdp_network
+from nodriver.cdp import page as cdp_page
+
 from engine import EngineTab
 
 
@@ -26,14 +30,17 @@ class FakePage:
         self.context = FakeContext()
         self.main_frame = object()
         self.calls = []
+        self.events = []
         self.listeners = {}
         self.route_handlers = []
         self.screenshot_bytes = b'shot'
 
     def on(self, event, callback):
+        self.events.append(('on', event, callback))
         self.listeners.setdefault(event, []).append(callback)
 
     def remove_listener(self, event, callback):
+        self.events.append(('remove', event, callback))
         self.listeners[event].remove(callback)
 
     async def route(self, pattern, handler):
@@ -63,6 +70,20 @@ class FakePage:
         self.calls.append(('close',))
 
 
+class FakeFrame:
+    def __init__(self, url='', parent_frame=None):
+        self.url = url
+        self.parent_frame = parent_frame
+
+
+class FakeResponse:
+    def __init__(self, url, status=200, resource_type='document', frame=None):
+        self.url = url
+        self.status = status
+        self.request = SimpleNamespace(resource_type=resource_type)
+        self.frame = frame
+
+
 class EngineTabPageOpsTests(unittest.IsolatedAsyncioTestCase):
     async def test_get_navigates_and_returns_tab(self):
         page = FakePage()
@@ -82,3 +103,78 @@ class EngineTabPageOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await tab.get_content(), '<html>content</html>')
         await tab.close()
         self.assertIn(('close',), page.calls)
+
+
+class EngineTabHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_frame_navigated_reports_main_frame(self):
+        page = FakePage()
+        tab = EngineTab(SimpleNamespace(contexts=[]), page)
+        events = []
+        tab.add_handler(cdp_page.FrameNavigated, events.append)
+        page.listeners['framenavigated'][0](FakeFrame(url='https://site.test/'))
+        self.assertIsNone(events[-1].frame.parent_id)
+        self.assertEqual(events[-1].frame.url, 'https://site.test/')
+
+    async def test_frame_navigated_reports_child_frame(self):
+        page = FakePage()
+        tab = EngineTab(SimpleNamespace(contexts=[]), page)
+        events = []
+        tab.add_handler(cdp_page.FrameNavigated, events.append)
+        page.listeners['framenavigated'][0](
+            FakeFrame(url='https://cdn.test/x.js', parent_frame=object()))
+        self.assertEqual(events[-1].frame.parent_id, 'sub')
+
+    async def test_dom_content_event_fires_callback(self):
+        page = FakePage()
+        tab = EngineTab(SimpleNamespace(contexts=[]), page)
+        events = []
+        tab.add_handler(cdp_page.DomContentEventFired, events.append)
+        page.listeners['domcontentloaded'][0]()
+        self.assertEqual(len(events), 1)
+
+    async def test_response_received_maps_main_document(self):
+        page = FakePage()
+        tab = EngineTab(SimpleNamespace(contexts=[]), page)
+        events = []
+        tab.add_handler(cdp_network.ResponseReceived, events.append)
+        page.listeners['response'][0](
+            FakeResponse('https://site.test/', frame=page.main_frame))
+        event = events[-1]
+        self.assertEqual(event.frame_id, 'main')
+        self.assertIs(event.type_, cdp_network.ResourceType.DOCUMENT)
+        self.assertEqual(event.response.url, 'https://site.test/')
+        self.assertEqual(event.response.status, 200)
+
+    async def test_response_received_maps_subresource(self):
+        page = FakePage()
+        tab = EngineTab(SimpleNamespace(contexts=[]), page)
+        events = []
+        tab.add_handler(cdp_network.ResponseReceived, events.append)
+        page.listeners['response'][0](
+            FakeResponse('https://cdn.test/x.png', resource_type='image', frame=object()))
+        event = events[-1]
+        self.assertEqual(event.frame_id, 'sub')
+        self.assertIs(event.type_, cdp_network.ResourceType.OTHER)
+
+    async def test_request_paused_stores_and_clears_guard(self):
+        page = FakePage()
+        tab = EngineTab(SimpleNamespace(contexts=[]), page)
+
+        def guard(event):
+            pass
+
+        tab.add_handler(cdp_fetch.RequestPaused, guard)
+        self.assertIs(tab._request_guard, guard)
+        tab.remove_handler(cdp_fetch.RequestPaused, guard)
+        self.assertIsNone(tab._request_guard)
+
+    async def test_remove_handler_removes_listener(self):
+        page = FakePage()
+        tab = EngineTab(SimpleNamespace(contexts=[]), page)
+
+        def callback(event):
+            pass
+
+        tab.add_handler(cdp_page.FrameNavigated, callback)
+        tab.remove_handler(cdp_page.FrameNavigated, callback)
+        self.assertEqual(page.listeners['framenavigated'], [])
