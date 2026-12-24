@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 
 import lifecycle
 import utils
@@ -15,6 +16,34 @@ _preparing = set()
 
 # How long a request waits for an already-running standby launch.
 STANDBY_WAIT_SECONDS = 1.0
+
+
+def _pool_recycle_value(name, cast):
+    # Mirrors sessions._session_max_memory_mb(): a non-numeric value never
+    # aborts startup, it warns and disables that limit. 0 disables it.
+    raw = os.environ.get(name)
+    if raw is None or raw == '':
+        return 0
+    try:
+        return max(0, cast(raw))
+    except ValueError:
+        logging.warning('Invalid %s=%r; warm-pool recycling disabled', name, raw)
+        return 0
+
+
+def _pool_recycle_uses():
+    """Max pool handouts per browser process; 0 (default) never recycles."""
+    return _pool_recycle_value('WARM_POOL_RECYCLE_USES', int)
+
+
+def _pool_recycle_seconds():
+    """Max browser-process age (seconds) before recycling; 0 = off."""
+    return _pool_recycle_value('WARM_POOL_RECYCLE_SECONDS', float)
+
+
+def _pool_idle_timeout():
+    """Max seconds a ready standby may sit idle before recycling; 0 = off."""
+    return _pool_recycle_value('WARM_POOL_IDLE_TIMEOUT', float)
 
 
 def _discard(browser):
@@ -39,6 +68,43 @@ class Standby:
         self.ready_event = None
         self.launching = False
         self.handoff = {}
+        self.browser_created_at = None
+        self.browser_uses = 0
+        self.ready_since = None
+        self._stats_browser = None
+
+    def _track_browser(self, browser):
+        if self._stats_browser is not browser:
+            self._stats_browser = browser
+            self.browser_created_at = time.monotonic()
+            self.browser_uses = 0
+            self.ready_since = None
+
+    def _record_ready(self, browser):
+        self._track_browser(browser)
+        self.ready_since = time.monotonic()
+
+    def _should_recycle(self, browser, idle=False):
+        uses = _pool_recycle_uses()
+        seconds = _pool_recycle_seconds()
+        timeout = _pool_idle_timeout() if idle else 0
+        if not (uses or seconds or timeout) or self.browser is not browser:
+            return False
+        self._track_browser(browser)
+        if uses and self.browser_uses >= uses:
+            return True
+        now = time.monotonic()
+        if seconds and self.browser_created_at is not None \
+                and now - self.browser_created_at >= seconds:
+            return True
+        if timeout:
+            # A ready entry with no idle stamp was just observed; start its
+            # idle clock now instead of retiring an entry of unknown age.
+            if self.ready_since is None:
+                self.ready_since = now
+            elif now - self.ready_since >= timeout:
+                return True
+        return False
 
     async def start(self):
         if self.worker is None:
@@ -61,6 +127,7 @@ class Standby:
                     self.browser = browser
                 tab = await self._new_context_tab()
                 self.ready = (self.browser, tab)
+                self._record_ready(self.browser)
                 logging.debug('Standby browser ready')
             except Exception as exc:
                 logging.warning('Standby launch failed (%s)', type(exc).__name__)
@@ -94,6 +161,10 @@ class Standby:
         self.browser = None
         self.busy = False
         self.handoff.clear()
+        self._stats_browser = None
+        self.browser_created_at = None
+        self.browser_uses = 0
+        self.ready_since = None
         for tab in (prepared, ready[1] if ready is not None else None):
             if tab is not None:
                 with contextlib.suppress(Exception):
@@ -147,6 +218,14 @@ class Standby:
         task.add_done_callback(_preparing.discard)
 
     async def take(self):
+        if self.ready is not None and not self.busy \
+                and self._should_recycle(self.ready[0], idle=True):
+            logging.debug('Recycling expired standby browser')
+            browser = self.ready[0]
+            self._drop_pool_handoff(browser)
+            await utils.close_browser(browser)
+            lifecycle.mark('browser_start')
+            return await utils.get_browser()
         pair = self._take_ready()
         if pair is None and (self.launching or self.busy) and self.ready_event is not None:
             # A standby launch/recycle is already in flight: wait for it briefly
@@ -163,6 +242,9 @@ class Standby:
         browser, tab = pair
         self.handoff[id(browser)] = {'tab': tab}
         self.busy = True
+        self._track_browser(browser)
+        self.browser_uses += 1
+        self.ready_since = None
         if self.ready_event is not None:
             self.ready_event.clear()
         self._start_prepare(browser)
@@ -210,6 +292,7 @@ class Standby:
                     await fresh.close()
                 return
             self.ready = (browser, fresh)
+            self._record_ready(browser)
             logging.debug('Standby browser ready')
             if self.ready_event is not None:
                 self.ready_event.set()
@@ -226,6 +309,8 @@ class Standby:
                         self.ready_event.set()
 
     async def _finish_release(self, browser, tab, poisoned=False):
+        if not poisoned and self._should_recycle(browser):
+            poisoned = True
         prepared = self.prepared
         self.prepared = None
         try:
@@ -248,6 +333,7 @@ class Standby:
                 return
             if self.browser is browser and not browser.stopped and prepared is not None:
                 self.ready = (browser, prepared)
+                self._record_ready(browser)
                 self.busy = False
                 logging.debug('Standby browser ready')
                 if self.ready_event is not None:

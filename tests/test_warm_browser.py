@@ -621,6 +621,256 @@ class PoisonedReleaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(standby.refill.is_set())
 
 
+class PoolRecycleConfigTest(unittest.TestCase):
+    def test_recycle_limits_default_off(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ('WARM_POOL_RECYCLE_USES', 'WARM_POOL_RECYCLE_SECONDS',
+                        'WARM_POOL_IDLE_TIMEOUT'):
+                os.environ.pop(key, None)
+            self.assertEqual(warm_browser._pool_recycle_uses(), 0)
+            self.assertEqual(warm_browser._pool_recycle_seconds(), 0)
+            self.assertEqual(warm_browser._pool_idle_timeout(), 0)
+
+    def test_recycle_limits_parse_and_clamp(self):
+        env = {'WARM_POOL_RECYCLE_USES': '3',
+               'WARM_POOL_RECYCLE_SECONDS': '120.5',
+               'WARM_POOL_IDLE_TIMEOUT': '-5'}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(warm_browser._pool_recycle_uses(), 3)
+            self.assertEqual(warm_browser._pool_recycle_seconds(), 120.5)
+            self.assertEqual(warm_browser._pool_idle_timeout(), 0)
+
+    def test_recycle_limits_invalid_values_are_off(self):
+        env = {'WARM_POOL_RECYCLE_USES': 'banana',
+               'WARM_POOL_RECYCLE_SECONDS': 'banana',
+               'WARM_POOL_IDLE_TIMEOUT': ''}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(warm_browser._pool_recycle_uses(), 0)
+            self.assertEqual(warm_browser._pool_recycle_seconds(), 0)
+            self.assertEqual(warm_browser._pool_idle_timeout(), 0)
+
+
+class PoolRecycleUsesTest(unittest.IsolatedAsyncioTestCase):
+    async def _drain(self):
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    def _standby_with(self, browser):
+        standby = warm_browser.Standby()
+        standby.browser = browser
+        standby.ready = (browser, _tab())
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        standby.worker = object()
+        return standby
+
+    async def test_uses_limit_retires_browser_on_release(self):
+        browser = _browser()
+        standby = self._standby_with(browser)
+        close_browser = mock.AsyncMock()
+        with mock.patch.dict(os.environ, {'WARM_POOL_RECYCLE_USES': '1'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            self.assertEqual(standby.browser_uses, 1)
+            await self._drain()  # let prepare() finish during the "solve"
+            prepared = standby.prepared
+            self.assertIsNotNone(prepared)
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+        close_browser.assert_awaited_once_with(browser)
+        prepared.close.assert_awaited_once()
+        t.close.assert_awaited_once()
+        self.assertIsNone(standby.browser)
+        self.assertIsNone(standby.ready)
+        self.assertIsNone(standby.prepared)
+        self.assertFalse(standby.busy)
+        self.assertTrue(standby.refill.is_set())
+
+    async def test_uses_below_limit_keeps_browser_then_retires_at_limit(self):
+        browser = _browser()
+        standby = self._standby_with(browser)
+        close_browser = mock.AsyncMock()
+        with mock.patch.dict(os.environ, {'WARM_POOL_RECYCLE_USES': '2'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+            close_browser.assert_not_awaited()
+            self.assertIs(standby.browser, browser)
+            self.assertIsNotNone(standby.ready)
+
+            b, t = await standby.take()
+            self.assertIs(b, browser)
+            self.assertEqual(standby.browser_uses, 2)
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+        close_browser.assert_awaited_once_with(browser)
+        self.assertIsNone(standby.browser)
+        self.assertIsNone(standby.ready)
+        self.assertTrue(standby.refill.is_set())
+
+    async def test_take_retires_entry_already_at_uses_limit(self):
+        browser = _browser()
+        standby = self._standby_with(browser)
+        close_browser = mock.AsyncMock()
+        direct = (_browser(), _tab())
+        get_browser = mock.AsyncMock(return_value=direct)
+        with mock.patch.dict(os.environ, {'WARM_POOL_RECYCLE_USES': '10'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.utils, 'get_browser', get_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+            self.assertIs(standby.browser, browser)
+            self.assertIsNotNone(standby.ready)
+        with mock.patch.dict(os.environ, {'WARM_POOL_RECYCLE_USES': '1'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.utils, 'get_browser', get_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            result = await standby.take()
+            await self._drain()
+        self.assertEqual(result, direct)
+        close_browser.assert_awaited_once_with(browser)
+        self.assertIsNone(standby.browser)
+        self.assertIsNone(standby.ready)
+        self.assertTrue(standby.refill.is_set())
+
+
+class PoolRecycleAgeIdleTest(unittest.IsolatedAsyncioTestCase):
+    async def _drain(self):
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    def _standby_with(self, browser):
+        standby = warm_browser.Standby()
+        standby.browser = browser
+        standby.ready = (browser, _tab())
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        standby.worker = object()
+        return standby
+
+    async def test_age_limit_retires_browser_on_release(self):
+        browser = _browser()
+        standby = self._standby_with(browser)
+        close_browser = mock.AsyncMock()
+        with mock.patch.dict(os.environ, {'WARM_POOL_RECYCLE_SECONDS': '100'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            standby.browser_created_at -= 200  # process aged during the solve
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+        close_browser.assert_awaited_once_with(browser)
+        self.assertIsNone(standby.browser)
+        self.assertIsNone(standby.ready)
+        self.assertTrue(standby.refill.is_set())
+
+    async def test_age_below_limit_keeps_browser_on_release(self):
+        browser = _browser()
+        standby = self._standby_with(browser)
+        close_browser = mock.AsyncMock()
+        with mock.patch.dict(os.environ, {'WARM_POOL_RECYCLE_SECONDS': '100'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            standby.browser_created_at -= 10
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+        close_browser.assert_not_awaited()
+        self.assertIs(standby.browser, browser)
+        self.assertIsNotNone(standby.ready)
+        self.assertIs(standby.ready[0], browser)
+
+    async def test_age_limit_retires_ready_entry_on_take(self):
+        browser = _browser()
+        standby = self._standby_with(browser)
+        close_browser = mock.AsyncMock()
+        direct = (_browser(), _tab())
+        get_browser = mock.AsyncMock(return_value=direct)
+        with mock.patch.dict(os.environ, {'WARM_POOL_RECYCLE_SECONDS': '100'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.utils, 'get_browser', get_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+            self.assertIs(standby.ready[0], browser)
+            standby.browser_created_at -= 200  # ready entry sat past its age limit
+            result = await standby.take()
+            await self._drain()
+        self.assertEqual(result, direct)
+        close_browser.assert_awaited_once_with(browser)
+        self.assertIsNone(standby.browser)
+        self.assertIsNone(standby.ready)
+        self.assertTrue(standby.refill.is_set())
+
+    async def test_idle_timeout_retires_ready_entry_on_take(self):
+        browser = _browser()
+        standby = self._standby_with(browser)
+        close_browser = mock.AsyncMock()
+        direct = (_browser(), _tab())
+        get_browser = mock.AsyncMock(return_value=direct)
+        with mock.patch.dict(os.environ, {'WARM_POOL_IDLE_TIMEOUT': '100'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.utils, 'get_browser', get_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+            self.assertIs(standby.ready[0], browser)
+            self.assertIsNotNone(standby.ready_since)
+            standby.ready_since -= 200  # standby sat idle past the timeout
+            result = await standby.take()
+            await self._drain()
+        self.assertEqual(result, direct)
+        close_browser.assert_awaited_once_with(browser)
+        self.assertIsNone(standby.browser)
+        self.assertIsNone(standby.ready)
+        self.assertTrue(standby.refill.is_set())
+
+    async def test_idle_below_timeout_hands_out_normally(self):
+        browser = _browser()
+        standby = self._standby_with(browser)
+        close_browser = mock.AsyncMock()
+        get_browser = mock.AsyncMock(return_value=(_browser(), _tab()))
+        with mock.patch.dict(os.environ, {'WARM_POOL_IDLE_TIMEOUT': '100'}), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+             mock.patch.object(warm_browser.utils, 'get_browser', get_browser), \
+             mock.patch.object(warm_browser.lifecycle, 'mark'):
+            b, t = await standby.take()
+            self.assertTrue(await standby.release(b, t))
+            await self._drain()
+            standby.ready_since -= 10
+            b2, t2 = await standby.take()
+        self.assertIs(b2, browser)
+        self.assertEqual(standby.browser_uses, 2)
+        get_browser.assert_not_awaited()
+        close_browser.assert_not_awaited()
+
+    async def test_fill_publishes_ready_with_age_and_idle_stamps(self):
+        standby = warm_browser.Standby()
+        browser = _browser()
+        get_browser = mock.AsyncMock(return_value=(browser, _tab()))
+        with mock.patch.object(warm_browser.utils, 'get_browser', get_browser):
+            standby.refill = asyncio.Event()
+            standby.refill.set()
+            worker = asyncio.create_task(standby._fill())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            self.assertIsNotNone(standby.ready)
+            self.assertIsNotNone(standby.browser_created_at)
+            self.assertIsNotNone(standby.ready_since)
+            self.assertGreaterEqual(standby.ready_since, standby.browser_created_at)
+            self.assertEqual(standby.browser_uses, 0)
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+
+
 class RunningGateTest(unittest.TestCase):
     def setUp(self):
         self.standby = warm_browser.Standby()
