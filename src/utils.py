@@ -6,6 +6,7 @@ import re
 import threading
 from pathlib import Path
 from time import perf_counter
+from urllib.parse import urlparse
 
 import log_redact
 import lifecycle
@@ -149,6 +150,88 @@ def _pinned_fingerprint() -> dict:
     return fingerprint
 
 
+_EXIT_GEO_CACHE = {}
+_EXIT_GEO_CACHE_MAX = 128
+_LOCAL_PROXY_HOSTS = {'localhost', '127.0.0.1', '::1'}
+
+
+def _geoip_enabled() -> bool:
+    """Whether proxied launches resolve the exit's timezone/locale (default on)."""
+    return os.environ.get('GEOIP', 'true').lower() not in ('false', '0', 'no', 'off')
+
+
+def _is_local_proxy(proxy: dict) -> bool:
+    host = (urlparse(proxy.get('url') or '').hostname or '').lower()
+    return host in _LOCAL_PROXY_HOSTS or host.endswith('.localhost')
+
+
+def _proxy_egress_key(proxy: dict) -> tuple:
+    """Cache key for one egress: proxy endpoint plus its credentials.
+
+    Credentials are part of the key (never logged) because rotating proxies
+    commonly encode the exit country/session in the username.
+    """
+    return (proxy.get('url') or '', proxy.get('username') or '',
+            proxy.get('password') or '')
+
+
+def _resolve_exit_geo(proxy: dict):
+    """Blocking exit lookup through the proxy; None (fail-open) on any error.
+
+    Uses camoucore's own primitives: public_ip() sends the probe through the
+    proxy, get_geolocation() maps the exit IP via the local mmdb. Runs in a
+    thread (see get_browser); never log the proxy: request errors can embed it.
+    """
+    try:
+        from camoucore.geolocation import ALLOW_GEOIP, get_geolocation
+        from camoucore.ip import Proxy, public_ip
+        if not ALLOW_GEOIP:
+            return None
+        ip = public_ip(Proxy(**_playwright_proxy(proxy)).as_string())
+        geo = get_geolocation(ip)
+        locale = geo.locale
+        locale_str = '-'.join(part for part in (
+            getattr(locale, 'language', None),
+            getattr(locale, 'script', None),
+            getattr(locale, 'region', None)) if part)
+        return {'ip': ip, 'timezone': geo.timezone, 'locale': locale_str,
+                'latitude': geo.latitude, 'longitude': geo.longitude}
+    except Exception as exc:
+        logging.warning('Exit geoip lookup failed (%s); launching with the pinned identity',
+                        type(exc).__name__)
+        return None
+
+
+def _pinned_exit_geo(proxy: dict):
+    """Resolve once per egress and pin it for this process; failures retry."""
+    key = _proxy_egress_key(proxy)
+    cached = _EXIT_GEO_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    geo = _resolve_exit_geo(proxy)
+    if geo is None:
+        return None
+    if len(_EXIT_GEO_CACHE) >= _EXIT_GEO_CACHE_MAX:
+        _EXIT_GEO_CACHE.pop(next(iter(_EXIT_GEO_CACHE)))
+    _EXIT_GEO_CACHE[key] = dict(geo)
+    return dict(geo)
+
+
+def _geo_launch_options(geo, language) -> dict:
+    """Pure mapping of a pre-resolved exit geo to camoucat launch options.
+
+    Passing the pinned exit IP pins timezone/geolocation/WebRTC (the mmdb
+    lookup for a fixed IP is deterministic); an explicit locale (LANG) still
+    wins over the geo locale, which otherwise replaces camoucat's per-launch
+    random locale draw for the exit country. geo=None fail-opens: geoip=False
+    stops camoucat's own auto-lookup, which would fail the launch outright.
+    """
+    options = {'geoip': (geo or {}).get('ip') or False}
+    if geo and language is None and geo.get('locale'):
+        options['locale'] = geo['locale']
+    return options
+
+
 async def get_browser(proxy: dict = None):
     """Launch a browser with the active engine and return (browser, tab)."""
     started = perf_counter()
@@ -184,6 +267,16 @@ async def get_browser(proxy: dict = None):
     if proxy and 'url' in proxy:
         logging.debug("Using proxy: %s", log_redact.redact_proxy_url(proxy['url']))
         launch_options['proxy'] = _playwright_proxy(proxy)
+        if not _geoip_enabled():
+            launch_options.update(_geo_launch_options(None, language))
+        elif _is_local_proxy(proxy):
+            # The probe cannot see past a local test harness; disable
+            # camoucat's own auto-lookup rather than send traffic through it.
+            launch_options.update(_geo_launch_options(None, language))
+        else:
+            # Blocking probe (network + mmdb): keep it off the event loop.
+            exit_geo = await asyncio.to_thread(_pinned_exit_geo, proxy)
+            launch_options.update(_geo_launch_options(exit_geo, language))
 
     browser = EngineBrowser(
         headless=get_config_headless(),
