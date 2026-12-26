@@ -1442,11 +1442,11 @@ def warm_http_probe() -> None:
         return
 
     def _preload():
+        time.sleep(1.0)
         try:
             import curl_cffi.requests  # noqa: F401
         except ImportError:
             pass
-        time.sleep(1.0)
 
     threading.Thread(target=_preload, name='probe-warmup', daemon=True).start()
 
