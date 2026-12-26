@@ -162,6 +162,7 @@ class TakeTest(unittest.IsolatedAsyncioTestCase):
         self.standby.refill = asyncio.Event()
         self.standby.ready_event = asyncio.Event()
         result = await self.standby.take()
+        await self._drain()
         self.close_browser.assert_awaited_once_with(browser)
         self.assertEqual(result, self.get_browser.return_value)
         self.assertIsNone(self.standby.browser)
@@ -176,6 +177,7 @@ class TakeTest(unittest.IsolatedAsyncioTestCase):
         self.standby.refill = asyncio.Event()
         self.standby.ready_event = asyncio.Event()
         await self.standby.take()
+        await self._drain()
         self.close_browser.assert_awaited_once_with(browser)
         self.assertIsNone(self.standby.browser)
 
@@ -187,6 +189,7 @@ class TakeTest(unittest.IsolatedAsyncioTestCase):
         self.standby.refill = asyncio.Event()
         self.standby.ready_event = asyncio.Event()
         await self.standby.take()
+        await self._drain()
         self.close_browser.assert_awaited_once_with(browser)
         self.get_browser.assert_awaited_once()
 
@@ -200,30 +203,31 @@ class TakeTest(unittest.IsolatedAsyncioTestCase):
         self.standby.ready_event = asyncio.Event()
         self.standby.worker = object()
 
-        b1, t1 = await self.standby.take()
-        # let prepare() finish during the "solve"
-        await self._drain()
-        prepared = self.standby.prepared
-        self.assertIsNotNone(prepared)
-        create_count = browser.create_context.await_count
-        self.assertEqual(create_count, 1)  # only prepare()
+        with mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0):
+            b1, t1 = await self.standby.take()
+            # let prepare() finish during the "solve"
+            await self._drain()
+            prepared = self.standby.prepared
+            self.assertIsNotNone(prepared)
+            create_count = browser.create_context.await_count
+            self.assertEqual(create_count, 1)  # only prepare()
 
-        result = await self.standby.release(b1, t1)
-        self.assertTrue(result)
-        await self._drain()
+            result = await self.standby.release(b1, t1)
+            self.assertTrue(result)
+            await self._drain()
 
-        # release used prepared - no extra create_context
-        self.assertEqual(browser.create_context.await_count, create_count)
-        self.assertEqual(self.standby.ready, (browser, prepared))
-        self.assertFalse(self.standby.busy)
+            # release used prepared - no extra create_context
+            self.assertEqual(browser.create_context.await_count, create_count)
+            self.assertEqual(self.standby.ready, (browser, prepared))
+            self.assertFalse(self.standby.busy)
 
-        # next request gets it immediately, no create_context on request path
-        b2, t2 = await self.standby.take()
-        self.assertIs(b2, browser)
-        self.assertIs(t2, prepared)
-        self.assertEqual(browser.create_context.await_count, create_count)
-        await self._drain()
-        self.assertEqual(browser.create_context.await_count, create_count + 1)
+            # next request gets it immediately, no create_context on request path
+            b2, t2 = await self.standby.take()
+            self.assertIs(b2, browser)
+            self.assertIs(t2, prepared)
+            self.assertEqual(browser.create_context.await_count, create_count)
+            await self._drain()
+            self.assertEqual(browser.create_context.await_count, create_count + 1)
 
     async def test_busy_gating_blocks_concurrent_take(self):
         browser = _browser()
@@ -347,13 +351,18 @@ class TakeTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.standby.refill.is_set())
 
     async def test_acquire_bypasses_standby_with_proxy(self):
+        # A non-global proxy never draws the global standby: the first
+        # request launches fresh (once) and seeds a proxy-keyed standby.
         proxy = {'url': 'http://proxy:8080'}
         self.standby.browser = _browser()
         self.standby.ready = (self.standby.browser, _tab())
         self.standby.worker = object()
-        await warm_browser.acquire(proxy)
-        self.get_browser.assert_awaited_once_with(proxy)
-        self.assertIsNotNone(self.standby.ready)
+        try:
+            await warm_browser.acquire(proxy)
+            self.get_browser.assert_awaited_once_with(proxy)
+            self.assertIsNotNone(self.standby.ready)
+        finally:
+            await warm_browser._stop_proxy_standbys()
 
     async def test_acquire_uses_standby_when_running(self):
         browser = _browser()
@@ -365,6 +374,57 @@ class TakeTest(unittest.IsolatedAsyncioTestCase):
         self.standby.worker = object()
         result = await warm_browser.acquire(None)
         self.assertIs(result[0], browser)
+
+    async def test_acquire_reuses_keyed_standby_for_same_proxy(self):
+        pool_patch = mock.patch.object(warm_browser, '_pool', None)
+        pool_patch.start()
+        self.addCleanup(pool_patch.stop)
+        proxy_patch = mock.patch.object(warm_browser, '_global_proxy', None)
+        proxy_patch.start()
+        self.addCleanup(proxy_patch.stop)
+        self.standby.worker = object()
+        proxy = {'url': 'http://proxy-keyed:8080'}
+        try:
+            first_browser, first_tab = await warm_browser.acquire(proxy)
+            self.get_browser.assert_awaited_once_with(proxy)
+            self.assertTrue(await warm_browser.release(first_browser, first_tab))
+            await self._drain()
+            second_browser, second_tab = await warm_browser.acquire(proxy)
+            self.get_browser.assert_awaited_once_with(proxy)
+            self.assertIs(second_browser, first_browser)
+            self.assertIsNot(second_tab, first_tab)
+        finally:
+            await warm_browser._stop_proxy_standbys()
+
+    async def test_proxy_standby_cap_evicts_lru(self):
+        pool_patch = mock.patch.object(warm_browser, '_pool', None)
+        pool_patch.start()
+        self.addCleanup(pool_patch.stop)
+        proxy_patch = mock.patch.object(warm_browser, '_global_proxy', None)
+        proxy_patch.start()
+        self.addCleanup(proxy_patch.stop)
+        self.standby.worker = object()
+
+        async def launch(proxy=None):
+            return _browser(), _tab()
+
+        self.get_browser.side_effect = launch
+        try:
+            acquired = []
+            for index in range(5):
+                proxy = {'url': 'http://proxy-%d:8080' % index}
+                browser, tab = await warm_browser.acquire(proxy)
+                acquired.append(browser)
+                self.assertTrue(await warm_browser.release(browser, tab))
+                await self._drain()
+            self.assertEqual(len(warm_browser._proxy_standbys), 4)
+            self.assertNotIn(
+                warm_browser._proxy_key({'url': 'http://proxy-0:8080'}),
+                warm_browser._proxy_standbys)
+            self.close_browser.assert_any_await(acquired[0])
+        finally:
+            await warm_browser._stop_proxy_standbys()
+
 
 
 class FillTest(unittest.IsolatedAsyncioTestCase):
@@ -389,7 +449,8 @@ class FillTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.standby.ready)
         browser, tab = self.standby.ready
         self.assertIs(browser, self.browser)
-        self.browser.create_context.assert_awaited_once_with(url='about:blank')
+        self.assertIs(tab, self.tab)
+        self.browser.create_context.assert_not_awaited()
         self.assertFalse(self.standby.refill.is_set())
         worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -464,7 +525,8 @@ class ReleaseFailureTest(unittest.IsolatedAsyncioTestCase):
         standby.ready_event = asyncio.Event()
         standby.worker = object()
         close_browser = mock.AsyncMock()
-        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+        with mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
              mock.patch.object(warm_browser.lifecycle, 'mark'):
             b, t = await standby.take()
             browser.create_context = mock.AsyncMock(side_effect=RuntimeError('ctx boom'))
@@ -493,7 +555,8 @@ class PoisonedReleaseTest(unittest.IsolatedAsyncioTestCase):
         standby.ready_event = asyncio.Event()
         standby.worker = object()
         close_browser = mock.AsyncMock()
-        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+        with mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
              mock.patch.object(warm_browser.lifecycle, 'mark'):
             b, t = await standby.take()
             result = await standby.release(b, t, poisoned=True)
@@ -518,7 +581,8 @@ class PoisonedReleaseTest(unittest.IsolatedAsyncioTestCase):
         standby.ready_event = asyncio.Event()
         standby.worker = object()
         close_browser = mock.AsyncMock()
-        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+        with mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
              mock.patch.object(warm_browser.lifecycle, 'mark'):
             b, t = await standby.take()
             result = await standby.release(b, t, poisoned=False)
@@ -543,7 +607,8 @@ class PoisonedReleaseTest(unittest.IsolatedAsyncioTestCase):
         standby.ready_event = asyncio.Event()
         standby.worker = object()
         close_browser = mock.AsyncMock()
-        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+        with mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
              mock.patch.object(warm_browser.lifecycle, 'mark'):
             b, t = await standby.take()
             await self._drain()  # let prepare() finish during the "solve"
@@ -580,7 +645,8 @@ class PoisonedReleaseTest(unittest.IsolatedAsyncioTestCase):
             await never.wait()
 
         browser.create_context = mock.AsyncMock(side_effect=blocked_context)
-        with mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
+        with mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0), \
+             mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
              mock.patch.object(warm_browser.lifecycle, 'mark'):
             b, t = await standby.take()
             # prepare is in flight but has not produced a tab
@@ -669,6 +735,7 @@ class PoolRecycleUsesTest(unittest.IsolatedAsyncioTestCase):
         standby = self._standby_with(browser)
         close_browser = mock.AsyncMock()
         with mock.patch.dict(os.environ, {'WARM_POOL_RECYCLE_USES': '1'}), \
+             mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0), \
              mock.patch.object(warm_browser.utils, 'close_browser', close_browser), \
              mock.patch.object(warm_browser.lifecycle, 'mark'):
             b, t = await standby.take()
@@ -904,9 +971,10 @@ class RunningGateTest(unittest.TestCase):
         self.standby.start.assert_not_awaited()
         self.standby.stop.assert_not_awaited()
 
-    def test_disabled_when_proxy_url_set(self):
+    def test_enabled_when_proxy_url_set(self):
         self._run(proxy='http://proxy:8080')
-        self.standby.start.assert_not_awaited()
+        self.standby.start.assert_awaited_once()
+        self.standby.stop.assert_awaited_once()
 
 
 class SessionsDoNotUseStandbyTest(unittest.TestCase):

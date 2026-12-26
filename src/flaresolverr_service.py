@@ -4,27 +4,30 @@ import copy
 import ipaddress
 import json
 import logging
+import math
 import os
 import platform
 import random
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import timedelta
 from html import escape
 from urllib.parse import parse_qsl, quote, urlparse
 
-import nodriver.cdp.dom as cdp_dom
-import nodriver.cdp.fetch as cdp_fetch
-import nodriver.cdp.input_ as cdp_input
-import nodriver.cdp.network as cdp_network
-import nodriver.cdp.page as cdp_page
-import nodriver.cdp.storage as cdp_storage
-from nodriver.cdp.network import CookieParam
+from cdp_shim import CookieParam
+from cdp_shim import dom as cdp_dom
+from cdp_shim import fetch as cdp_fetch
+from cdp_shim import input_ as cdp_input
+from cdp_shim import network as cdp_network
+from cdp_shim import page as cdp_page
+from cdp_shim import storage as cdp_storage
 
 import log_redact
 import lifecycle
@@ -107,9 +110,145 @@ CHALLENGE_TYPE_DDOS_GUARD = 'ddos_guard'
 #     reused for another and personalized requests never populate it.
 cookie_cache = {}  # { origin: { cookies, timestamp, user_agent, host } }
 CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
+COOKIE_CACHE_FILE = os.environ.get('COOKIE_CACHE_FILE', '').strip()
 # Guards the cookie cache AND every _metrics counter, so get_stats()
 # can snapshot cache_size and the counters as one consistent view.
 _cache_lock = threading.Lock()
+_cookie_persist_lock = threading.Lock()
+_MAX_COOKIE_CACHE_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _cookie_cache_file_path() -> str:
+    return os.environ.get('COOKIE_CACHE_FILE', COOKIE_CACHE_FILE).strip()
+
+
+def _snapshot_cookie_cache_locked():
+    """Build a serializable snapshot of unexpired anonymous entries (hold _cache_lock)."""
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    payload = {}
+    for origin, entry in cookie_cache.items():
+        age = now_mono - entry['timestamp']
+        remaining = CACHE_TTL - age
+        if remaining <= 0:
+            continue
+        payload[origin] = {
+            'cookies': copy.deepcopy(entry.get('cookies') or []),
+            'user_agent': entry.get('user_agent'),
+            'host': entry.get('host'),
+            'expires_at': now_wall + remaining,
+        }
+    return payload
+
+
+def _persist_cookie_cache(payload) -> None:
+    """Atomically write snapshot to COOKIE_CACHE_FILE outside _cache_lock."""
+    path = _cookie_cache_file_path()
+    if not path:
+        return
+    directory = os.path.dirname(os.path.abspath(path))
+    tmp_path = None
+    with _cookie_persist_lock:
+        try:
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=directory, prefix='.cookie_cache.', suffix='.tmp')
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                json.dump(payload, fh)
+                fh.flush()
+                with contextlib.suppress(OSError):
+                    os.fsync(fh.fileno())
+            if os.name != 'nt':
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_path, 0o600)
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, path)
+                    tmp_path = None
+                    break
+                except PermissionError:
+                    if os.name != 'nt' or attempt == 2:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        except OSError as exc:
+            logging.warning('Could not persist cookie cache (%s)', type(exc).__name__)
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+
+
+def _save_cookie_cache_locked() -> None:
+    """Snapshot under _cache_lock, write immediately if configured (prefer _persist_cookie_cache)."""
+    if not _cookie_cache_file_path():
+        return
+    payload = _snapshot_cookie_cache_locked()
+    _persist_cookie_cache(payload)
+
+
+def _load_cookie_cache() -> int:
+    """Load unexpired anonymous entries from COOKIE_CACHE_FILE; returns count."""
+    path = _cookie_cache_file_path()
+    if not path:
+        return 0
+    try:
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_COOKIE_CACHE_FILE_BYTES:
+                return 0
+            with os.fdopen(fd, 'r', encoding='utf-8') as fh:
+                fd = -1
+                data = json.load(fh)
+        finally:
+            if fd != -1:
+                os.close(fd)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as exc:
+        logging.warning('Could not load cookie cache (%s)', type(exc).__name__)
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    loaded = 0
+    with _cache_lock:
+        for origin, entry in data.items():
+            if not isinstance(origin, str) or not isinstance(entry, dict):
+                continue
+            verified_origin, host = _origin_and_host(origin)
+            if verified_origin != origin:
+                continue
+            expires_at = entry.get('expires_at')
+            if (isinstance(expires_at, bool)
+                    or not isinstance(expires_at, (int, float))
+                    or not math.isfinite(expires_at)):
+                continue
+            remaining = float(expires_at) - now_wall
+            if remaining <= 0:
+                continue
+            remaining = min(remaining, float(CACHE_TTL))
+            ua = entry.get('user_agent')
+            if ua is not None and not isinstance(ua, str):
+                continue
+            raw_cookies = entry.get('cookies')
+            if not isinstance(raw_cookies, list) or not all(
+                isinstance(c, dict) and isinstance(c.get('name'), str) and isinstance(c.get('value'), str)
+                for c in raw_cookies
+            ):
+                continue
+            scoped = _cookies_for_host(raw_cookies, host)
+            if not scoped:
+                continue
+            cookie_cache[origin] = {
+                'cookies': copy.deepcopy(scoped),
+                'user_agent': ua,
+                'timestamp': now_mono - (CACHE_TTL - remaining),
+                'host': host,
+            }
+            loaded += 1
+    return loaded
 
 # Turnstile token cache.
 #
@@ -122,6 +261,9 @@ TURNSTILE_CACHE_TTL = int(os.environ.get('TURNSTILE_CACHE_TTL', '240'))
 _turnstile_tokens = {}  # { (sitekey, origin): (token, expires_at) }
 
 
+_TURNSTILE_CACHE_MAX = 256
+
+
 def _origin_of(url: str) -> str:
     try:
         p = urlparse(url or '')
@@ -130,10 +272,16 @@ def _origin_of(url: str) -> str:
         return url or ''
 
 
+def _turnstile_origin(url: str) -> str:
+    origin, _ = _origin_and_host(url or '')
+    return origin or ''
+
+
 def _turnstile_cache_get(sitekey: str, url: str):
-    if not sitekey:
+    origin = _turnstile_origin(url)
+    if not sitekey or not origin:
         return None
-    key = (sitekey, _origin_of(url))
+    key = (sitekey, origin)
     with _cache_lock:
         entry = _turnstile_tokens.get(key)
         if entry is None:
@@ -146,11 +294,19 @@ def _turnstile_cache_get(sitekey: str, url: str):
 
 
 def _turnstile_cache_put(sitekey: str, url: str, token: str):
-    if not sitekey or not token:
+    origin = _turnstile_origin(url)
+    if not sitekey or not token or not origin:
         return
-    key = (sitekey, _origin_of(url))
+    now = time.monotonic()
+    key = (sitekey, origin)
     with _cache_lock:
-        _turnstile_tokens[key] = (token, time.monotonic() + TURNSTILE_CACHE_TTL)
+        if len(_turnstile_tokens) >= _TURNSTILE_CACHE_MAX:
+            for k, (_, exp) in list(_turnstile_tokens.items()):
+                if now >= exp:
+                    _turnstile_tokens.pop(k, None)
+            while len(_turnstile_tokens) >= _TURNSTILE_CACHE_MAX:
+                _turnstile_tokens.pop(next(iter(_turnstile_tokens)), None)
+        _turnstile_tokens[key] = (token, now + TURNSTILE_CACHE_TTL)
 
 # Concurrency cap: how many real browser solves may run at once. Excess requests
 # wait (up to their own maxTimeout) for a free slot instead of all launching Chrome
@@ -213,7 +369,6 @@ FAILURE_REASON_LABELS = {
 
 def _extract_failure_reason(message: str) -> str:
     """Pull the [tag] a failed solve embeds in its message; fall back by keyword."""
-    import re
     m = re.search(r'\[(\w+)\]', message or '')
     if m and m.group(1) in FAILURE_REASON_LABELS:
         return m.group(1)
@@ -262,10 +417,11 @@ def record_outcome(res, url: str = None) -> None:
 def get_stats() -> dict:
     """Snapshot of metrics + versions for the dashboard."""
     # Version probes may shell out; never hold the lock while they run.
+    engine_ver = utils.get_engine_version()
     versions = {
         'flaresolverr_version': utils.get_flaresolverr_version(),
-        'chrome_version': utils.get_chrome_version(),
-        'nodriver_version': utils.get_nodriver_version(),
+        'engine_version': engine_ver,
+        'chrome_version': engine_ver,
     }
     # Same lock as the cookie cache: cache_size and every counter come
     # from one consistent snapshot, never half-updated.
@@ -274,6 +430,9 @@ def get_stats() -> dict:
             'uptime_seconds': int(time.time() - _metrics['started_at']),
             'cache_size': len(cookie_cache),
             'cache_ttl_seconds': CACHE_TTL,
+            'response_cache_size': len(_response_cache),
+            'response_cache_hits': int(_metrics.get('response_cache_hits', 0) or 0),
+            'response_cache_misses': int(_metrics.get('response_cache_misses', 0) or 0),
             'max_concurrent': MAX_CONCURRENT_SOLVES,
             'active_solves': _metrics['active_solves'],
             'peak_concurrent': _metrics['peak_concurrent'],
@@ -286,7 +445,26 @@ def get_stats() -> dict:
             'recent_failures': list(_metrics['recent_failures'][:15]),
         }
     versions.update(snapshot)
+    versions['warm_pool'] = warm_browser.status()
     return versions
+
+
+def get_readiness() -> dict:
+    """Cheap readiness snapshot that never launches a browser."""
+    loop = getattr(utils, '_loop', None)
+    loop_running = bool(loop is not None and loop.is_running())
+    loop_dead = loop is not None and not loop_running
+    with _cache_lock:
+        active = _metrics['active_solves']
+    pool = warm_browser.status()
+    ready = (not loop_dead) and (MAX_CONCURRENT_SOLVES == 0 or active < MAX_CONCURRENT_SOLVES)
+    return {
+        'ready': ready,
+        'event_loop_running': loop_running,
+        'active_solves': active,
+        'max_concurrent': MAX_CONCURRENT_SOLVES,
+        'warm_pool': pool,
+    }
 
 _captcha_solver = None
 
@@ -409,10 +587,12 @@ def _cookies_for_host(cookies, host):
             continue
         if str(cookie.get('name') or '').lower() != 'cf_clearance':
             continue
-        domain = str(cookie.get('domain') or '').lower().lstrip('.')
+        raw_domain = str(cookie.get('domain') or '').lower()
+        domain_cookie = raw_domain.startswith('.')
+        domain = raw_domain.lstrip('.')
         if not domain:
             continue
-        if host == domain or host.endswith('.' + domain):
+        if host == domain or (domain_cookie and host.endswith('.' + domain)):
             out.append(cookie)
     return out
 
@@ -471,13 +651,31 @@ def _get_cached_cookies(url):
             cookie_cache.pop(origin, None)
     return None
 
+def _has_cached_cookies(url) -> bool:
+    origin, _ = _origin_and_host(url)
+    if origin is None:
+        return False
+    with _cache_lock:
+        entry = cookie_cache.get(origin)
+        if entry and time.monotonic() - entry['timestamp'] < CACHE_TTL:
+            return True
+        if entry is not None:
+            cookie_cache.pop(origin, None)
+    return False
+
+
 def _pop_cached_cookies(url):
     """Remove a cached entry for url's origin, if any. No-op when uncached."""
     origin, _ = _origin_and_host(url)
     if origin is None:
         return
+    payload = None
     with _cache_lock:
-        cookie_cache.pop(origin, None)
+        removed = cookie_cache.pop(origin, None)
+        if removed is not None and _cookie_cache_file_path():
+            payload = _snapshot_cookie_cache_locked()
+    if payload is not None:
+        _persist_cookie_cache(payload)
 
 
 
@@ -490,6 +688,7 @@ def _cache_cookies(url, cookies, user_agent):
         # Nothing this host may read: caching an empty entry would let it
         # short-circuit a real solve and report 'cached' for no gain.
         return
+    payload = None
     with _cache_lock:
         cookie_cache[origin] = {
             # Deep copy: the browser jar and the caller's request must
@@ -499,6 +698,365 @@ def _cache_cookies(url, cookies, user_agent):
             'timestamp': time.monotonic(),
             'host': host,
         }
+        if _cookie_cache_file_path():
+            payload = _snapshot_cookie_cache_locked()
+    if payload is not None:
+        _persist_cookie_cache(payload)
+
+
+# Bounded HTTP response cache for anonymous probe-shaped GETs.
+MAX_RESPONSE_CACHE_ENTRIES = int(os.environ.get('MAX_RESPONSE_CACHE_ENTRIES', '256'))
+MAX_RESPONSE_CACHE_BODY_BYTES = int(os.environ.get('MAX_RESPONSE_CACHE_BODY_BYTES', str(3 * 1024 * 1024)))
+MAX_RESPONSE_CACHE_TOTAL_BYTES = int(os.environ.get('MAX_RESPONSE_CACHE_TOTAL_BYTES', str(64 * 1024 * 1024)))
+RESPONSE_CACHE_TTL = int(os.environ.get('RESPONSE_CACHE_TTL', '1740'))
+
+_response_cache = {}
+response_cache = _response_cache
+_response_cache_lock = threading.Lock()
+_response_cache_lru = {}
+_response_cache_total_bytes = 0
+_metrics.setdefault('response_cache_hits', 0)
+_metrics.setdefault('response_cache_misses', 0)
+_DEFAULT_PROBE_UA = 'Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0'
+
+
+def _response_cache_cap(name, default):
+    try:
+        return int(globals().get(name, default))
+    except Exception:
+        return default
+
+
+def _response_cache_ttl():
+    try:
+        return float(globals().get('RESPONSE_CACHE_TTL', 1740))
+    except Exception:
+        return 1740.0
+
+
+def _response_cache_ua(req=None):
+    explicit = None
+    if isinstance(req, dict):
+        explicit = req.get('userAgent') or req.get('user_agent')
+    elif req is not None and not isinstance(req, (str, tuple, list)):
+        explicit = getattr(req, 'userAgent', None) or getattr(req, 'user_agent', None)
+    if explicit:
+        return explicit
+    cached = getattr(utils, 'USER_AGENT', None)
+    if cached:
+        return cached
+    getter = getattr(utils, 'get_user_agent', None)
+    # Never launch a real browser just to compute a probe/cache key.
+    if getter is None or (getattr(getter, '__module__', None) == 'utils'
+                          and getattr(getter, '__name__', None) == 'get_user_agent'):
+        return _DEFAULT_PROBE_UA
+    try:
+        ua = getter()
+    except Exception:
+        return _DEFAULT_PROBE_UA
+    return ua or _DEFAULT_PROBE_UA
+
+
+def _normalize_response_url(url):
+    if not isinstance(url, str):
+        return url
+    text = url.strip()
+    if not text:
+        return text
+    try:
+        parts = urlparse(text)
+    except Exception:
+        return text.split('#', 1)[0]
+    scheme = (parts.scheme or '').lower()
+    host = (parts.hostname or '').lower()
+    if not scheme or not host:
+        return text.split('#', 1)[0]
+    try:
+        port = parts.port
+    except Exception:
+        port = None
+    if (scheme == 'https' and port == 443) or (scheme == 'http' and port == 80):
+        port = None
+    authority = ''
+    if parts.username:
+        authority += parts.username
+        if parts.password:
+            authority += ':' + parts.password
+        authority += '@'
+    authority += '[%s]' % host if ':' in host else host
+    if port is not None:
+        authority += ':%d' % port
+    normalized = '%s://%s%s' % (scheme, authority, parts.path or '/')
+    if parts.query:
+        params = sorted(parse_qsl(parts.query, keep_blank_values=True))
+        normalized += '?' + '&'.join('%s=%s' % (quote(k, safe=''), quote(v, safe='')) for k, v in params)
+    return normalized
+
+
+def _response_cache_proxy_identity(req):
+    proxy = None
+    if isinstance(req, dict):
+        proxy = req.get('proxy')
+    elif req is not None and not isinstance(req, (str, tuple, list)):
+        proxy = getattr(req, 'proxy', None)
+    if not proxy:
+        return None
+    if isinstance(proxy, dict) and proxy.get('url'):
+        return str(proxy.get('url'))
+    return str(proxy)
+
+
+def _response_cache_key(req):
+    if isinstance(req, tuple) and len(req) == 5 and req[0] == 'resp':
+        return tuple(req)
+    if isinstance(req, str):
+        url = req
+    elif isinstance(req, dict):
+        url = req.get('url')
+    else:
+        url = getattr(req, 'url', None)
+    return ('resp', 'GET', _normalize_response_url(url), _response_cache_proxy_identity(req), _response_cache_ua(req))
+
+
+def _is_admitted_response_req(req) -> bool:
+    if isinstance(req, str):
+        return bool(req)
+    field = (lambda name: req.get(name)) if isinstance(req, dict) else (lambda name: getattr(req, name, None))
+    if field('session') or field('proxy') or field('cookies') or field('headers') or field('userAgent'):
+        return False
+    if field('returnScreenshot') or field('returnOnlyCookies'):
+        return False
+    if field('waitInSeconds') is not None or field('tabs_till_verify') is not None:
+        return False
+    if field('cmd') == 'request.post' or field('postData') is not None:
+        return False
+    return True
+
+
+def _headers_to_dict(headers):
+    out = {}
+    if not headers:
+        return out
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if isinstance(v, (list, tuple)):
+                v = ', '.join(str(x) for x in v)
+            out[str(k).lower()] = str(v)
+        return out
+    if isinstance(headers, (list, tuple)):
+        for item in headers:
+            if isinstance(item, dict):
+                name = item.get('name') or item.get('key')
+                if name:
+                    out[str(name).lower()] = str(item.get('value', ''))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                out[str(item[0]).lower()] = str(item[1])
+            elif isinstance(item, str) and ':' in item:
+                name, value = item.split(':', 1)
+                out[name.strip().lower()] = value.strip()
+    return out
+
+
+def _headers_to_list(headers):
+    if headers is None:
+        return []
+    if isinstance(headers, dict):
+        return ['%s: %s' % (k, v) for k, v in headers.items()]
+    if isinstance(headers, (list, tuple)):
+        return [str(item) for item in headers]
+    return [str(headers)]
+
+
+def _response_entry_size(entry) -> int:
+    body = entry.get('body') or ''
+    size = len(body.encode('utf-8', 'replace'))
+    for h in (entry.get('headers') or ()):
+        size += len(str(h).encode('utf-8', 'replace')) + 2
+    return int(size)
+
+
+def _response_cache_sync_locked():
+    global _response_cache_total_bytes
+    for key in list(_response_cache_lru.keys()):
+        if key not in _response_cache:
+            _response_cache_lru.pop(key, None)
+    for key in list(_response_cache.keys()):
+        if key not in _response_cache_lru:
+            _response_cache_lru[key] = True
+    _response_cache_total_bytes = sum(int(e.get('size', 0)) for e in _response_cache.values())
+    return _response_cache_total_bytes
+
+
+def _cache_response(req, res, cache_key=None) -> None:
+    if not _is_admitted_response_req(req) or not res or res.status != STATUS_OK or not res.solution:
+        return
+    ttl = _response_cache_ttl()
+    if ttl <= 0:
+        return
+    sol = res.solution
+    if sol.status != 200 or not sol.response:
+        return
+    request_url = getattr(req, 'url', None)
+    final_url = sol.url or request_url
+    if not request_url or _origin_and_host(request_url)[0] is None:
+        return
+    if final_url and _origin_and_host(final_url)[0] is None:
+        return
+    headers_dict = _headers_to_dict(sol.headers)
+    # Never cache personalized, private, non-storable, or cookie-minting responses.
+    if 'set-cookie' in headers_dict:
+        return
+    cache_control = headers_dict.get('cache-control', '').lower()
+    if any(tok in cache_control for tok in ('no-store', 'private', 'no-cache')):
+        return
+    vary = headers_dict.get('vary', '').strip().lower()
+    if vary and any(v.strip() not in ('', 'accept-encoding') for v in vary.split(',')):
+        return
+    if _looks_like_challenge(sol.status, sol.response, headers_dict):
+        return
+    content_type = str(headers_dict.get('content-type', '')).lower().split(';', 1)[0].strip()
+    if content_type and content_type not in ('text/html', 'application/xhtml+xml'):
+        return
+    if not content_type and not sol.response.lstrip()[:2048].lower().startswith('<'):
+        return
+    if len(sol.response.encode('utf-8', 'replace')) > _response_cache_cap('MAX_RESPONSE_CACHE_BODY_BYTES', 3 * 1024 * 1024):
+        return
+    max_entries = _response_cache_cap('MAX_RESPONSE_CACHE_ENTRIES', 256)
+    max_total = _response_cache_cap('MAX_RESPONSE_CACHE_TOTAL_BYTES', 64 * 1024 * 1024)
+    if max_entries <= 0 or max_total <= 0:
+        return
+    ua = _response_cache_ua(req)
+    safe_headers = [h for h in _headers_to_list(sol.headers)
+                    if not h.lower().startswith('set-cookie:')]
+    now = time.monotonic()
+    entry = {
+        'body': sol.response,
+        'headers': safe_headers,
+        'cookies': [],
+        'user_agent': sol.userAgent or ua,
+        'url': final_url,
+        'status': 200,
+        'timestamp': now,
+    }
+    entry['size'] = _response_entry_size(entry)
+    if entry['size'] > max_total:
+        return
+    key = cache_key if cache_key is not None else _response_cache_key(req)
+    global _response_cache_total_bytes
+    with _response_cache_lock:
+        removed = _response_cache.pop(key, None)
+        if removed is not None:
+            _response_cache_total_bytes = max(0, _response_cache_total_bytes - int(removed.get('size', 0)))
+        _response_cache_lru.pop(key, None)
+        _response_cache[key] = entry
+        _response_cache_lru[key] = True
+        _response_cache_total_bytes += entry['size']
+        while _response_cache and (len(_response_cache) > max_entries or _response_cache_total_bytes > max_total):
+            oldest = next(iter(_response_cache_lru), None)
+            if oldest is None:
+                break
+            evicted = _response_cache.pop(oldest, None)
+            _response_cache_lru.pop(oldest, None)
+            if evicted is not None:
+                _response_cache_total_bytes = max(0, _response_cache_total_bytes - int(evicted.get('size', 0)))
+
+
+def _lookup_cached_response(req, count_metrics=True, cache_key=None):
+    global _response_cache_total_bytes
+    if not _is_admitted_response_req(req):
+        return None
+    request_url = getattr(req, 'url', None)
+    if not request_url or _origin_and_host(request_url)[0] is None:
+        return None
+    key = cache_key if cache_key is not None else _response_cache_key(req)
+    ttl = _response_cache_ttl()
+    miss = False
+    snapshot = None
+    with _response_cache_lock:
+        entry = _response_cache.get(key)
+        if entry is None:
+            miss = True
+        elif (time.monotonic() - entry['timestamp']) >= ttl:
+            evicted = _response_cache.pop(key, None)
+            _response_cache_lru.pop(key, None)
+            if evicted is not None:
+                _response_cache_total_bytes = max(0, _response_cache_total_bytes - int(evicted.get('size', 0)))
+            miss = True
+        else:
+            _response_cache_lru.pop(key, None)
+            _response_cache_lru[key] = True
+            snapshot = {
+                'url': entry['url'],
+                'status': entry['status'],
+                'headers': list(entry.get('headers') or ()),
+                'body': entry['body'],
+                'cookies': [],
+                'user_agent': entry['user_agent'],
+            }
+    if miss:
+        if count_metrics:
+            with _cache_lock:
+                _metrics['response_cache_misses'] = int(_metrics.get('response_cache_misses', 0) or 0) + 1
+        return None
+    if count_metrics:
+        with _cache_lock:
+            _metrics['response_cache_hits'] = int(_metrics.get('response_cache_hits', 0) or 0) + 1
+    solution = ChallengeResolutionResultT({})
+    solution.url = snapshot['url']
+    solution.status = snapshot['status']
+    solution.headers = snapshot['headers']
+    solution.response = snapshot['body']
+    solution.cookies = snapshot['cookies']
+    solution.userAgent = snapshot['user_agent']
+    res = V1ResponseBase({})
+    res.status = STATUS_OK
+    res.message = 'Challenge not detected! (cached response)'
+    res.solution = solution
+    return res
+
+
+def _pop_cached_response(req) -> None:
+    request_url = getattr(req, 'url', None)
+    if not request_url:
+        return
+    norm_url = _normalize_response_url(request_url)
+    proxy_identity = _response_cache_proxy_identity(req)
+    with _response_cache_lock:
+        for key in list(_response_cache.keys()):
+            if isinstance(key, tuple) and len(key) >= 4 and key[2] == norm_url and key[3] == proxy_identity:
+                _response_cache.pop(key, None)
+                _response_cache_lru.pop(key, None)
+        _response_cache_sync_locked()
+
+
+_probe_inflight = {}
+_probe_inflight_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _probe_singleflight(key, timeout=None):
+    """Coalesce concurrent cold HTTP probes for the same cache key."""
+    with _probe_inflight_guard:
+        lock = _probe_inflight.get(key)
+        if lock is None:
+            lock = [threading.Lock(), 0]
+            _probe_inflight[key] = lock
+        lock[1] += 1
+    acquired = False
+    try:
+        if timeout is None:
+            lock[0].acquire()
+            acquired = True
+        else:
+            acquired = lock[0].acquire(timeout=max(0.0, timeout))
+        yield acquired
+    finally:
+        if acquired:
+            lock[0].release()
+        with _probe_inflight_guard:
+            lock[1] -= 1
+            if lock[1] == 0 and _probe_inflight.get(key) is lock:
+                del _probe_inflight[key]
 
 
 # Per-origin solve locks.
@@ -539,7 +1097,7 @@ def _origin_solve_lock(url, timeout):
                 del _origin_locks[origin]
 
 
-def test_browser_installation():
+def test_browser_installation(seed_warm_pool: bool = False, proxy: dict = None):
     logging.info("Testing web browser installation...")
     logging.info("Platform: " + platform.platform())
 
@@ -550,7 +1108,14 @@ def test_browser_installation():
         logging.info("Chrome / Chromium path: " + chrome_exe_path)
 
     logging.info("Launching web browser...")
-    user_agent = utils.get_user_agent()
+    if seed_warm_pool and hasattr(utils, 'launch_and_get_user_agent'):
+        try:
+            user_agent, browser, tab = utils.launch_and_get_user_agent(proxy=proxy)
+            warm_browser.seed(browser, tab, proxy=proxy)
+        except Exception as e:
+            raise Exception("Error getting browser User-Agent. " + str(e))
+    else:
+        user_agent = utils.get_user_agent()
     logging.info("Bypassarr User-Agent: " + user_agent)
     logging.info("Test successful!")
 
@@ -630,6 +1195,9 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
         raise ValueError("Request parameter 'maxTimeout' must be a supported millisecond count.") from None
     req.maxTimeout = timeout if timeout > 0 else 60000
     if req.cmd in ('request.get', 'request.post'):
+        if req.tabs_till_verify is not None:
+            if isinstance(req.tabs_till_verify, bool) or not isinstance(req.tabs_till_verify, int) or not (0 <= req.tabs_till_verify <= 50):
+                raise ValueError("Request parameter 'tabs_till_verify' must be an integer between 0 and 50.")
         for field, limit in (('waitInSeconds', threading.TIMEOUT_MAX),
                              ('session_ttl_minutes', timedelta.max.days * 1440)):
             value = getattr(req, field)
@@ -672,6 +1240,7 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
 # screenshot/session/wait - falls through to the real browser.
 HTTP_PROBE_FIRST = os.environ.get('HTTP_PROBE_FIRST', 'false').lower() == 'true'
 HTTP_PROBE_TIMEOUT = int(os.environ.get('HTTP_PROBE_TIMEOUT', '10'))
+HTTP_PROBE_IMPERSONATE = 'firefox'
 
 _PROBE_CHALLENGE_MARKERS = (
     'just a moment',
@@ -701,36 +1270,133 @@ def _looks_like_challenge(status: int, body: str, headers: dict) -> bool:
     return status >= 400
 
 
+def _get_probe_cffi_session(creq):
+    """Per-worker keep-alive Session (cookies always cleared, no env proxies)."""
+    session = getattr(_probe_worker, 'cffi_session', None)
+    session_cls = getattr(_probe_worker, 'cffi_session_cls', None)
+    current_cls = getattr(creq, 'Session', None)
+    if current_cls is None:
+        return None
+    if session is None or session_cls is not current_cls:
+        if session is not None and hasattr(session, 'close'):
+            with contextlib.suppress(Exception):
+                session.close()
+        try:
+            session = current_cls(trust_env=False)
+        except TypeError:
+            session = current_cls()
+        _probe_worker.cffi_session = session
+        _probe_worker.cffi_session_cls = current_cls
+    return session
+
+
+def _clear_cffi_cookies(session) -> bool:
+    if session is None:
+        return True
+    try:
+        session.cookies.clear()
+        return True
+    except Exception:
+        if hasattr(session, 'close'):
+            with contextlib.suppress(Exception):
+                session.close()
+        _probe_worker.cffi_session = None
+        _probe_worker.cffi_session_cls = None
+        return False
+
+
+def _read_cffi_body_capped(resp, max_bytes: int) -> str:
+    """Read curl_cffi response text up to max_bytes without buffering huge bodies."""
+    iter_content = getattr(resp, 'iter_content', None)
+    if callable(iter_content):
+        chunks = []
+        total = 0
+        try:
+            for chunk in iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                if isinstance(chunk, str):
+                    chunk = chunk.encode('utf-8', 'replace')
+                total += len(chunk)
+                if total > max_bytes:
+                    raise Exception('HTTP probe response exceeded size cap')
+                chunks.append(chunk)
+        finally:
+            close = getattr(resp, 'close', None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
+        return b''.join(chunks).decode(getattr(resp, 'encoding', None) or 'utf-8', 'replace')
+    text = resp.text
+    if len(text) > max_bytes:
+        raise Exception('HTTP probe response exceeded size cap')
+    return text
+
+
 def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float):
-    """Fetch via curl_cffi (Chrome TLS/HTTP2 fingerprint) with SSRF redirect checks."""
+    """Fetch via curl_cffi (Firefox TLS/HTTP2 fingerprint) with SSRF redirect checks.
+
+    Reuses a per-worker Session for TCP/TLS keep-alive while clearing cookies
+    before and after every request so anonymous probes never share cookies.
+    Strips any Cookie header before following a cross-origin redirect.
+    """
+    _validate_request_url(url)
     from curl_cffi import requests as creq
     from urllib.parse import urljoin
 
+    session = _get_probe_cffi_session(creq)
+    getter = session.get if session is not None else creq.get
+    max_bytes = _response_cache_cap('MAX_RESPONSE_CACHE_BODY_BYTES', 3 * 1024 * 1024)
+    start_origin, _ = _origin_and_host(url)
+    headers = dict(probe_headers)
     current = url
-    for _ in range(6):
-        resp = creq.get(
-            current,
-            headers=probe_headers,
-            impersonate='chrome',
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        status = int(resp.status_code)
-        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-        if status in (301, 302, 303, 307, 308):
-            location = resp_headers.get('location')
-            if not location:
-                break
-            next_url = urljoin(current, location)
-            _validate_request_url(next_url)
-            current = next_url
-            continue
-        raw_set_cookies = []
-        if hasattr(resp.headers, 'get_list'):
-            raw_set_cookies = list(resp.headers.get_list('set-cookie') or [])
-        elif resp_headers.get('set-cookie'):
-            raw_set_cookies = [resp_headers['set-cookie']]
-        return status, resp.text, resp_headers, str(resp.url or current), raw_set_cookies
+    try:
+        for _ in range(6):
+            if not _clear_cffi_cookies(session):
+                session = None
+                getter = creq.get
+            req_kwargs = dict(
+                headers=headers,
+                impersonate=HTTP_PROBE_IMPERSONATE,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            if session is not None:
+                req_kwargs['stream'] = True
+            resp = getter(current, **req_kwargs)
+            status = int(resp.status_code)
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            if status in (301, 302, 303, 307, 308):
+                close = getattr(resp, 'close', None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
+                location = resp_headers.get('location')
+                if not location:
+                    raise Exception('Redirect response missing Location header')
+                next_url = urljoin(current, location)
+                _validate_request_url(next_url)
+                next_origin, _ = _origin_and_host(next_url)
+                if next_origin != start_origin and any(k.lower() == 'cookie' for k in headers):
+                    headers = {k: v for k, v in headers.items() if k.lower() != 'cookie'}
+                current = next_url
+                continue
+            cl = resp_headers.get('content-length')
+            if cl and cl.isdigit() and int(cl) > max_bytes:
+                close = getattr(resp, 'close', None)
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
+                raise Exception('HTTP probe response exceeded size cap')
+            body = _read_cffi_body_capped(resp, max_bytes)
+            raw_set_cookies = []
+            if hasattr(resp.headers, 'get_list'):
+                raw_set_cookies = list(resp.headers.get_list('set-cookie') or [])
+            elif resp_headers.get('set-cookie'):
+                raw_set_cookies = [resp_headers['set-cookie']]
+            return status, body, resp_headers, str(resp.url or current), raw_set_cookies
+    finally:
+        _clear_cffi_cookies(session)
     raise Exception('Too many redirects during HTTP probe')
 
 
@@ -745,54 +1411,103 @@ def _new_probe_opener():
             _validate_request_url(newurl)
             return super().redirect_request(req_obj, fp, code, msg, headers, newurl)
 
-    return urllib.request.build_opener(_SafeRedirect)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirect)
 
 
 def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
     """Reuse TLS configuration per worker, without a cookie jar or shared headers."""
+    _validate_request_url(url)
     import urllib.request
 
     opener = getattr(_probe_worker, 'opener', None)
     if opener is None:
         _probe_worker.opener = opener = _new_probe_opener()
+    max_bytes = _response_cache_cap('MAX_RESPONSE_CACHE_BODY_BYTES', 3 * 1024 * 1024)
     with opener.open(urllib.request.Request(url, headers=probe_headers), timeout=timeout) as resp:
         status = resp.status
         charset = resp.headers.get_content_charset() or 'utf-8'
-        body = resp.read().decode(charset, 'replace')
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise Exception('HTTP probe response exceeded size cap')
+        body = raw.decode(charset, 'replace')
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
         final_url = resp.geturl()
         raw_set_cookies = resp.headers.get_all('Set-Cookie') or []
     return status, body, resp_headers, final_url, raw_set_cookies
 
 
+def warm_http_probe() -> None:
+    """Pre-import curl_cffi off the startup path when HTTP_PROBE_FIRST=true."""
+    if not HTTP_PROBE_FIRST:
+        return
+
+    def _preload():
+        try:
+            import curl_cffi.requests  # noqa: F401
+        except ImportError:
+            pass
+        time.sleep(1.0)
+
+    threading.Thread(target=_preload, name='probe-warmup', daemon=True).start()
+
+
+def _cached_clearance_header(url: str, ua: str):
+    """Return 'cf_clearance=<val>' if an exact-origin, UA-matched entry exists."""
+    cached = _get_cached_cookies(url)
+    if not cached:
+        return None
+    cached_ua = cached.get('user_agent')
+    if cached_ua and ua and cached_ua != ua:
+        return None
+    for cookie in cached.get('cookies') or ():
+        if str(cookie.get('name') or '').lower() == 'cf_clearance' and cookie.get('value'):
+            return f"cf_clearance={cookie['value']}"
+    return None
+
+
 def _probe_without_browser(req: V1RequestBase):
     """Return a full V1 response if a fast HTTP GET already has the page, else None.
 
-    Uses curl_cffi (Chrome TLS/HTTP2 impersonation) when installed, falling back
+    Uses curl_cffi (Firefox TLS/HTTP2 impersonation) when installed, falling back
     to stdlib urllib. Revalidates every redirect target against SSRF rules.
+    Replays a cached anonymous cf_clearance cookie for the exact origin if one
+    exists (never persisted into the shared Session jar, stripped on cross-origin
+    redirects, and popped on challenge failure).
     """
+    used_clearance = False
     try:
         import http.cookies
 
         parsed = urlparse(req.url)
         if parsed.scheme not in ('http', 'https'):
             return None
+        ua = utils.get_user_agent()
         probe_headers = {
-            'User-Agent': utils.get_user_agent(),
+            'User-Agent': ua,
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': os.environ.get('LANG', 'en-US,en;q=0.9').split('.')[0].replace('_', '-'),
         }
+        clearance_hdr = _cached_clearance_header(req.url, ua) if _is_anonymous_request(req) else None
+        if clearance_hdr:
+            probe_headers['Cookie'] = clearance_hdr
+            used_clearance = True
         timeout = min(HTTP_PROBE_TIMEOUT, int(req.maxTimeout or 60000) / 1000)
         try:
             import curl_cffi  # noqa: F401
         except ImportError:
             logging.debug('curl_cffi not available, falling back to urllib probe')
+            # Do not replay clearance via urllib (no TLS impersonation match).
+            if used_clearance:
+                probe_headers.pop('Cookie', None)
+                used_clearance = False
             status, body, resp_headers, final_url, raw_set_cookies = _probe_fetch_urllib(
                 req.url, probe_headers, timeout)
         else:
             status, body, resp_headers, final_url, raw_set_cookies = _probe_fetch_curl_cffi(
                 req.url, probe_headers, timeout)
         if not body or _looks_like_challenge(status, body, resp_headers):
+            if used_clearance:
+                _pop_cached_cookies(req.url)
             return None
 
         cookies = []
@@ -814,17 +1529,21 @@ def _probe_without_browser(req: V1RequestBase):
                     'sameSite': 'None',
                 })
 
-        logging.debug('HTTP probe answered without a browser')
+        logging.debug('HTTP probe answered without a browser (clearance=%s)', used_clearance)
         result = ChallengeResolutionResultT({})
         result.url = final_url
         result.status = status
         result.headers = [f'{k}: {v}' for k, v in resp_headers.items()]
         result.response = body
         result.cookies = cookies
-        result.userAgent = probe_headers['User-Agent']
+        result.userAgent = ua
         res = V1ResponseBase({})
         res.status = STATUS_OK
-        res.message = 'Challenge not detected! (no browser needed)'
+        res.message = (
+            'Challenge not detected! (cached clearance probe)'
+            if used_clearance
+            else 'Challenge not detected! (no browser needed)'
+        )
         res.solution = result
         return res
     except Exception as e:
@@ -860,13 +1579,30 @@ _LOCAL_HOSTS = {'localhost', 'localhost.localdomain'}
 ALLOW_PRIVATE_URLS = os.environ.get('ALLOW_PRIVATE_URLS', 'false').lower() == 'true'
 
 
+_BLOCKED_IPV6_NETWORKS = (
+    ipaddress.ip_network('64:ff9b::/96'),      # NAT64 well-known prefix
+    ipaddress.ip_network('64:ff9b:1::/48'),    # NAT64 local-use prefix
+    ipaddress.ip_network('::ffff:0:0:0/96'),   # RFC 2765 IPv4-translated
+    ipaddress.ip_network('::/96'),             # deprecated IPv4-compatible
+    ipaddress.ip_network('2001::/32'),         # Teredo
+)
+
+
 def _is_blocked_ip_address(ip: ipaddress._BaseAddress) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped:
             return _is_blocked_ip_address(ip.ipv4_mapped)
         if ip.sixtofour:
             return _is_blocked_ip_address(ip.sixtofour)
+        if any(ip in net for net in _BLOCKED_IPV6_NETWORKS):
+            return True
     return ip.is_multicast or not ip.is_global
+
+
+_DNS_CACHE = {}  # host -> (expires_mono, is_safe_bool, error_or_none)
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE_TTL = 30.0
+_DNS_CACHE_MAX = 512
 
 
 def _assert_safe_hostname(hostname: str, label: str) -> None:
@@ -885,18 +1621,38 @@ def _assert_safe_hostname(hostname: str, label: str) -> None:
             raise Exception(f"[{label}] Private or local network URLs are not allowed.")
         return
 
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(host)
+        if cached is not None and cached[0] > now:
+            if cached[1]:
+                return
+            raise Exception(f"[{label}] Private or local network URLs are not allowed.")
+
     try:
         addrinfo = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     except socket.gaierror:
         raise Exception(f"[{label}] Could not resolve URL host.")
     if not addrinfo:
         raise Exception(f"[{label}] Could not resolve URL host.")
+    safe = True
     for family, _, _, _, sockaddr in addrinfo:
         if family not in (socket.AF_INET, socket.AF_INET6):
             continue
         resolved = ipaddress.ip_address(sockaddr[0])
         if _is_blocked_ip_address(resolved):
-            raise Exception(f"[{label}] Private or local network URLs are not allowed.")
+            safe = False
+            break
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+            for k, (exp, _) in list(_DNS_CACHE.items()):
+                if exp <= now:
+                    _DNS_CACHE.pop(k, None)
+            if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+                _DNS_CACHE.pop(next(iter(_DNS_CACHE)), None)
+        _DNS_CACHE[host] = (now + _DNS_CACHE_TTL, safe)
+    if not safe:
+        raise Exception(f"[{label}] Private or local network URLs are not allowed.")
 
 
 def _validated_url_parts(url, *, allowed_schemes, bad_url_message, label):
@@ -977,13 +1733,25 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     if res is not None:
         return res
 
-    # Cheap no-browser probe (opt-in): if a plain HTTP GET already returns the
-    # final page with no Cloudflare challenge, skip the browser entirely.
+    # Cheap no-browser probe (opt-in): serve from bounded response cache or
+    # coalesce concurrent probes for the same key before touching a browser.
     if HTTP_PROBE_FIRST and _probe_allowed(req):
         lifecycle.mark('http_probe')
-        probed = _probe_without_browser(req)
-        if probed is not None:
-            return probed
+        cache_key = _response_cache_key(req)
+        cached_response = _lookup_cached_response(req, count_metrics=True, cache_key=cache_key)
+        if cached_response is not None:
+            return cached_response
+        probe_wait = min(HTTP_PROBE_TIMEOUT, max(0.0, int(req.maxTimeout or 60000) / 1000))
+        with _probe_singleflight(cache_key, timeout=probe_wait) as acquired:
+            cached_response = _lookup_cached_response(req, count_metrics=False, cache_key=cache_key)
+            if cached_response is not None:
+                return cached_response
+            if acquired:
+                probed = _probe_without_browser(req)
+                if probed is not None:
+                    if 'cached clearance probe' not in (probed.message or ''):
+                        _cache_response(req, probed, cache_key=cache_key)
+                    return probed
 
     # One solve at a time per origin: concurrent requests for the same domain
     # queue here instead of each launching a browser.  A single monotonic
@@ -995,7 +1763,7 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
         res = _cached_cookie_response(req)
         if res is not None:
             return res
-        had_cached_entry = _get_cached_cookies(req.url) is not None
+        had_cached_entry = _has_cached_cookies(req.url)
         req.maxTimeout = _remaining_browser_budget(deadline)
         challenge_res = _resolve_challenge(req, 'GET')
 
@@ -1015,6 +1783,19 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
             )
             if solved_challenge_again or solve_failed:
                 _pop_cached_cookies(req.url)
+
+        if _is_admitted_response_req(req):
+            _resp_failed = (
+                challenge_res.status != STATUS_OK
+                or not challenge_res.result
+                or not (200 <= (challenge_res.result.status or 0) < 300)
+            )
+            _resp_solved_again = (
+                challenge_res.status == STATUS_OK
+                and challenge_res.message == 'Challenge solved!'
+            )
+            if _resp_failed or _resp_solved_again:
+                _pop_cached_response(req)
 
         # Populate the cache from anonymous, successful GETs only.
         if (challenge_res.status == STATUS_OK and challenge_res.result
@@ -1069,7 +1850,7 @@ def _cmd_sessions_create(req: V1RequestBase) -> V1ResponseBase:
     try:
         session, fresh = SESSIONS_STORAGE.create(session_id=req.session, proxy=req.proxy,
                                                  deadline=deadline)
-    except TimeoutError:
+    except (asyncio.TimeoutError, TimeoutError):
         raise Exception('[timeout] Session startup timed out.') from None
     session_id = session.session_id
 
@@ -1103,7 +1884,7 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
     deadline = time.monotonic() + int(req.maxTimeout or 60000) / 1000
     try:
         existed = SESSIONS_STORAGE.destroy(session_id, deadline=deadline)
-    except TimeoutError:
+    except (asyncio.TimeoutError, TimeoutError):
         raise Exception('[timeout] Session busy. No session was removed.') from None
 
     if not existed:
@@ -1531,17 +2312,19 @@ def _turnstile_wait_js(wait_ms: int) -> str:
     }))()""" % wait_ms
 
 
-async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: float = None):
+async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: float = None,
+                                     use_cache: bool = True):
     """Click the Turnstile checkbox until a token appears or the deadline passes."""
     sitekey = await tab.evaluate(
         "document.querySelector('.cf-turnstile')?.getAttribute('data-sitekey') || "
         "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
     )
-    cached = _turnstile_cache_get(sitekey, url)
+    cached = _turnstile_cache_get(sitekey, url) if use_cache else None
     if cached:
         logging.debug("Turnstile token served from cache")
         await tab.evaluate(
-            "document.querySelector(\"input[name='cf-turnstile-response']\").value = %s"
+            "(() => { const el = document.querySelector(\"input[name='cf-turnstile-response']\");"
+            " if (el) el.value = %s; })()"
             % json.dumps(cached))
         return cached
 
@@ -1578,7 +2361,8 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: fl
         if token_value and token_value != current_value:
             logging.debug("Turnstile token acquired (%d chars)",
                            len(token_value or ""))
-            _turnstile_cache_put(sitekey, url, token_value)
+            if use_cache:
+                _turnstile_cache_put(sitekey, url, token_value)
             return token_value
 
         if expired:
@@ -1602,6 +2386,7 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: fl
 async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
                                           deadline: float = None):
     turnstile_token = None
+    allow_cache = _is_anonymous_request(req)
 
     # Try API-based solver first if configured
     solver = _get_captcha_solver()
@@ -1612,20 +2397,24 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
                 "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
             )
             if sitekey:
-                token = _turnstile_cache_get(sitekey, req.url)
+                token = _turnstile_cache_get(sitekey, req.url) if allow_cache else None
                 if token:
                     logging.debug("Turnstile token served from cache")
                 else:
                     logging.info("Attempting API-based Turnstile solve")
                     token = await solver.solve_turnstile(sitekey, req.url)
                 if token:
-                    _turnstile_cache_put(sitekey, req.url, token)
+                    if allow_cache and req.postData is None and req.cmd != 'request.post':
+                        _turnstile_cache_put(sitekey, req.url, token)
                     # Inject the token (json-encoded so any quote or
                     # backslash in it stays inside the JS string literal)
-                    await tab.evaluate(
-                        "document.querySelector(\"input[name='cf-turnstile-response']\").value = %s"
+                    injected = await tab.evaluate(
+                        "(() => { const el = document.querySelector(\"input[name='cf-turnstile-response']\");"
+                        " if (!el) return false; el.value = %s; return true; })()"
                         % json.dumps(token)
                     )
+                    if injected is False:
+                        return None
                     deadline_mono = None
                     if deadline is not None:
                         deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
@@ -1663,7 +2452,8 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
 
         if turnstile_challenge_found:
             turnstile_token = await _get_turnstile_token_async(
-                tab=tab, tabs=req.tabs_till_verify, url=req.url, deadline=deadline)
+                tab=tab, tabs=req.tabs_till_verify, url=req.url, deadline=deadline,
+                use_cache=allow_cache)
         else:
             logging.debug('Turnstile challenge not found')
 
@@ -1686,14 +2476,25 @@ async def _classify_challenge(tab, page_title) -> str:
     return CHALLENGE_TYPE_JS
 
 
+_CHALLENGE_SELECTORS_JS = (
+    '(() => { for (const s of ' + json.dumps(CHALLENGE_SELECTORS) + ') '
+    '{ try { if (document.querySelector(s)) return s; } catch (e) {} } return null; })()'
+)
+
+
 async def _challenge_selector_match(tab):
     """First CHALLENGE_SELECTORS entry present in the tab's DOM, or None.
 
-    Non-matching selectors are tolerated: query_selector returns a
-    falsy result (or raises, which is swallowed), so a normal page -
-    without any challenge selector - is never flagged by a selector
-    like '.cf-turnstile' that merely matches nothing.
+    Tries one JS evaluate first (1 IPC roundtrip instead of 14); falls back
+    to sequential query_selector for fake/legacy tabs whose evaluate returns
+    something other than a matching selector string or None.
     """
+    try:
+        matched = await tab.evaluate(_CHALLENGE_SELECTORS_JS)
+        if matched is None or (isinstance(matched, str) and matched in CHALLENGE_SELECTORS):
+            return matched
+    except Exception:
+        pass
     for selector in CHALLENGE_SELECTORS:
         try:
             if await tab.query_selector(selector):
@@ -1705,13 +2506,7 @@ async def _challenge_selector_match(tab):
 
 async def _challenge_selectors_absent(tab) -> bool:
     """True when no CHALLENGE_SELECTORS element is present in the DOM."""
-    for selector in CHALLENGE_SELECTORS:
-        try:
-            if await tab.query_selector(selector):
-                return False
-        except Exception:
-            continue
-    return True
+    return (await _challenge_selector_match(tab)) is None
 
 
 def _raise_unsolved(challenge_type: str, has_solver: bool):
@@ -1849,7 +2644,7 @@ async def _page_is_challenge(tab) -> bool:
     return _html_is_challenge(info.get('title'), info.get('html'))
 
 
-async def _has_cf_clearance(browser, url: str) -> bool:
+async def _has_cf_clearance(browser, url: str, tab=None) -> bool:
     """True when the browser holds a live cf_clearance cookie for ``url``'s host.
 
     Cloudflare sets cf_clearance before the interstitial DOM fully unwinds,
@@ -1860,7 +2655,14 @@ async def _has_cf_clearance(browser, url: str) -> bool:
         if not host:
             return False
         now = time.time()
-        for cookie in _filter_cookies_for_urls(await browser.cookies.get_all(), url):
+        if tab is not None and hasattr(tab, 'get_cookies'):
+            raw_cookies = await tab.get_cookies([url])
+        else:
+            try:
+                raw_cookies = await browser.cookies.get_all([url])
+            except TypeError:
+                raw_cookies = await browser.cookies.get_all()
+        for cookie in _filter_cookies_for_urls(raw_cookies, url):
             if (cookie.name or '').lower() != 'cf_clearance' or not cookie.value:
                 continue
             raw_domain = (cookie.domain or '').lower()
@@ -1904,6 +2706,7 @@ async def _navigate(tab, url):
 
     tab.add_handler(cdp_page.FrameNavigated, on_frame)
     tab.add_handler(cdp_page.DomContentEventFired, on_ready)
+    tab._blocked_wake = ready.set
     try:
         previous_status = vars(tab).get('_document_status')
         tab._document_status = None
@@ -1916,13 +2719,63 @@ async def _navigate(tab, url):
         if loader:
             lifecycle.mark('document_ready')
             await ready.wait()
+            if vars(tab).get('_blocked_document'):
+                raise Exception('[invalid_url] Browser navigation blocked by URL policy.')
         elif tab._document_status is None:
             # Same-document fragment navigation has no new HTTP response.
             tab._document_status = previous_status
     finally:
+        tab._blocked_wake = None
         tab.remove_handler(cdp_page.FrameNavigated, on_frame)
         tab.remove_handler(cdp_page.DomContentEventFired, on_ready)
     lifecycle.mark('page_processing')
+
+
+def _try_validate_cached_url(url):
+    """Fast-path URL policy check without thread hopping.
+
+    Returns True (safe), False (blocked), or None (uncached DNS lookup needed).
+    """
+    if not isinstance(url, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    authority = parsed.netloc
+    if not authority or any(ch.isspace() or ch == '\\' for ch in authority):
+        return False
+    if parsed.scheme.lower() not in _NAVIGABLE_SCHEMES or not parsed.hostname:
+        return False
+    if ALLOW_PRIVATE_URLS:
+        return True
+    host = parsed.hostname.rstrip('.').lower()
+    if not host or host in _LOCAL_HOSTS or host.endswith('.localhost'):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return not _is_blocked_ip_address(ip)
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(host)
+        if cached is not None and cached[0] > now:
+            return bool(cached[1])
+    return None
+
+
+def _websocket_url_for_validation(url):
+    """Map ws/wss onto http/https so the shared URL policy applies to sockets."""
+    if isinstance(url, str):
+        lowered = url.lower()
+        if lowered.startswith('wss://'):
+            return 'https://' + url[6:]
+        if lowered.startswith('ws://'):
+            return 'http://' + url[5:]
+    return url
 
 
 async def _guard_browser_requests(tab):
@@ -1943,14 +2796,28 @@ async def _guard_browser_requests(tab):
         tab._navigation_enabled = True
     if ALLOW_PRIVATE_URLS:
         return
+    async def _is_allowed(url):
+        verdict = _try_validate_cached_url(url)
+        if verdict is True:
+            return True
+        if verdict is False:
+            return False
+        try:
+            await asyncio.to_thread(_validate_request_url, url)
+            return True
+        except Exception:
+            return False
+
     if '_request_guard' not in vars(tab):
         async def check(event):
-            try:
-                await asyncio.to_thread(_validate_request_url, event.request.url)
-            except Exception:
+            allowed = await _is_allowed(event.request.url)
+            if not allowed:
                 if (event.resource_type == cdp_network.ResourceType.DOCUMENT
                         and event.frame_id == tab._main_frame):
                     tab._blocked_document = True
+                    wake = getattr(tab, '_blocked_wake', None)
+                    if callable(wake):
+                        wake()
                 command = cdp_fetch.fail_request(event.request_id, cdp_network.ErrorReason.BLOCKED_BY_CLIENT)
             else:
                 command = cdp_fetch.continue_request(event.request_id)
@@ -1967,6 +2834,26 @@ async def _guard_browser_requests(tab):
             tab.remove_handler(cdp_fetch.RequestPaused, check)
             raise
         tab._request_guard = check
+    if '_ws_request_guard' not in vars(tab):
+        async def check_ws(event):
+            if await _is_allowed(_websocket_url_for_validation(getattr(event, 'url', ''))):
+                command = cdp_fetch.continue_request(event.request_id)
+            else:
+                command = cdp_fetch.fail_request(
+                    event.request_id, cdp_network.ErrorReason.BLOCKED_BY_CLIENT)
+            try:
+                await tab.send(command)
+            except Exception:
+                logging.debug('WebSocket request ended before dispatch')
+
+        tab.add_handler(cdp_network.WebSocketCreated, check_ws)
+        try:
+            await tab.send(cdp_fetch.enable())
+        except BaseException:
+            with contextlib.suppress(Exception):
+                tab.remove_handler(cdp_network.WebSocketCreated, check_ws)
+            raise
+        tab._ws_request_guard = check_ws
     tab._blocked_document = False
 
 
@@ -2003,7 +2890,7 @@ async def _wait_page_ready(tab, deadline, max_wait=2.0):
                 const rs = String(document.readyState || '');
                 const title = String(document.title || '');
                 const raw = document.documentElement ? String(document.documentElement.outerHTML || '') : '';
-                const strip = (html) => html
+                const strip = (html) => html.slice(0, 32768)
                     .replace(/<!--[\s\S]*?-->/g, ' ')
                     .replace(/<(script|style|noscript|template)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
                     .replace(/<(script|style|noscript|template)\b[^>]*\/>/gi, ' ');
@@ -2047,8 +2934,38 @@ async def _wait_page_ready(tab, deadline, max_wait=2.0):
 
 
 def _is_target_detached_error(error) -> bool:
-    """True when the CDP target navigated away under an evaluate call."""
-    return 'navigated or closed' in str(error).lower()
+    """True when the CDP/Playwright target navigated away under an evaluate call."""
+    msg = str(error).lower()
+    return (
+        'navigated or closed' in msg
+        or 'most likely because of a navigation' in msg
+    )
+
+
+_INSPECT_PAGE_JS = (
+    '(() => {'
+    ' const title = String(document.title || "");'
+    ' const titleLow = title.toLowerCase();'
+    ' let denied = false;'
+    ' for (const s of ' + json.dumps(ACCESS_DENIED_SELECTORS) + ') {'
+    '   try { if (document.querySelector(s)) { denied = true; break; } } catch (e) {}'
+    ' }'
+    ' let chalSel = null;'
+    ' for (const s of ' + json.dumps(CHALLENGE_SELECTORS) + ') {'
+    '   try { if (document.querySelector(s)) { chalSel = s; break; } } catch (e) {}'
+    ' }'
+    ' const isChal = chalSel !== null || ' + json.dumps([t.lower() for t in CHALLENGE_TITLES]) + '.includes(titleLow);'
+    ' const isDenied = denied || ' + json.dumps(ACCESS_DENIED_TITLES) + '.some(t => title.startsWith(t));'
+    ' const out = {title, denied, chalSel, url: String(location.href || ""), ua: String(navigator.userAgent || "")};'
+    ' if (!isChal && !isDenied && %s) {'
+    '   const dt = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : "";'
+    '   out.html = dt + (document.documentElement ? document.documentElement.outerHTML : "");'
+    ' }'
+    ' return JSON.stringify(out);'
+    '})()'
+)
+_INSPECT_PAGE_WITH_HTML_JS = _INSPECT_PAGE_JS % 'true'
+_INSPECT_PAGE_NO_HTML_JS = _INSPECT_PAGE_JS % 'false'
 
 
 async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
@@ -2063,7 +2980,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     disable_media = utils.get_config_disable_media()
     if req.disableMedia is not None:
         disable_media = req.disableMedia
-    if disable_media or vars(tab).get('_media_blocked'):
+    if bool(disable_media) != bool(vars(tab).get('_media_blocked')):
         block_urls = [
             "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.svg", "*.ico",
             "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.SVG", "*.ICO",
@@ -2094,6 +3011,9 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     lifecycle.mark('navigation')
     logging.debug("Navigating to... %s", log_redact.redact_url(req.url))
     turnstile_token = None
+    # Backstop for direct callers: command handlers already validated
+    # req.url (populating the DNS cache), but never navigate unvalidated.
+    await asyncio.to_thread(_validate_request_url, req.url)
 
     if method == "POST":
         await _post_request_async(req, tab)
@@ -2111,40 +3031,80 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     if vars(tab).get('_blocked_document'):
         raise Exception('[invalid_url] Browser navigation blocked by URL policy.')
     if utils.get_config_log_html():
-        page_source = await tab.get_content()
-        logging.debug(f"Response HTML:\n{page_source}")
-    page_title = await tab.evaluate("document.title")
+        log_html = True
+    else:
+        log_html = False
+    want_html = not req.returnOnlyCookies and not (req.waitInSeconds and req.waitInSeconds > 0)
+    raw_snap = None
+    fast_snap = None
+    try:
+        raw_snap = await tab.evaluate(_INSPECT_PAGE_WITH_HTML_JS if want_html else _INSPECT_PAGE_NO_HTML_JS)
+        if isinstance(raw_snap, str) and raw_snap.startswith('{'):
+            parsed_snap = json.loads(raw_snap)
+            if isinstance(parsed_snap, dict) and 'title' in parsed_snap and 'chalSel' in parsed_snap:
+                fast_snap = parsed_snap
+    except Exception:
+        fast_snap = None
 
-    # Find access denied titles
-    for title in ACCESS_DENIED_TITLES:
-        if page_title and page_title.startswith(title):
-            raise Exception('[ip_banned] Cloudflare has blocked this request. '
-                            'Probably your IP is banned for this site, check in your web browser.')
-    # Find access denied selectors
-    for selector in ACCESS_DENIED_SELECTORS:
-        try:
-            el = await tab.query_selector(selector)
-            if el:
-                raise Exception('Cloudflare has blocked this request. '
+    if fast_snap is not None:
+        if log_html and 'html' in fast_snap:
+            logging.debug(f"Response HTML:\n{fast_snap['html']}")
+        page_title = fast_snap.get('title') or ''
+        for title in ACCESS_DENIED_TITLES:
+            if page_title and page_title.startswith(title):
+                raise Exception('[ip_banned] Cloudflare has blocked this request. '
                                 'Probably your IP is banned for this site, check in your web browser.')
-        except Exception as e:
-            if 'Cloudflare has blocked' in str(e):
-                raise
-            continue
+        if fast_snap.get('denied'):
+            raise Exception('Cloudflare has blocked this request. '
+                            'Probably your IP is banned for this site, check in your web browser.')
+        challenge_found = False
+        for title in CHALLENGE_TITLES:
+            if page_title and title.lower() == page_title.lower():
+                challenge_found = True
+                logging.info("Challenge detected. Title found")
+                break
+        if not challenge_found and fast_snap.get('chalSel') is not None:
+            challenge_found = True
+            logging.info("Challenge detected. Selector found: " + str(fast_snap['chalSel']))
+    else:
+        if log_html:
+            page_source = await tab.get_content()
+            logging.debug(f"Response HTML:\n{page_source}")
+        if isinstance(raw_snap, str) and not raw_snap.startswith('{'):
+            page_title = raw_snap
+        else:
+            page_title = await tab.evaluate("document.title")
 
-    # Find challenge by title
-    challenge_found = False
-    for title in CHALLENGE_TITLES:
-        if page_title and title.lower() == page_title.lower():
-            challenge_found = True
-            logging.info("Challenge detected. Title found")
-            break
-    if not challenge_found:
-        # Find challenge by selectors
-        found_selector = await _challenge_selector_match(tab)
-        if found_selector is not None:
-            challenge_found = True
-            logging.info("Challenge detected. Selector found: " + found_selector)
+        # Find access denied titles
+        for title in ACCESS_DENIED_TITLES:
+            if page_title and page_title.startswith(title):
+                raise Exception('[ip_banned] Cloudflare has blocked this request. '
+                                'Probably your IP is banned for this site, check in your web browser.')
+        # Find access denied selectors
+        for selector in ACCESS_DENIED_SELECTORS:
+            try:
+                el = await tab.query_selector(selector)
+                if el:
+                    raise Exception('Cloudflare has blocked this request. '
+                                    'Probably your IP is banned for this site, check in your web browser.')
+            except Exception as e:
+                if 'Cloudflare has blocked' in str(e):
+                    raise
+                continue
+
+        # Find challenge by title
+        challenge_found = False
+        for title in CHALLENGE_TITLES:
+            if page_title and title.lower() == page_title.lower():
+                challenge_found = True
+                logging.info("Challenge detected. Title found")
+                break
+        if not challenge_found:
+            # Find challenge by selectors
+            found_selector = await _challenge_selector_match(tab)
+            if found_selector is not None:
+                challenge_found = True
+                logging.info("Challenge detected. Selector found: " + found_selector)
 
     attempt = 0
     if challenge_found:
@@ -2161,12 +3121,26 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         verify_clicks = 0
         # Snapshot any pre-existing clearance: only a cookie minted during
         # this solve may serve as the clearance exit signal below.
-        clearance_at_start = await _has_cf_clearance(browser, req.url)
+        clearance_at_start = await _has_cf_clearance(browser, req.url, tab=tab)
         clearance_persist_since = None
         stale_clearance_reload_done = False
         await _wait_page_ready(tab, deadline)
         while True:
             attempt += 1
+
+            # Read title once per iteration for Turnstile, clearance, and block checks.
+            try:
+                current_title = await tab.evaluate("document.title")
+                title_is_challenge = any(
+                    title.lower() == (current_title or '').lower() for title in CHALLENGE_TITLES)
+                if any((current_title or '').startswith(t) for t in ACCESS_DENIED_TITLES):
+                    raise Exception('[ip_banned] Cloudflare has blocked this request. '
+                                    'Probably your IP is banned for this site, check in your web browser.')
+            except Exception as e:
+                if '[ip_banned]' in str(e):
+                    raise
+                current_title = ''
+                title_is_challenge = True
 
             # An embedded Turnstile widget keeps its iframe after solving, so
             # the "selectors gone" test below can never clear it.  A token in
@@ -2175,10 +3149,10 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             # not turn an unsolved page into a success.  Checked before the
             # deadline so a token acquired on the last cycle still counts.
             if challenge_type == CHALLENGE_TYPE_TURNSTILE:
-                token_value = await _read_turnstile_token(tab)
-                current_title = await tab.evaluate("document.title")
-                title_is_challenge = any(
-                    title.lower() == (current_title or '').lower() for title in CHALLENGE_TITLES)
+                try:
+                    token_value = await _read_turnstile_token(tab)
+                except Exception:
+                    token_value = ''
                 if token_value and not title_is_challenge:
                     turnstile_token = token_value
                     logging.info("Turnstile token detected in the page (%d chars)",
@@ -2189,24 +3163,18 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             # let us through, even while interstitial DOM remnants linger.
             # The challenge title must be gone: in a reused session a stale
             # clearance from an earlier solve must not fake success here.
-            try:
-                current_title = await tab.evaluate("document.title")
-                title_is_challenge = any(
-                    title.lower() == (current_title or '').lower() for title in CHALLENGE_TITLES)
-            except Exception:
-                title_is_challenge = True
             if not title_is_challenge and not clearance_at_start \
-                    and await _has_cf_clearance(browser, req.url):
+                    and await _has_cf_clearance(browser, req.url, tab=tab):
                 logging.info("cf_clearance cookie present; challenge cleared")
                 break
-            # Stale-clearance recovery: if clearance is present but the
-            # challenge page persists ~5s, reload the tab ONCE within the
+            # Stale-clearance recovery (GET only): if clearance is present but
+            # the challenge page persists ~5s, reload the tab ONCE within the
             # existing deadline (never extend it) and continue.
-            if not title_is_challenge:
+            if not title_is_challenge or method == 'POST':
                 clearance_persist_since = None
             else:
                 try:
-                    has_clearance = await _has_cf_clearance(browser, req.url)
+                    has_clearance = await _has_cf_clearance(browser, req.url, tab=tab)
                 except Exception:
                     has_clearance = False
                 if has_clearance:
@@ -2265,16 +3233,18 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                     if selectors_gone and await _challenge_scripts_gone(tab):
                         # Clearance grace: selectors/scripts gone but cf_clearance
                         # may not be minted yet. Wait up to 5s (capped by remaining
-                        # budget) for it before declaring solved.
-                        grace_end = min(time.monotonic() + 5.0,
-                                        time.monotonic() + max(0.0, deadline - time.time()))
-                        while not (not clearance_at_start and await _has_cf_clearance(browser, req.url)):
-                            if time.monotonic() >= grace_end or time.time() >= deadline:
-                                break
-                            try:
-                                await asyncio.sleep(min(0.1, grace_end - time.monotonic()))
-                            except Exception:
-                                break
+                        # budget) for it before declaring solved. Only wait when
+                        # clearance was not already present before this solve.
+                        if not clearance_at_start:
+                            grace_end = min(time.monotonic() + 5.0,
+                                            time.monotonic() + max(0.0, deadline - time.time()))
+                            while not await _has_cf_clearance(browser, req.url, tab=tab):
+                                if time.monotonic() >= grace_end or time.time() >= deadline:
+                                    break
+                                try:
+                                    await asyncio.sleep(min(0.1, grace_end - time.monotonic()))
+                                except Exception:
+                                    break
                         break
                 except Exception as e:
                     if not _is_target_detached_error(e):
@@ -2300,7 +3270,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         verify_clicks += 1
                     else:
                         # No iframe yet: retry shortly without burning the 4-click budget.
-                        last_click_at = now - 5
+                        last_click_at = now - max(0, cooldown - 3)
                 except asyncio.TimeoutError:
                     last_click_at = now
                     logging.debug("Verify click cycle cut short by the deadline")
@@ -2315,15 +3285,18 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
                     )
                     if sitekey:
-                        token = _turnstile_cache_get(sitekey, req.url)
+                        allow_cache = _is_anonymous_request(req) and method != 'POST' and req.postData is None
+                        token = _turnstile_cache_get(sitekey, req.url) if allow_cache else None
                         if token:
                             logging.debug("Turnstile token served from cache")
                         else:
                             token = await solver.solve_turnstile(sitekey, req.url)
                         if token:
-                            _turnstile_cache_put(sitekey, req.url, token)
+                            if allow_cache:
+                                _turnstile_cache_put(sitekey, req.url, token)
                             await tab.evaluate(
-                                "document.querySelector(\"input[name='cf-turnstile-response']\").value = %s"
+                                "(() => { const el = document.querySelector(\"input[name='cf-turnstile-response']\");"
+                                " if (el) el.value = %s; })()"
                                 % json.dumps(token)
                             )
                             deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
@@ -2375,7 +3348,12 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
     lifecycle.mark('response')
     challenge_res = ChallengeResolutionResultT({})
-    challenge_res.url = await tab.evaluate("window.location.href")
+    use_fast_snap = (fast_snap is not None and not challenge_found
+                     and not (not req.returnOnlyCookies and req.waitInSeconds and req.waitInSeconds > 0))
+    if use_fast_snap and fast_snap.get('url'):
+        challenge_res.url = fast_snap['url']
+    else:
+        challenge_res.url = await tab.evaluate("window.location.href")
     if not ALLOW_PRIVATE_URLS and (vars(tab).get('_blocked_document') or
                                    not challenge_res.url.startswith(('http://', 'https://'))):
         raise Exception('[invalid_url] Browser did not reach an allowed document.')
@@ -2385,8 +3363,13 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
     # Get cookies
     try:
+        if hasattr(tab, 'get_cookies'):
+            cookie_urls = [req.url] if challenge_res.url == req.url else [req.url, challenge_res.url]
+            raw_cookies = await tab.get_cookies(cookie_urls)
+        else:
+            raw_cookies = await browser.cookies.get_all()
         all_cookies = _filter_cookies_for_urls(
-            await browser.cookies.get_all(),
+            raw_cookies,
             req.url,
             challenge_res.url,
         )
@@ -2407,16 +3390,28 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         logging.debug("Error getting cookies: %s", type(e).__name__)
         challenge_res.cookies = []
 
-    try:
-        challenge_res.userAgent = await tab.evaluate('navigator.userAgent')
-    except Exception:
-        challenge_res.userAgent = utils.get_user_agent()
+    if use_fast_snap and fast_snap.get('ua'):
+        challenge_res.userAgent = fast_snap['ua']
+        try:
+            tab._cached_ua = fast_snap['ua']
+        except Exception:
+            pass
+    elif getattr(tab, '_cached_ua', None):
+        challenge_res.userAgent = tab._cached_ua
+    else:
+        try:
+            challenge_res.userAgent = await tab.evaluate('navigator.userAgent')
+            tab._cached_ua = challenge_res.userAgent
+        except Exception:
+            challenge_res.userAgent = utils.get_user_agent()
     challenge_res.turnstile_token = turnstile_token
 
     if not req.returnOnlyCookies:
         challenge_res.headers = {}
-
-        challenge_res.response = await tab.get_content()
+        if use_fast_snap and 'html' in fast_snap:
+            challenge_res.response = fast_snap['html']
+        else:
+            challenge_res.response = await tab.get_content()
 
     if req.returnScreenshot:
         lifecycle.mark('screenshot')

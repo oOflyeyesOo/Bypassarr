@@ -9,6 +9,7 @@ Rules under test:
     cookie-only or tabs_till_verify never take the probe.
 """
 
+import socket
 import sys
 import types
 import unittest
@@ -60,6 +61,8 @@ class ProbeUrllibTests(unittest.TestCase):
 
         with mock.patch.object(svc, '_probe_worker', threading.local()), \
                 mock.patch.object(svc, '_new_probe_opener', wraps=svc._new_probe_opener) as build, \
+                mock.patch('socket.getaddrinfo', return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))]), \
                 mock.patch.object(urllib.request.OpenerDirector, 'open') as send:
             response = send.return_value.__enter__.return_value
             response.read.return_value = b'ok'
@@ -107,9 +110,20 @@ class ProbeCurlCffiTests(unittest.TestCase):
         self.assertEqual(res.solution.status, 200)
         self.assertEqual(res.solution.url, 'https://example.com/final')
         self.assertEqual(res.solution.cookies[0]['name'], 'cf_clearance')
-        mock_validate.assert_called_once_with('https://example.com/final')
-        self.assertEqual(calls[0][1]['impersonate'], 'chrome')
+        self.assertEqual(
+            [call.args[0] for call in mock_validate.call_args_list],
+            ['https://example.com/start', 'https://example.com/final'])
+        self.assertEqual(calls[0][1]['impersonate'], 'firefox')
         self.assertFalse(calls[0][1]['allow_redirects'])
+
+    def test_probe_impersonation_matches_firefox_engine(self):
+        self.assertEqual(svc.HTTP_PROBE_IMPERSONATE, 'firefox')
+        try:
+            from curl_cffi.requests.impersonate import BrowserTypeLiteral
+        except ImportError:
+            return
+        import typing
+        self.assertIn(svc.HTTP_PROBE_IMPERSONATE, typing.get_args(BrowserTypeLiteral))
 
     def test_curl_cffi_blocks_private_redirect(self):
         class _FakeResp:
@@ -122,6 +136,8 @@ class ProbeCurlCffiTests(unittest.TestCase):
         fake_pkg = types.SimpleNamespace(requests=fake_requests)
         with mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
                 mock.patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+                mock.patch('socket.getaddrinfo', return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))]), \
                 mock.patch.object(svc.utils, 'get_user_agent', return_value='TestUA/1.0'):
             res = svc._probe_without_browser(V1RequestBase({'url': 'https://example.com/start'}))
 
@@ -138,6 +154,45 @@ class ProbeCurlCffiTests(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertEqual(res.solution.response, '<html>urllib ok</html>')
         mock_urllib.assert_called_once()
+
+
+class ProbeInitialUrlValidationTests(unittest.TestCase):
+    _PRIVATE_HOSTS = ('probe-private.example', 'probe-curl-private.example')
+
+    def setUp(self):
+        for host in self._PRIVATE_HOSTS:
+            svc._DNS_CACHE.pop(host, None)
+            self.addCleanup(svc._DNS_CACHE.pop, host, None)
+
+    @staticmethod
+    def _private_getaddrinfo(host, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.9', 0))]
+
+    def test_urllib_probe_rejects_private_resolving_initial_url(self):
+        with mock.patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+                mock.patch('socket.getaddrinfo', side_effect=self._private_getaddrinfo), \
+                mock.patch.object(svc, '_new_probe_opener') as build_opener:
+            with self.assertRaisesRegex(Exception, r'\[invalid_url\]'):
+                svc._probe_fetch_urllib('https://probe-private.example/', {}, 1)
+        build_opener.assert_not_called()
+
+    def test_curl_cffi_probe_rejects_private_resolving_initial_url(self):
+        calls = []
+        fake_requests = types.SimpleNamespace(get=lambda url, **kwargs: calls.append(url))
+        fake_pkg = types.SimpleNamespace(requests=fake_requests)
+        with mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
+                mock.patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+                mock.patch('socket.getaddrinfo', side_effect=self._private_getaddrinfo):
+            with self.assertRaisesRegex(Exception, r'\[invalid_url\]'):
+                svc._probe_fetch_curl_cffi('https://probe-curl-private.example/', {}, 1)
+        self.assertEqual(calls, [])
+
+    def test_probes_reject_private_ip_literal_initial_url(self):
+        with mock.patch.object(svc, 'ALLOW_PRIVATE_URLS', False):
+            with self.assertRaisesRegex(Exception, r'\[invalid_url\]'):
+                svc._probe_fetch_urllib('http://127.0.0.1:8191/', {}, 1)
+            with self.assertRaisesRegex(Exception, r'\[invalid_url\]'):
+                svc._probe_fetch_curl_cffi('http://127.0.0.1:8191/', {}, 1)
 
 
 if __name__ == '__main__':

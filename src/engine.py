@@ -12,10 +12,10 @@ import itertools
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
-from nodriver.cdp import fetch as cdp_fetch
-from nodriver.cdp import input_ as cdp_input
-from nodriver.cdp import network as cdp_network
-from nodriver.cdp import page as cdp_page
+from cdp_shim import fetch as cdp_fetch
+from cdp_shim import input_ as cdp_input
+from cdp_shim import network as cdp_network
+from cdp_shim import page as cdp_page
 
 from camoucat.async_api import AsyncCamoucat
 
@@ -24,15 +24,12 @@ _MOUSE_BUTTONS = {cdp_input.MouseButton.LEFT: 'left',
                   cdp_input.MouseButton.MIDDLE: 'middle'}
 
 
-def _module_stem(command):
-    filename = getattr(getattr(command, 'gi_code', None), 'co_filename', '') or ''
-    return filename.replace('\\', '/').rsplit('/', 1)[-1].removesuffix('.py')
-
-
 _CHALLENGE_HOSTS = ('challenges.cloudflare.com',)
 
 
 def _is_challenge_host(url):
+    if 'challenges.cloudflare.com' not in url:
+        return False
     host = urlparse(url).hostname or ''
     return any(host == name or host.endswith('.' + name) for name in _CHALLENGE_HOSTS)
 
@@ -53,11 +50,15 @@ class EngineTab:
         self._page = page
         self._listeners = []
         self._request_guard = None
+        self._ws_guard = None
+        self._ws_routes = {}
+        self._ws_route_installed = False
         self._routes = {}
         self._route_ids = itertools.count(1)
         self._route_installed = False
-        self._block_route_installed = False
         self._blocked_patterns = []
+        self._blocked_exts = frozenset()
+        self._blocked_globs = []
 
     @property
     def context(self):
@@ -118,11 +119,21 @@ class EngineTab:
         return await self._page.content()
 
     async def close(self):
-        await self._page.close()
+        context = self.context
+        if context in self._owner.contexts:
+            self._owner.contexts.remove(context)
         try:
-            await self.context.close()
-        except Exception:
-            pass
+            await self._page.close()
+        finally:
+            self._listeners.clear()
+            self._routes.clear()
+            self._request_guard = None
+            self._ws_guard = None
+            self._ws_routes.clear()
+            try:
+                await context.close()
+            except Exception:
+                pass
 
     # -- event plumbing ------------------------------------------------
     def add_handler(self, event_type, callback):
@@ -148,12 +159,18 @@ class EngineTab:
                     response=SimpleNamespace(url=response.url, status=response.status)))
             self._page.on('response', listener)
             self._listeners.append((event_type, callback, 'response', listener))
+        elif event_type is cdp_network.WebSocketCreated:
+            self._ws_guard = callback
         elif event_type is cdp_fetch.RequestPaused:
             self._request_guard = callback
         else:
             raise NotImplementedError(f'add_handler({event_type!r})')
 
     def remove_handler(self, event_type, callback):
+        if event_type is cdp_network.WebSocketCreated:
+            if self._ws_guard is callback:
+                self._ws_guard = None
+            return
         if event_type is cdp_fetch.RequestPaused:
             if self._request_guard is callback:
                 self._request_guard = None
@@ -165,71 +182,100 @@ class EngineTab:
 
     # -- command translation -------------------------------------------
     async def send(self, command):
-        stem = _module_stem(command)
-        name = getattr(getattr(command, 'gi_code', None), 'co_qualname', '')
-        args = command.gi_frame.f_locals if getattr(command, 'gi_frame', None) else {}
+        cmd = next(command)
+        method = cmd['method']
+        params = cmd.get('params') or {}
+        command.close()
 
-        if stem == 'page' and name == 'navigate':
-            await self._page.goto(args['url'], wait_until='commit')
-            return 'main', 'loader', None
-        if stem == 'page' and name == 'capture_screenshot':
+        if method == 'Page.navigate':
+            target = params['url']
+            current = getattr(self._page, 'url', '') or ''
+            same_doc = (
+                bool(current)
+                and '#' in target
+                and current.split('#', 1)[0] == target.split('#', 1)[0]
+            )
+            await self._page.goto(target, wait_until='commit')
+            return 'main', (None if same_doc else 'loader'), None
+        if method == 'Page.captureScreenshot':
             return base64.b64encode(await self._page.screenshot()).decode()
-        if stem == 'page' and name == 'bring_to_front':
+        if method == 'Page.bringToFront':
             await self._page.bring_to_front()
             return None
-        if stem == 'page' and name == 'get_frame_tree':
+        if method == 'Page.getFrameTree':
             return SimpleNamespace(frame=SimpleNamespace(id_='main'))
-        if stem == 'page' and name == 'enable':
+        if method in ('Page.enable', 'Network.enable', 'Network.setBypassServiceWorker'):
             return None
-        if stem == 'network' and name == 'enable':
+        if method == 'Network.setBlockedURLs':
+            await self._set_blocked_urls(params.get('urls') or [])
             return None
-        if stem == 'network' and name == 'set_bypass_service_worker':
+        if method in ('Storage.setCookies', 'Network.setCookies'):
+            await self._set_cookies(params.get('cookies') or [])
             return None
-        if stem == 'network' and name == 'set_blocked_ur_ls':
-            patterns = args.get('url_patterns') or args.get('urls') or []
-            await self._set_blocked_urls(patterns)
-            return None
-        if name == 'set_cookies' and stem in ('storage', 'network'):
-            await self._set_cookies(args.get('cookies') or [])
-            return None
-        if stem == 'fetch' and name == 'enable':
+        if method == 'Fetch.enable':
             await self._install_route()
+            await self._install_ws_route()
             return None
-        if stem == 'fetch' and name in ('fail_request', 'continue_request'):
-            route = self._routes.pop(args.get('request_id'), None)
+        if method in ('Fetch.failRequest', 'Fetch.continueRequest'):
+            ws_route = self._ws_routes.pop(params.get('requestId'), None)
+            if ws_route is not None:
+                if method == 'Fetch.failRequest':
+                    await ws_route.close()
+                else:
+                    ws_route.connect_to_server()
+                return None
+            route = self._routes.pop(params.get('requestId'), None)
             if route is not None:
-                if name == 'fail_request':
+                if method == 'Fetch.failRequest':
                     await route.abort()
                 else:
                     await route.continue_()
             return None
-        if stem == 'input_' and name == 'dispatch_mouse_event':
-            kind = args.get('type_')
-            button = _MOUSE_BUTTONS.get(args.get('button'), 'left')
+        if method == 'Input.dispatchMouseEvent':
+            kind = params.get('type_')
+            button = _MOUSE_BUTTONS.get(params.get('button'), 'left')
             if kind == 'mouseMoved':
-                await self._page.mouse.move(args['x'], args['y'])
+                await self._page.mouse.move(params['x'], params['y'])
             elif kind == 'mousePressed':
                 await self._page.mouse.down(button=button)
             elif kind == 'mouseReleased':
                 await self._page.mouse.up(button=button)
             return None
-        if stem == 'input_' and name == 'dispatch_key_event':
-            kind = args.get('type_')
+        if method == 'Input.dispatchKeyEvent':
+            kind = params.get('type_')
             if kind == 'keyDown':
-                await self._page.keyboard.down(args['key'])
+                await self._page.keyboard.down(params['key'])
             elif kind == 'keyUp':
-                await self._page.keyboard.up(args['key'])
+                await self._page.keyboard.up(params['key'])
             return None
-        raise NotImplementedError(f'send({stem}.{name})')
+        raise NotImplementedError(f'send({method})')
 
     # -- route-backed operations ---------------------------------------
     async def _install_route(self):
+        """Install a single catch-all route handling both URL blocking and SSRF guard."""
         if self._route_installed:
             return
-        self._route_installed = True
 
         async def handle(route):
             request = route.request
+            if self._blocked_exts or self._blocked_globs:
+                url_low = request.url.lower()
+                if not _is_challenge_host(url_low):
+                    path = url_low.split('?', 1)[0].split('#', 1)[0]
+                    dot = path.rfind('.')
+                    if (dot != -1 and path[dot + 1:] in self._blocked_exts) or any(
+                            fnmatch.fnmatch(url_low, pattern) for pattern in self._blocked_globs):
+                        try:
+                            await route.abort()
+                        except Exception:
+                            pass
+                        return
+            if self._request_guard is None:
+                try:
+                    await route.continue_()
+                except Exception:
+                    pass
+                return
             request_id = next(self._route_ids)
             self._routes[request_id] = route
             event = SimpleNamespace(
@@ -239,41 +285,111 @@ class EngineTab:
                                else cdp_network.ResourceType.OTHER),
                 frame_id=('main' if request.frame == self._page.main_frame else 'sub'),
                 request_id=request_id)
+            guard_failed = False
             try:
-                if self._request_guard is not None:
-                    await self._request_guard(event)
+                await self._request_guard(event)
+            except BaseException:
+                guard_failed = True
+                raise
             finally:
                 leftover = self._routes.pop(request_id, None)
                 if leftover is not None:
-                    await leftover.continue_()
+                    try:
+                        if guard_failed or self._request_guard is not None:
+                            await leftover.abort()
+                        else:
+                            await leftover.continue_()
+                    except Exception:
+                        pass
 
         await self._page.route('**/*', handle)
+        self._route_installed = True
+
+    async def _install_ws_route(self):
+        """Bridge page.route_web_socket to the WebSocketCreated guard callback.
+
+        The callback decides via Fetch.continueRequest (connect_to_server)
+        or Fetch.failRequest (close), mirroring the HTTP route guard. If a
+        callback never sends a command, an uneventful guard means allowed.
+        """
+        if self._ws_route_installed or self._ws_guard is None:
+            return
+        route_web_socket = getattr(self._page, 'route_web_socket', None)
+        if route_web_socket is None:
+            return
+
+        async def handle(ws_route):
+            if self._ws_guard is None:
+                try:
+                    ws_route.connect_to_server()
+                except Exception:
+                    pass
+                return
+            request_id = next(self._route_ids)
+            self._ws_routes[request_id] = ws_route
+            event = SimpleNamespace(url=ws_route.url, request_id=request_id)
+            guard_failed = False
+            try:
+                await self._ws_guard(event)
+            except BaseException:
+                guard_failed = True
+                raise
+            finally:
+                leftover = self._ws_routes.pop(request_id, None)
+                if leftover is not None:
+                    try:
+                        if guard_failed:
+                            await leftover.close()
+                        else:
+                            leftover.connect_to_server()
+                    except Exception:
+                        pass
+
+        await route_web_socket('**/*', handle)
+        self._ws_route_installed = True
 
     async def _set_blocked_urls(self, urls):
         self._blocked_patterns = list(urls)
-        if self._block_route_installed:
-            return
-        self._block_route_installed = True
+        self._blocked_exts = frozenset(
+            p.lower()[2:] for p in self._blocked_patterns
+            if p.startswith('*.') and '*' not in p[2:] and '?' not in p[2:]
+        )
+        self._blocked_globs = [
+            p.lower() for p in self._blocked_patterns
+            if not (p.startswith('*.') and '*' not in p[2:] and '?' not in p[2:])
+        ]
+        if self._blocked_exts or self._blocked_globs:
+            await self._install_route()
 
-        async def handle(route):
-            url = route.request.url.lower()
-            if not _is_challenge_host(url) and any(
-                    fnmatch.fnmatch(url, pattern.lower()) for pattern in self._blocked_patterns):
-                await route.abort()
-            else:
-                await route.fallback()
-
-        await self._page.route('**/*', handle)
+    async def get_cookies(self, urls=None):
+        """Read cookies scoped to this tab's context (and optional URL list)."""
+        raw = await (self.context.cookies(urls) if urls else self.context.cookies())
+        out = []
+        for cookie in raw:
+            same_site = cookie.get('sameSite')
+            out.append(SimpleNamespace(
+                name=cookie.get('name', ''),
+                value=cookie.get('value', ''),
+                domain=cookie.get('domain', ''),
+                path=cookie.get('path', '/'),
+                expires=cookie.get('expires'),
+                http_only=bool(cookie.get('httpOnly')),
+                secure=bool(cookie.get('secure')),
+                same_site=SimpleNamespace(value=same_site) if same_site else None))
+        return out
 
     async def _set_cookies(self, cookies):
         translated = []
         for cookie in cookies:
-            entry = {'name': cookie.name, 'value': cookie.value,
-                     'path': cookie.path or '/'}
-            if getattr(cookie, 'url', None):
+            entry = {'name': cookie.name, 'value': cookie.value}
+            if getattr(cookie, 'domain', None):
+                entry['domain'] = cookie.domain
+                entry['path'] = cookie.path or '/'
+            elif getattr(cookie, 'url', None):
                 entry['url'] = cookie.url
             else:
-                entry['domain'] = cookie.domain or ''
+                entry['domain'] = ''
+                entry['path'] = cookie.path or '/'
             translated.append(entry)
         await self.context.add_cookies(translated)
 
@@ -284,11 +400,11 @@ class CookieJar:
     def __init__(self, owner):
         self._owner = owner
 
-    async def get_all(self):
+    async def get_all(self, urls=None):
         cookies = []
         for context in list(self._owner.contexts):
             try:
-                raw = await context.cookies()
+                raw = await (context.cookies(urls) if urls else context.cookies())
             except Exception:
                 continue
             for cookie in raw:
@@ -333,21 +449,39 @@ class EngineBrowser:
     async def start(self):
         self._launch_cm = AsyncCamoucat(headless=self._headless, **self._launch_options)
         self._browser = await self._launch_cm.__aenter__()
-        self._main_tab = await self.create_context()
+        try:
+            self._main_tab = await self.create_context()
+        except BaseException:
+            await self.close()
+            raise
         return self
 
-    async def create_context(self, url='about:blank'):
-        context = await self._browser.new_context(**self._context_options)
+    async def create_context(self, url='about:blank', proxy=None):
+        opts = dict(self._context_options)
+        if proxy is not None:
+            opts['proxy'] = proxy
+        context = await self._browser.new_context(**opts)
         self.contexts.append(context)
-        tab = EngineTab(self, await context.new_page())
-        if url and url != 'about:blank':
-            await tab.get(url)
-        return tab
+        try:
+            tab = EngineTab(self, await context.new_page())
+            if url and url != 'about:blank':
+                await tab.get(url)
+            return tab
+        except BaseException:
+            try:
+                await context.close()
+            except Exception:
+                pass
+            if context in self.contexts:
+                self.contexts.remove(context)
+            raise
 
     async def close(self):
         if self._browser is None:
             return
         browser, self._browser = self._browser, None
+        self.contexts.clear()
+        self._main_tab = None
         try:
             await browser.close()
         finally:

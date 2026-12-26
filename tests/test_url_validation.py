@@ -1,7 +1,9 @@
 """Offline tests for URL and proxy validation (SSRF hardening)."""
+import asyncio
 import socket
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, 'src')
@@ -140,6 +142,71 @@ class CommandValidationTest(unittest.TestCase):
              patch('socket.getaddrinfo', side_effect=_fake_getaddrinfo_public):
             svc._validate_proxy({'url': 'socks5://[2001:4860:4860::8888]:1080'})
             svc._validate_request_url('https://example.com/a b')
+
+
+class WebSocketGuardTests(unittest.IsolatedAsyncioTestCase):
+    class _FakeTab:
+        def __init__(self):
+            self._navigation_enabled = True
+            self._main_frame = 'main'
+            self.handlers = {}
+            self.sent = []
+
+        def add_handler(self, event_type, callback):
+            self.handlers[event_type] = callback
+
+        def remove_handler(self, event_type, callback):
+            if self.handlers.get(event_type) is callback:
+                del self.handlers[event_type]
+
+        async def send(self, command):
+            self.sent.append(list(command))
+
+    async def _guarded_tab(self):
+        tab = self._FakeTab()
+        await svc._guard_browser_requests(tab)
+        return tab
+
+    async def test_websocket_to_private_ip_is_failed(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False):
+            tab = await self._guarded_tab()
+            handler = tab.handlers[svc.cdp_network.WebSocketCreated]
+            await handler(SimpleNamespace(
+                url='ws://127.0.0.1:9000/socket', request_id='ws-1'))
+        self.assertEqual(tab.sent[-1], [{
+            'method': 'Fetch.failRequest',
+            'params': {'requestId': 'ws-1', 'errorReason': 'BlockedByClient'}}])
+
+    async def test_websocket_to_public_ip_continues(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False):
+            tab = await self._guarded_tab()
+            handler = tab.handlers[svc.cdp_network.WebSocketCreated]
+            await handler(SimpleNamespace(
+                url='wss://[2606:4700:4700::1111]/socket', request_id='ws-2'))
+        self.assertEqual(tab.sent[-1], [{
+            'method': 'Fetch.continueRequest',
+            'params': {'requestId': 'ws-2'}}])
+
+    async def test_websocket_hostname_resolving_private_is_failed(self):
+        host = 'ws-private.example'
+        svc._DNS_CACHE.pop(host, None)
+        self.addCleanup(svc._DNS_CACHE.pop, host, None)
+
+        def private_getaddrinfo(name, *args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.9', 0))]
+
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+                patch('socket.getaddrinfo', side_effect=private_getaddrinfo):
+            tab = await self._guarded_tab()
+            handler = tab.handlers[svc.cdp_network.WebSocketCreated]
+            await handler(SimpleNamespace(
+                url='wss://ws-private.example/socket', request_id='ws-3'))
+        self.assertEqual(tab.sent[-1][0]['method'], 'Fetch.failRequest')
+
+    async def test_no_websocket_guard_when_private_urls_allowed(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', True):
+            tab = await self._guarded_tab()
+        self.assertNotIn(svc.cdp_network.WebSocketCreated, tab.handlers)
 
 
 if __name__ == '__main__':

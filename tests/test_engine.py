@@ -4,10 +4,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 import engine as engine_module
-from nodriver.cdp import fetch as cdp_fetch
-from nodriver.cdp import input_ as cdp_input
-from nodriver.cdp import network as cdp_network
-from nodriver.cdp import page as cdp_page
+from cdp_shim import fetch as cdp_fetch
+from cdp_shim import input_ as cdp_input
+from cdp_shim import network as cdp_network
+from cdp_shim import page as cdp_page
 
 from engine import EngineTab
 
@@ -76,6 +76,7 @@ class FakePage:
         self.events = []
         self.listeners = {}
         self.route_handlers = []
+        self.ws_route_handlers = []
         self.screenshot_bytes = b'shot'
         self.mouse = FakeMouse()
         self.keyboard = FakeKeyboard()
@@ -91,6 +92,9 @@ class FakePage:
 
     async def route(self, pattern, handler):
         self.route_handlers.append(handler)
+
+    async def route_web_socket(self, pattern, handler):
+        self.ws_route_handlers.append(handler)
 
     async def goto(self, url, wait_until=None):
         self.calls.append(('goto', url, wait_until))
@@ -425,6 +429,19 @@ class FakeRoute:
         self.actions.append('fallback')
 
 
+class FakeWsRoute:
+    def __init__(self, url):
+        self.url = url
+        self.actions = []
+
+    async def close(self):
+        self.actions.append('close')
+
+    def connect_to_server(self):
+        self.actions.append('connect')
+        return self
+
+
 class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
     def make_tab(self):
         return EngineTab(SimpleNamespace(contexts=[]), FakePage())
@@ -460,7 +477,7 @@ class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
         await handler(blocked)
         await handler(allowed)
         self.assertEqual(blocked.actions, ['abort'])
-        self.assertEqual(allowed.actions, ['fallback'])
+        self.assertEqual(allowed.actions, ['continue'])
 
     async def test_send_set_cookies_adds_to_context(self):
         tab = self.make_tab()
@@ -468,7 +485,7 @@ class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
             cdp_network.CookieParam(name='cf_clearance', value='x',
                                     url='https://site.test/', path='/')]))
         self.assertEqual(tab._page.context.added_cookies, [
-            {'name': 'cf_clearance', 'value': 'x', 'path': '/',
+            {'name': 'cf_clearance', 'value': 'x',
              'url': 'https://site.test/'}])
 
     async def test_send_fetch_routes_continue_or_fail(self):
@@ -493,6 +510,30 @@ class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.actions, ['continue'])
         self.assertEqual(second.actions, ['abort'])
 
+    async def test_send_fetch_routes_websocket_continue_or_fail(self):
+        tab = self.make_tab()
+        handled = []
+
+        async def guard(event):
+            handled.append(event)
+            if len(handled) == 1:
+                await tab.send(cdp_fetch.continue_request(event.request_id))
+            else:
+                await tab.send(cdp_fetch.fail_request(
+                    event.request_id, cdp_network.ErrorReason.BLOCKED_BY_CLIENT))
+
+        tab.add_handler(cdp_network.WebSocketCreated, guard)
+        await tab.send(cdp_fetch.enable())
+        handler = tab._page.ws_route_handlers[0]
+        first = FakeWsRoute('wss://site.test/socket')
+        second = FakeWsRoute('wss://site.test/bad')
+        await handler(first)
+        await handler(second)
+        self.assertEqual([event.url for event in handled],
+                         ['wss://site.test/socket', 'wss://site.test/bad'])
+        self.assertEqual(first.actions, ['connect'])
+        self.assertEqual(second.actions, ['close'])
+
     async def test_blocked_urls_never_block_cloudflare_challenge(self):
         tab = self.make_tab()
         await tab.send(cdp_network.set_blocked_ur_ls(['*.css']))
@@ -501,7 +542,7 @@ class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
         media = FakeRoute('https://site.test/styles.css')
         await handler(challenge)
         await handler(media)
-        self.assertEqual(challenge.actions, ['fallback'])
+        self.assertEqual(challenge.actions, ['continue'])
         self.assertEqual(media.actions, ['abort'])
 
     async def test_send_fetch_without_guard_continues_route(self):
