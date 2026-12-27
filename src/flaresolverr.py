@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 import os
@@ -19,6 +20,47 @@ import warm_browser
 env_proxy_url = os.environ.get('PROXY_URL', None)
 env_proxy_username = os.environ.get('PROXY_USERNAME', None)
 env_proxy_password = os.environ.get('PROXY_PASSWORD', None)
+
+
+def _get_api_token() -> str:
+    # Opt-in auth: unset/empty means open (default, Prowlarr/AIOStreams compatible).
+    return (os.environ.get('BYPASSARR_API_TOKEN') or '').strip()
+
+
+def _request_api_token() -> str:
+    auth = request.headers.get('Authorization') or ''
+    if auth.lower().startswith('bearer '):
+        return auth[7:].strip()
+    return (request.headers.get('X-API-Key') or '').strip()
+
+
+def _require_api_token():
+    expected = _get_api_token()
+    if not expected:
+        return None
+    provided = _request_api_token()
+    if not provided or not hmac.compare_digest(provided, expected):
+        response.status = 401
+        response.content_type = 'application/json'
+        # No token leak in logs/body.
+        return json.dumps({'status': 'error', 'message': 'Unauthorized', 'error': 'Unauthorized'})
+    return None
+
+
+def _get_waitress_threads() -> int:
+    raw = (os.environ.get('WAITRESS_THREADS') or '').strip()
+    default = max(16, int(getattr(flaresolverr_service, 'MAX_CONCURRENT_SOLVES', 0) or 0) * 4)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logging.warning('Invalid WAITRESS_THREADS=%r, using %s', raw, default)
+        return default
+    if value < 1:
+        logging.warning('Invalid WAITRESS_THREADS=%r, using %s', raw, default)
+        return default
+    return value
 
 
 class JSONErrorBottle(Bottle):
@@ -51,12 +93,28 @@ def health():
     res = flaresolverr_service.health_endpoint()
     return utils.object_to_dict(res)
 
+@app.route('/ready')
+def ready():
+    """
+    Readiness endpoint. Reports readiness without launching a browser.
+    """
+    payload = flaresolverr_service.readiness_status()
+    if not isinstance(payload, dict):
+        payload = {'ready': False}
+    response.content_type = 'application/json'
+    if not payload.get('ready'):
+        response.status = 503
+    return json.dumps(payload)
+
 
 @app.post('/v1')
 def controller_v1():
     """
     Controller v1
     """
+    auth_error = _require_api_token()
+    if auth_error is not None:
+        return auth_error
     data = request.json
     if not isinstance(data, dict):
         data = {}
@@ -71,7 +129,16 @@ def controller_v1():
     flaresolverr_service.record_outcome(res, data.get('url'))
     if res.__error_500__:
         response.status = 500
-    return utils.object_to_dict(res)
+    payload = utils.object_to_dict(res)
+    sol = payload.get('solution')
+    request.environ['bypassarr.metrics_response'] = {
+        'startTimestamp': payload.get('startTimestamp'),
+        'endTimestamp': payload.get('endTimestamp'),
+        'message': payload.get('message'),
+        'solution': {'url': sol.get('url')} if isinstance(sol, dict) else None,
+    }
+    response.content_type = 'application/json'
+    return json.dumps(payload)
 
 
 @app.route('/stats')
@@ -80,8 +147,16 @@ def stats():
     Lightweight HTML dashboard (or JSON with ?format=json): request counts,
     cache size, uptime, and the running Chrome / nodriver versions.
     """
+    auth_error = _require_api_token()
+    if auth_error is not None:
+        return auth_error
     from html import escape
     s = flaresolverr_service.get_stats()
+    if not isinstance(s, dict):
+        s = {}
+    # Ensure response cache counters are visible even if service omits them.
+    s.setdefault('response_cache_hits', 0)
+    s.setdefault('response_cache_misses', 0)
     if request.query.get('format') == 'json':
         response.content_type = 'application/json'
         return json.dumps(s)
@@ -183,10 +258,13 @@ border-radius:6px;padding:2px 8px;font-size:11px;font-family:ui-monospace,monosp
 {card('No challenge', s['no_challenge'])}
 {card('Failed', s['failed'])}
 {card('Cache hit rate', f"{hit_rate}%")}
+{card('Response cache hits', s.get('response_cache_hits', 0))}
+{card('Response cache misses', s.get('response_cache_misses', 0))}
 </div>
 <div class="meta">
 <div><span>Uptime</span><span><code>{escape(uptime)}</code></span></div>
 <div><span>Cached domains</span><span><code>{s['cache_size']}</code> (TTL {s['cache_ttl_seconds']}s)</span></div>
+<div><span>Response cache</span><span><code>{s.get('response_cache_hits', 0)}</code> hits / <code>{s.get('response_cache_misses', 0)}</code> misses</span></div>
 <div><span>Concurrency</span><span><code>{s['active_solves']}</code> active / <code>{s['max_concurrent'] or '&#8734;'}</code> max · peak <code>{s['peak_concurrent']}</code></span></div>
 <div><span>Chrome</span><span><code>{escape(s['chrome_version'])}</code></span></div>
 <div><span>nodriver</span><span><code>{escape(s['nodriver_version'])}</code></span></div>
@@ -203,8 +281,10 @@ def serve_until_stopped(handler, host, port):
     from waitress.server import BaseWSGIServer
 
     channels = {}
+    threads = _get_waitress_threads()
     server = create_server(handler, host=host, port=port, map=channels,
                            asyncore_use_poll=True,
+                           threads=threads,
                            # Waitress uses an exclusive length limit.
                            max_request_body_size=BaseRequest.MEMFILE_MAX + 1)
     stopping = False
@@ -304,6 +384,7 @@ if __name__ == "__main__":
 
     # test browser installation
     flaresolverr_service.test_browser_installation()
+    flaresolverr_service.warm_http_probe()
 
     # start bootle plugins
     # plugin order is important

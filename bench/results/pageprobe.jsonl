@@ -1,0 +1,18 @@
+{"i": 0, "context": 58, "page": 834, "event": [834], "new": [["Web Content", 15]], "cpu": [["camoucat-bin", 89], ["camoucat-bin", 69]]}
+{"i": 1, "context": 41, "page": 434, "event": [434], "new": [["Web Content", 7]], "cpu": [["camoucat-bin", 52], ["camoucat-bin", 20]]}
+{"i": 2, "context": 66, "page": 334, "event": [334], "new": [["Web Content", 8]], "cpu": [["camoucat-bin", 51]]}
+{"i": 3, "context": 30, "page": 367, "event": [366], "new": [["Web Content", 9], ["sh", 4], ["python", 5]], "cpu": [["camoucat-bin", 42]]}
+{"i": 4, "context": 67, "page": 405, "event": [405], "new": [["Web Content", 8]], "cpu": [["camoucat-bin", 43]]}
+{"i": 5, "context": 48, "page": 285, "event": [285], "new": [["Web Content", 9]], "cpu": [["camoucat-bin", 41]]}
+{"i": 6, "context": 36, "page": 258, "event": [258], "new": [["Web Content", 7]], "cpu": [["camoucat-bin", 31], ["camoucat-bin", 7]]}
+{"i": 7, "context": 29, "page": 235, "event": [235], "new": [["Web Content", 9]], "cpu": [["camoucat-bin", 27]]}
+{"i": 8, "context": 39, "page": 233, "event": [233], "new": [["Web Content", 7]], "cpu": [["camoucat-bin", 29]]}
+{"i": 9, "context": 1034, "page": 616, "event": [615], "new": [["Web Content", 8]], "cpu": [["camoucat-bin", 181], ["WebExtensions", 8], ["camoucat-bin", 9]]}
+{"i": 10, "context": 30, "page": 244, "event": [244], "new": [["Web Content", 7]], "cpu": [["camoucat-bin", 29]]}
+{"i": 11, "context": 29, "page": 229, "event": [229], "new": [["Web Content", 6]], "cpu": [["camoucat-bin", 28]]}
+{"i": 12, "context": 12, "page": 263, "event": [263], "new": [["Web Content", 6]], "cpu": [["camoucat-bin", 34]]}
+{"i": 13, "context": 43, "page": 286, "event": [286], "new": [["Web Content", 7]], "cpu": [["camoucat-bin", 39]]}
+{"i": 14, "context": 41, "page": 315, "event": [315], "new": [["Web Content", 9]], "cpu": [["camoucat-bin", 41]]}
+{"i": 15, "context": 30, "page": 218, "event": [218], "new": [["Web Content", 5]], "cpu": [["camoucat-bin", 30]]}
+{"i": 16, "context": 35, "page": 365, "event": [364], "new": [["sh", 3], ["Web Content", 9], ["python", 16]], "cpu": [["camoucat-bin", 42]]}
+{"i": 17, "context": 46, "page": 305, "event": [305], "new": [["Web Content", 7]], "cpu": [["camoucat-bin", 37]]}

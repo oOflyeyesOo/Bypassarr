@@ -58,7 +58,7 @@ class PassiveArtifactGraceTest(unittest.TestCase):
 
         calls = {'n': 0}
 
-        async def fake_has_clearance(browser_, url):
+        async def fake_has_clearance(browser_, url, tab_=None):
             calls['n'] += 1
             return calls['n'] >= 2  # appears on second poll
 

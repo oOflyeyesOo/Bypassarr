@@ -1,0 +1,26 @@
+93fbcfb71167 /ready HTTP 500 Error: Invalid or unsafe URL - localhost and private IPs are not allowed
+/delayed HTTP 500 Error: Invalid or unsafe URL - localhost and private IPs are not allowed
+/redirect HTTP 500 Error: Invalid or unsafe URL - localhost and private IPs are not allowed
+40f1995a0ff2 /ready HTTP 500 Error: Invalid or unsafe URL - localhost and private IPs are not allowed
+/delayed HTTP 500 Error: Invalid or unsafe URL - localhost and private IPs are not allowed
+/redirect HTTP 500 Error: Invalid or unsafe URL - localhost and private IPs are not allowed
+
+bypassarr-audit:contexts /ready 502 ms rendered True final_url True status 200
+/delayed 1540 ms rendered True final_url True status 200
+/redirect 1503 ms rendered False final_url False status 200
+
+bypassarr-audit:contexts /ready 414 ms rendered True final_url True status 200
+/delayed 1500 ms rendered False final_url True status 200
+/redirect 1568 ms rendered True final_url True status 200
+
+bypassarr-audit:contexts Browser startup setup_ms=19.5 driver_start_ms=779.5
+bypassarr-audit:contexts Browser startup setup_ms=0.8 driver_start_ms=851.9
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=500 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 60, 'tab_setup': 149, 'navigation': 17, 'document_ready': 174, 'page_processing': 79, 'response': 20, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1538 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 9, 'standby_check': 141, 'tab_setup': 63, 'navigation': 85, 'document_ready': 99, 'page_processing': 132, 'requested_wait': 1002, 'response': 6, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1501 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 5, 'standby_check': 115, 'tab_setup': 64, 'navigation': 88, 'document_ready': 17, 'page_processing': 205, 'requested_wait': 1001, 'response': 6, 'cleanup': 0}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=366 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 55, 'tab_setup': 66, 'navigation': 14, 'document_ready': 87, 'page_processing': 139, 'response': 4, 'cleanup': 0}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1699 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 5, 'standby_check': 304, 'tab_setup': 50, 'navigation': 92, 'document_ready': 102, 'page_processing': 135, 'requested_wait': 1002, 'response': 8, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1471 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 8, 'standby_check': 85, 'tab_setup': 61, 'navigation': 16, 'document_ready': 89, 'page_processing': 205, 'requested_wait': 1001, 'response': 5, 'cleanup': 0}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=412 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 60, 'tab_setup': 27, 'navigation': 88, 'document_ready': 86, 'page_processing': 146, 'response': 5, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1498 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 5, 'standby_check': 179, 'tab_setup': 19, 'navigation': 61, 'document_ready': 92, 'page_processing': 135, 'requested_wait': 1001, 'response': 6, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1566 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 5, 'standby_check': 86, 'tab_setup': 73, 'navigation': 91, 'document_ready': 105, 'page_processing': 197, 'requested_wait': 1001, 'response': 7, 'cleanup': 1}

@@ -1,0 +1,1 @@
+{"label":"Bypassarr","url":"http://127.0.0.1:8301","target":"https://example.com:443","runs":20,"warmup":3,"successes":20,"failures":0,"medianMs":442.3,"p95Ms":789.5,"successRate":100.0,"failureReasons":{},"measuredAt":"2026-12-22T20:36:33.1577602-06:00"}

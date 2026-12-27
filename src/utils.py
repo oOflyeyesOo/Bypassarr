@@ -27,8 +27,15 @@ _loop_thread = None
 _loop_start_lock = threading.Lock()
 
 
+def get_running_loop():
+    """Return the browser loop without starting it during a readiness probe."""
+    return _loop
+
+
 def _ensure_event_loop():
     global _loop, _loop_thread
+    if _loop is not None:
+        return
     with _loop_start_lock:
         if _loop is not None:
             return
@@ -226,6 +233,9 @@ async def get_browser(proxy: dict = None):
         '--disable-search-engine-choice-screen',
         '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
+        # A standby window can temporarily occlude the active page. Keep
+        # its JavaScript timers running during an explicit rendering wait.
+        '--disable-background-timer-throttling',
         '--disable-blink-features=AutomationControlled',
     ]
 
@@ -414,6 +424,19 @@ def start_xvfb_display():
 
 
 def object_to_dict(_object):
-    json_dict = json.loads(json.dumps(_object, default=lambda o: o.__dict__))
-    # remove hidden fields
-    return {k: v for k, v in json_dict.items() if not k.startswith('__')}
+    """Recursively convert an object graph to plain dict/list/primitive values.
+
+    Preserves the previous JSON-like shape while avoiding a full serialize+parse
+    round trip for internal response objects. Hidden fields (keys starting with
+    '__') are omitted, matching the previous behavior.
+    """
+    if _object is None or isinstance(_object, (str, int, float, bool)):
+        return _object
+    if isinstance(_object, dict):
+        return {k: object_to_dict(v) for k, v in _object.items() if not str(k).startswith('__')}
+    if isinstance(_object, (list, tuple, set)):
+        return [object_to_dict(v) for v in _object]
+    if hasattr(_object, '__dict__'):
+        return {k: object_to_dict(v) for k, v in vars(_object).items() if not str(k).startswith('__')}
+    # Match json.dumps(default=...) failure mode for unsupported types.
+    raise TypeError(f'Object of type {_object.__class__.__name__} is not JSON serializable')

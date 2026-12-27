@@ -1,0 +1,6 @@
+# Optional for a Linux Docker host with two available logical CPUs.
+# docker compose -f compose.yaml -f compose.cpu-pair.yaml up -d
+services:
+  bypassarr:
+    cpus: 2.0
+    cpuset: "${BYPASSARR_CPUSET:-0,1}"

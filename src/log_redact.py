@@ -33,8 +33,22 @@ _URL_RE = re.compile(r'(?<![a-zA-Z0-9+.\-])[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"\'<>\
 
 # `key=value` / `key:value` secrets that show up inline in error strings.
 _KV_SECRET_RE = re.compile(
-    r'\b(password|passwd|pwd|api[_-]?key|token|secret|authorization|cf_clearance)'
-    r'\s*[=:]\s*(?:bearer\s+|basic\s+)?([^\s&"\'<>]+)',
+    r'\b(password|passwd|pwd|api[_-]?key|client[_-]?key|access[_-]?token|'
+    r'refresh[_-]?token|client[_-]?secret|token|secret|authorization|cf_clearance|cookie|set-cookie)'
+    r'(\s*[=:]\s*)(?:bearer\s+|basic\s+)?("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|[^\s&"\'<>]+)',
+    re.I,
+)
+
+# Header lines in free-form text (Cookie/Set-Cookie/Authorization/...: value).
+_HEADER_LINE_RE = re.compile(
+    r'(?im)^(\s*(?:set-cookie|cookie|authorization|proxy-authorization|x-api-key)\s*:\s*)([^\r\n]+)$'
+)
+
+# JSON-quoted secret keys: "key": "value" (or other JSON value) inside arbitrary text.
+_JSON_SECRET_KEY_RE = re.compile(
+    r'(?i)("(?:[^"]*(?:password|passwd|pwd|secret|token|api[_-]?key|client[_-]?key|'
+    r'authorization|credential|bearer|cookie|session)[^"]*)"\s*:\s*)'
+    r'("(?:[^"\\]|\\.)*"|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|true|false|null)',
     re.I,
 )
 
@@ -84,6 +98,9 @@ def redact_url(url):
             port = parts.port
         except ValueError:
             port = None
+        # Preserve IPv6 literal brackets when rebuilding netloc.
+        if ':' in host and not host.startswith('['):
+            host = '[%s]' % host
         if port is not None:
             host = '%s:%s' % (host, port)
         netloc = '%s@%s' % (REDACTED, host)
@@ -270,9 +287,37 @@ def sanitize_response(data):
     return _mask_scalars(out)
 
 
+def redact_json(text):
+    """Redact values for JSON-quoted secret keys inside arbitrary text.
+
+    Preserves JSON shape. Handles spaced/compact separators and escaped quotes
+    in string values. Matches common secret key names case-insensitively,
+    including clientKey/apiKey/access_token/refresh_token/client_secret and
+    cookie/set-cookie variants.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+
+    def _repl(m):
+        prefix, value = m.group(1), m.group(2)
+        if value.startswith('"'):
+            return prefix + '"' + REDACTED + '"'
+        return prefix + '"' + REDACTED + '"'
+
+    return _JSON_SECRET_KEY_RE.sub(_repl, text)
+
+
+def _redact_header_lines(text):
+    if not isinstance(text, str) or not text:
+        return text
+    return _HEADER_LINE_RE.sub(lambda m: m.group(1) + REDACTED, text)
+
+
 def redact_text(text):
     """Mask URLs and inline ``key=value`` secrets inside free-form text."""
     if not isinstance(text, str) or not text:
         return text
+    text = redact_json(text)
+    text = _redact_header_lines(text)
     text = _URL_RE.sub(lambda m: redact_url(m.group(0)), text)
-    return _KV_SECRET_RE.sub(lambda m: '%s=%s' % (m.group(1), REDACTED), text)
+    return _KV_SECRET_RE.sub(lambda m: m.group(1) + m.group(2) + REDACTED, text)

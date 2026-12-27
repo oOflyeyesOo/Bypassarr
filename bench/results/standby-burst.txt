@@ -1,0 +1,63 @@
+5b65d715011a
+/ready 794 ms rendered True final_url True status 200
+/ready 872 ms rendered True final_url True status 200
+/ready 789 ms rendered True final_url True status 200
+/ready 662 ms rendered True final_url True status 200
+/ready 660 ms rendered True final_url True status 200
+/ready 634 ms rendered True final_url True status 200
+/ready 605 ms rendered True final_url True status 200
+/ready 666 ms rendered True final_url True status 200
+/ready 736 ms rendered True final_url True status 200
+/ready 703 ms rendered True final_url True status 200
+result=ok last_stage=response budget_ms=15000 total_ms=790 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 226, 'tab_setup': 82, 'navigation': 170, 'document_ready': 105, 'page_processing': 199, 'response': 6, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=869 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 13, 'standby_check': 375, 'tab_setup': 112, 'navigation': 86, 'document_ready': 127, 'page_processing': 146, 'response': 10, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=785 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 27, 'standby_check': 333, 'tab_setup': 72, 'navigation': 81, 'document_ready': 110, 'page_processing': 157, 'response': 6, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=660 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 4, 'standby_check': 243, 'tab_setup': 84, 'navigation': 14, 'document_ready': 92, 'page_processing': 214, 'response': 8, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=621 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 6, 'standby_check': 215, 'tab_setup': 66, 'navigation': 78, 'document_ready': 15, 'page_processing': 234, 'response': 7, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=632 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 9, 'standby_check': 140, 'tab_setup': 72, 'navigation': 83, 'document_ready': 113, 'page_processing': 207, 'response': 7, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=603 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 6, 'standby_check': 132, 'tab_setup': 131, 'navigation': 16, 'document_ready': 180, 'page_processing': 126, 'response': 10, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=664 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 7, 'standby_check': 207, 'tab_setup': 71, 'navigation': 86, 'document_ready': 18, 'page_processing': 226, 'response': 49, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=734 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 7, 'standby_check': 241, 'tab_setup': 65, 'navigation': 84, 'document_ready': 115, 'page_processing': 215, 'response': 6, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=701 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 10, 'standby_check': 206, 'tab_setup': 143, 'navigation': 18, 'document_ready': 86, 'page_processing': 231, 'response': 6, 'cleanup': 1}
+8194d132146d
+/ready 134 ms rendered True final_url True status 200
+/ready 724 ms rendered True final_url True status 200
+/ready 347 ms rendered True final_url True status 200
+/ready 548 ms rendered True final_url True status 200
+/ready 1116 ms rendered True final_url True status 200
+/ready 575 ms rendered True final_url True status 200
+/ready 710 ms rendered True final_url True status 200
+/ready 396 ms rendered True final_url True status 200
+/ready 899 ms rendered True final_url True status 200
+/ready 241 ms rendered True final_url True status 200
+result=ok last_stage=response budget_ms=15000 total_ms=130 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 16, 'tab_setup': 5, 'navigation': 12, 'document_ready': 17, 'page_processing': 73, 'response': 6, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=722 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 237, 'standby_check': 103, 'tab_setup': 70, 'navigation': 10, 'document_ready': 20, 'page_processing': 213, 'response': 69, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=331 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 9, 'standby_check': 183, 'tab_setup': 3, 'navigation': 8, 'document_ready': 14, 'page_processing': 107, 'response': 5, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=544 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 180, 'standby_check': 165, 'tab_setup': 3, 'navigation': 6, 'document_ready': 88, 'page_processing': 68, 'response': 33, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=1113 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 306, 'standby_check': 185, 'tab_setup': 8, 'navigation': 8, 'document_ready': 85, 'page_processing': 516, 'response': 5, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=500 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 5, 'standby_check': 169, 'tab_setup': 3, 'navigation': 9, 'document_ready': 14, 'page_processing': 293, 'response': 6, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=708 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 7, 'standby_check': 292, 'tab_setup': 6, 'navigation': 9, 'document_ready': 15, 'page_processing': 370, 'response': 8, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=394 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 8, 'standby_check': 192, 'tab_setup': 3, 'navigation': 9, 'document_ready': 12, 'page_processing': 119, 'response': 50, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=897 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 126, 'standby_check': 103, 'tab_setup': 69, 'navigation': 7, 'document_ready': 96, 'page_processing': 426, 'response': 71, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=238 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 6, 'standby_check': 110, 'tab_setup': 4, 'navigation': 8, 'document_ready': 21, 'page_processing': 84, 'response': 5, 'cleanup': 1}
+2d65bbc2a612
+/ready 107 ms rendered True final_url True status 200
+/ready 750 ms rendered True final_url True status 200
+/ready 445 ms rendered True final_url True status 200
+/ready 494 ms rendered True final_url True status 200
+/ready 589 ms rendered True final_url True status 200
+/ready 514 ms rendered True final_url True status 200
+/ready 487 ms rendered True final_url True status 200
+/ready 410 ms rendered True final_url True status 200
+/ready 639 ms rendered True final_url True status 200
+/ready 550 ms rendered True final_url True status 200
+result=ok last_stage=response budget_ms=15000 total_ms=104 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 9, 'tab_setup': 0, 'navigation': 80, 'document_ready': 0, 'page_processing': 13, 'response': 2, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=748 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 471, 'standby_check': 92, 'tab_setup': 0, 'navigation': 103, 'document_ready': 0, 'page_processing': 72, 'response': 9, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=443 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 253, 'standby_check': 76, 'tab_setup': 0, 'navigation': 45, 'document_ready': 0, 'page_processing': 65, 'response': 3, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=491 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 311, 'standby_check': 82, 'tab_setup': 0, 'navigation': 38, 'document_ready': 0, 'page_processing': 57, 'response': 2, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=587 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 342, 'standby_check': 134, 'tab_setup': 0, 'navigation': 52, 'document_ready': 0, 'page_processing': 56, 'response': 2, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=507 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 378, 'standby_check': 60, 'tab_setup': 0, 'navigation': 57, 'document_ready': 0, 'page_processing': 9, 'response': 1, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=484 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 328, 'standby_check': 85, 'tab_setup': 0, 'navigation': 50, 'document_ready': 0, 'page_processing': 17, 'response': 4, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=407 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 306, 'standby_check': 37, 'tab_setup': 0, 'navigation': 45, 'document_ready': 0, 'page_processing': 16, 'response': 2, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=636 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 473, 'standby_check': 60, 'tab_setup': 0, 'navigation': 83, 'document_ready': 0, 'page_processing': 17, 'response': 2, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=547 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 337, 'standby_check': 68, 'tab_setup': 0, 'navigation': 71, 'document_ready': 0, 'page_processing': 62, 'response': 8, 'cleanup': 1}

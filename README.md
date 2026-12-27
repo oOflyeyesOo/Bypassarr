@@ -109,31 +109,50 @@ The defaults work for most setups. To change one, add it as an environment varia
 | --- | --- | --- |
 | `BYPASSARR_BIND` / `BYPASSARR_PORT` | `127.0.0.1` / `8191` | Host address/port published by `compose.yaml` (change bind to `0.0.0.0` only on a trusted LAN) |
 | `LOG_LEVEL` | `info` | Set to `debug` while troubleshooting |
-| `HEADLESS` / `DISABLE_MEDIA` | `true` / `false` | Set `DISABLE_MEDIA=true` to skip loading images, CSS, and fonts |
+| `HEADLESS` / `DISABLE_MEDIA` | `true` / `false` | Set `DISABLE_MEDIA=true` to skip loading images, CSS, and fonts (`blockMedia` request alias also supported) |
+| `WARM_BROWSER` / `WARM_POOL_SIZE` | `true` / `1` | Keep warm Chrome standby process(es) ready with a fresh isolated context per request (bounded by `MAX_CONCURRENT_SOLVES`) |
+| `WARM_POOL_RECYCLE_USES` / `WARM_POOL_RECYCLE_SECONDS` / `WARM_POOL_IDLE_TIMEOUT` | `0` / `0` / `0` | Optional warm-pool recycling limits to curb long-lived browser memory growth (`0` disables) |
 | `COOKIE_CACHE_TTL` | `1800` | Seconds to cache `cf_clearance` cookies per site (`0` disables) |
-| `TURNSTILE_CACHE_TTL` | `240` | Seconds to cache solved Turnstile tokens (`0` disables) |
-| `HTTP_PROBE_FIRST` | `false` | Try a plain HTTP request first and skip Chrome when there's no Cloudflare challenge |
+| `COOKIE_CACHE_FILE` | *(none)* | Optional path (e.g. `/config/cookie_cache.json`) to persist anonymous origin-scoped cookie cache entries across restarts |
+| `TURNSTILE_CACHE_TTL` / `TURNSTILE_CACHE_MAX_ENTRIES` | `240` / `256` | Seconds and entry cap for cached anonymous Turnstile tokens (`0` TTL disables) |
+| `HTTP_PROBE_FIRST` | `false` | Try a plain HTTP request (`curl_cffi` with Chrome TLS fingerprint) first and skip Chrome when there's no Cloudflare challenge |
+| `RESPONSE_CACHE_TTL` / `MAX_RESPONSE_CACHE_ENTRIES` / `MAX_RESPONSE_CACHE_BODY_BYTES` | `300` / `256` / `3145728` | Bounds for the anonymous-GET HTTP response cache used with `HTTP_PROBE_FIRST` |
+| `BYPASSARR_API_TOKEN` | *(none)* | Optional bearer / `X-API-Key` token required on `/v1` and `/stats` (keeps `/health` and `/ready` open; leave unset for drop-in Prowlarr compatibility) |
+| `WAITRESS_THREADS` | auto (`max(16, MAX_CONCURRENT_SOLVES * 4)`) | HTTP server worker threads so blocked solves don't starve `/health`, `/ready`, `/stats`, or cache hits |
 | `MAX_CONCURRENT_SOLVES` | auto (~1 per 3 cores) | Limit how many Chrome instances solve at the same time (`0` disables) |
 | `MAX_SESSIONS` | `8` | Maximum persistent sessions, including browsers starting up. Existing sessions can still be reused at capacity. Set `0` to disable. |
 | `SESSION_MAX_MEMORY_MB` | `2048` | Restart a session browser on Linux if its RAM exceeds this ceiling (`0` disables) |
 | `SESSION_IDLE_TTL_SECONDS` | `1800` | Seconds of inactivity after use before the server closes a session and discards its browser state (`0` disables). The server checks every 60 seconds or once per TTL, whichever is shorter. Busy sessions are skipped. |
-| `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | *(none)* | Default outbound proxy (can still be overridden per request) |
-| `CAPTCHA_SOLVER` / `CAPTCHA_API_KEY` | `none` / *(none)* | Optional `capsolver` or `twocaptcha` fallback for tough challenges |
+| `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | *(none)* | Default outbound proxy (can still be overridden per request; warm pool stays active for the global proxy) |
+| `CAPTCHA_SOLVER` / `CAPTCHA_API_KEY` / `CAPTCHA_API_URL` | `none` / *(none)* / `https://2captcha.com` | Optional `capsolver` or `twocaptcha` fallback for tough challenges (`CAPTCHA_API_URL` overrides the 2captcha-compatible base URL) |
 | `ALLOW_PRIVATE_URLS` | `false` | Allow local/private network target URLs (enable only on a trusted network) |
 | `IGNORE_CERTIFICATE_ERRORS` | `false` | Setting `true` disables browser certificate checks. Prefer installing a trusted CA. |
-| `PROMETHEUS_ENABLED` / `PROMETHEUS_PORT` | `false` / `8192` | Turn on Prometheus metrics at `/metrics` |
+| `PROMETHEUS_ENABLED` / `PROMETHEUS_HOST` / `PROMETHEUS_PORT` | `false` / `127.0.0.1` / `8192` | Turn on Prometheus metrics at `/metrics` |
 | `TZ` | `UTC` | Timezone for log timestamps |
 
-*(A few extra advanced variables — `HOST`, `PORT`, `LOG_FILE`, `LOG_HTML`, `SOLVE_WAIT`, and `HTTP_PROBE_TIMEOUT` — are listed in [.env.example](.env.example).)*
+*(Extra advanced variables — `HOST`, `PORT`, `LOG_FILE`, `LOG_HTML`, `SOLVE_WAIT`, `HTTP_PROBE_TIMEOUT`, and `PROBE_MAX_BODY_BYTES` — are listed in [.env.example](.env.example).)*
+
+### Optional "fast mode" preset
+
+Defaults prioritize strict browser fidelity and low idle RAM. When you want maximum speed for read-heavy `*arr` stacks (trading browser fidelity on edge cases for sub-100 ms probe/cache hits):
+
+```env
+HTTP_PROBE_FIRST=true
+WARM_POOL_SIZE=2
+COOKIE_CACHE_FILE=/config/cookie_cache.json
+DISABLE_MEDIA=true
+```
 
 ## Safety basics
 
-- **Keep it private.** Bypassarr has no login or API key requirement. Leave it bound to `127.0.0.1` or inside your Docker network — do not expose port `8191` directly to the internet.
+- **Keep it private.** Bypassarr has no login by default (set `BYPASSARR_API_TOKEN` for bearer / `X-API-Key` auth on `/v1` and `/stats`). Leave it bound to `127.0.0.1` or inside your Docker network — do not expose port `8191` directly to the internet.
 - **Local network URLs are blocked by default.** Targets that resolve to private, loopback, or cloud-metadata addresses are rejected unless you set `ALLOW_PRIVATE_URLS=true`.
 - **Restrict outbound traffic at the network layer.** Chrome checks intercepted requests on the managed tab, including redirects and subresources. DNS resolution can change between validation and connection. Other browser targets and proxy-side routing may use different paths. Keep internal networks and cloud metadata unreachable from the container. The private URL override disables browser request checks.
 - **Keep secrets out of Git.** Put proxy or captcha API keys in `.env` (never committed). Avoid leaving `LOG_HTML=true` or `LOG_LEVEL=debug` on permanently.
 
 ## Troubleshooting
+
+If a two-CPU Docker limit causes intermittent rendering delays, see the [CPU affinity measurements and optional Compose override](docs/CPU-BENCHMARKS.md). The default deployment leaves CPU placement to the host.
 
 - **Prowlarr says it can't connect:** If both apps are in Docker, `http://127.0.0.1:8191` points to Prowlarr's *own* container, not Bypassarr. Use `http://bypassarr:8191` on the same Docker network instead.
 - **Challenges keep timing out:** Raise **Request Timeout** in Prowlarr (up to 180 s) and check that the container has outbound internet access.
@@ -155,6 +174,7 @@ curl -s -X POST http://127.0.0.1:8191/v1 \
 | --- | --- |
 | `POST /v1` | FlareSolverr-compatible command API |
 | `GET /health` | Healthcheck (`{"status": "ok"}`) |
+| `GET /ready` | Readiness status (event loop, concurrency, warm pool readiness) without launching a browser |
 | `GET /stats` | Web dashboard (add `?format=json` for raw JSON) |
 | `GET /` | Version and detected Chrome User-Agent |
 | `GET :8192/metrics` | Prometheus metrics (when `PROMETHEUS_ENABLED=true`) |

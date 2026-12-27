@@ -1,0 +1,78 @@
+86c6789a3137 Browser startup setup_ms=18.4 driver_start_ms=763.9
+86c6789a3137 Browser startup setup_ms=1.2 driver_start_ms=787.3
+86c6789a3137 Standby launch failed (ProtocolException)
+86c6789a3137 Browser startup setup_ms=0.9 driver_start_ms=802.8
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=1803 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 805, 'tab_setup': 97, 'navigation': 128, 'document_ready': 174, 'page_processing': 204, 'response': 6, 'cleanup': 390}
+86c6789a3137 Browser startup setup_ms=1.3 driver_start_ms=894.4
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=2407 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 897, 'tab_setup': 219, 'navigation': 11, 'document_ready': 68, 'page_processing': 64, 'requested_wait': 1002, 'response': 5, 'cleanup': 140}
+86c6789a3137 Browser startup setup_ms=0.8 driver_start_ms=875.2
+86c6789a3137 Browser startup setup_ms=0.8 driver_start_ms=788.7
+86c6789a3137 Standby launch failed (ProtocolException)
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=2896 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 877, 'tab_setup': 138, 'navigation': 70, 'document_ready': 21, 'page_processing': 224, 'requested_wait': 1046, 'response': 6, 'cleanup': 515}
+86c6789a3137 Browser startup setup_ms=1.3 driver_start_ms=773.8
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=1470 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 776, 'tab_setup': 10, 'navigation': 80, 'document_ready': 99, 'page_processing': 226, 'response': 6, 'cleanup': 273}
+86c6789a3137 Browser startup setup_ms=1.1 driver_start_ms=805.2
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=2445 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 807, 'tab_setup': 198, 'navigation': 12, 'document_ready': 74, 'page_processing': 55, 'requested_wait': 1002, 'response': 6, 'cleanup': 291}
+86c6789a3137 Browser startup setup_ms=1.1 driver_start_ms=556.5
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=2225 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 558, 'tab_setup': 99, 'navigation': 203, 'document_ready': 82, 'page_processing': 114, 'requested_wait': 1000, 'response': 5, 'cleanup': 164}
+86c6789a3137 Browser startup setup_ms=1.2 driver_start_ms=1033.7
+86c6789a3137 Standby launch failed (ProtocolException)
+86c6789a3137 Browser startup setup_ms=8.7 driver_start_ms=916.0
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=1576 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 925, 'tab_setup': 295, 'navigation': 11, 'document_ready': 77, 'page_processing': 54, 'response': 4, 'cleanup': 209}
+86c6789a3137 Browser startup setup_ms=1.2 driver_start_ms=633.3
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=2287 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 635, 'tab_setup': 107, 'navigation': 109, 'document_ready': 83, 'page_processing': 136, 'requested_wait': 1002, 'response': 7, 'cleanup': 209}
+86c6789a3137 Browser startup setup_ms=3.7 driver_start_ms=836.8
+86c6789a3137 result=ok last_stage=response budget_ms=15000 total_ms=2507 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 841, 'tab_setup': 20, 'navigation': 181, 'document_ready': 23, 'page_processing': 207, 'requested_wait': 1001, 'response': 7, 'cleanup': 226}
+bypassarr-audit:before-context Browser startup setup_ms=22.6 driver_start_ms=899.6
+bypassarr-audit:before-context Browser startup setup_ms=1.2 driver_start_ms=874.8
+bypassarr-audit:before-context Standby launch failed (ProtocolException)
+bypassarr-audit:before-context Browser startup setup_ms=1.1 driver_start_ms=790.0
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=1613 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 792, 'tab_setup': 17, 'navigation': 206, 'document_ready': 72, 'page_processing': 147, 'response': 58, 'cleanup': 320}
+bypassarr-audit:before-context Browser startup setup_ms=1.2 driver_start_ms=870.2
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=2461 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 873, 'tab_setup': 299, 'navigation': 11, 'document_ready': 90, 'page_processing': 58, 'requested_wait': 1001, 'response': 5, 'cleanup': 124}
+bypassarr-audit:before-context Browser startup setup_ms=1.4 driver_start_ms=641.4
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=2523 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 643, 'tab_setup': 167, 'navigation': 314, 'document_ready': 88, 'page_processing': 142, 'requested_wait': 1002, 'response': 6, 'cleanup': 160}
+bypassarr-audit:before-context Browser startup setup_ms=1.4 driver_start_ms=901.2
+bypassarr-audit:before-context Standby launch failed (ProtocolException)
+bypassarr-audit:before-context Browser startup setup_ms=2.3 driver_start_ms=623.1
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=1514 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 626, 'tab_setup': 418, 'navigation': 10, 'document_ready': 59, 'page_processing': 56, 'response': 5, 'cleanup': 340}
+bypassarr-audit:before-context Browser startup setup_ms=0.8 driver_start_ms=686.5
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=2269 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 688, 'tab_setup': 26, 'navigation': 80, 'document_ready': 97, 'page_processing': 219, 'requested_wait': 1001, 'response': 5, 'cleanup': 153}
+bypassarr-audit:before-context Browser startup setup_ms=0.8 driver_start_ms=543.9
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=2291 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 546, 'tab_setup': 96, 'navigation': 294, 'document_ready': 19, 'page_processing': 190, 'requested_wait': 1001, 'response': 6, 'cleanup': 138}
+bypassarr-audit:before-context Browser startup setup_ms=1.1 driver_start_ms=609.0
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=1720 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 611, 'tab_setup': 191, 'navigation': 99, 'document_ready': 108, 'page_processing': 211, 'response': 5, 'cleanup': 494}
+bypassarr-audit:before-context Browser startup setup_ms=1.3 driver_start_ms=1314.1
+bypassarr-audit:before-context Standby launch failed (ProtocolException)
+bypassarr-audit:before-context Browser startup setup_ms=1.1 driver_start_ms=924.0
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=3129 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 1406, 'tab_setup': 86, 'navigation': 195, 'document_ready': 19, 'page_processing': 185, 'requested_wait': 1002, 'response': 6, 'cleanup': 230}
+bypassarr-audit:before-context Browser startup setup_ms=1.2 driver_start_ms=854.8
+bypassarr-audit:before-context result=ok last_stage=response budget_ms=15000 total_ms=2511 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 858, 'tab_setup': 291, 'navigation': 11, 'document_ready': 98, 'page_processing': 60, 'requested_wait': 1001, 'response': 6, 'cleanup': 187}
+bypassarr-audit:contexts Browser startup setup_ms=16.3 driver_start_ms=798.3
+bypassarr-audit:contexts Browser startup setup_ms=1.2 driver_start_ms=962.3
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=403 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 79, 'tab_setup': 68, 'navigation': 17, 'document_ready': 95, 'page_processing': 138, 'response': 5, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1602 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 45, 'standby_check': 294, 'tab_setup': 18, 'navigation': 11, 'document_ready': 83, 'page_processing': 145, 'requested_wait': 1001, 'response': 6, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1497 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 5, 'standby_check': 160, 'tab_setup': 78, 'navigation': 13, 'document_ready': 87, 'page_processing': 140, 'requested_wait': 1002, 'response': 11, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=407 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 161, 'tab_setup': 21, 'navigation': 66, 'document_ready': 16, 'page_processing': 138, 'response': 4, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1544 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 37, 'standby_check': 208, 'tab_setup': 19, 'navigation': 86, 'document_ready': 91, 'page_processing': 96, 'requested_wait': 1002, 'response': 6, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1526 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 6, 'standby_check': 203, 'tab_setup': 86, 'navigation': 9, 'document_ready': 88, 'page_processing': 125, 'requested_wait': 1002, 'response': 7, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=538 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 194, 'tab_setup': 83, 'navigation': 11, 'document_ready': 91, 'page_processing': 155, 'response': 4, 'cleanup': 0}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1499 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 11, 'standby_check': 147, 'tab_setup': 85, 'navigation': 9, 'document_ready': 102, 'page_processing': 137, 'requested_wait': 1001, 'response': 6, 'cleanup': 1}
+bypassarr-audit:contexts result=ok last_stage=response budget_ms=15000 total_ms=1405 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 6, 'standby_check': 135, 'tab_setup': 22, 'navigation': 76, 'document_ready': 15, 'page_processing': 142, 'requested_wait': 1002, 'response': 6, 'cleanup': 1}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=111 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 9, 'tab_setup': 0, 'navigation': 72, 'document_ready': 0, 'page_processing': 23, 'response': 5, 'cleanup': 1}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=1804 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 574, 'standby_check': 133, 'tab_setup': 0, 'navigation': 61, 'document_ready': 0, 'page_processing': 18, 'requested_wait': 1001, 'response': 16, 'cleanup': 1}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=1106 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 35, 'tab_setup': 0, 'navigation': 37, 'document_ready': 0, 'page_processing': 15, 'requested_wait': 1001, 'response': 17, 'cleanup': 1}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=64 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 15, 'tab_setup': 0, 'navigation': 35, 'document_ready': 0, 'page_processing': 12, 'response': 1, 'cleanup': 0}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=1508 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 246, 'standby_check': 63, 'tab_setup': 0, 'navigation': 21, 'document_ready': 0, 'page_processing': 162, 'requested_wait': 1001, 'response': 15, 'cleanup': 1}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=1216 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 75, 'tab_setup': 0, 'navigation': 112, 'document_ready': 0, 'page_processing': 15, 'requested_wait': 1001, 'response': 11, 'cleanup': 1}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=88 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 11, 'tab_setup': 0, 'navigation': 59, 'document_ready': 0, 'page_processing': 14, 'response': 2, 'cleanup': 1}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=1677 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 359, 'standby_check': 147, 'tab_setup': 0, 'navigation': 137, 'document_ready': 0, 'page_processing': 19, 'requested_wait': 1001, 'response': 12, 'cleanup': 0}
+2d65bbc2a612 result=ok last_stage=response budget_ms=15000 total_ms=1109 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 33, 'tab_setup': 1, 'navigation': 45, 'document_ready': 0, 'page_processing': 16, 'requested_wait': 1000, 'response': 13, 'cleanup': 1}
+93fbcfb71167 /ready HTTPError
+/delayed HTTPError
+/redirect HTTPError
+
+40f1995a0ff2 /ready HTTPError
+/delayed HTTPError
+/redirect HTTPError
+

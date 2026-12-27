@@ -71,7 +71,7 @@ class ClearanceGraceTest(unittest.TestCase):
 
         clearance_calls = {'n': 0}
 
-        async def fake_has_clearance(browser_, url):
+        async def fake_has_clearance(browser_, url, tab_=None):
             clearance_calls['n'] += 1
             return clearance_calls['n'] >= 3
 
@@ -108,7 +108,7 @@ class ClearanceGraceTest(unittest.TestCase):
             nav.append(url)
             tab_._titles[:] = ['Example Domain']
 
-        async def fake_has_clearance(browser_, url):
+        async def fake_has_clearance(browser_, url, tab_=None):
             return True
 
         mono = {'t': 1000.0}

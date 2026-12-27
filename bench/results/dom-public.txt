@@ -1,0 +1,26 @@
+ab1d02f3c597
+https://example.com/ 1 216 True
+https://example.com/ 2 221 True
+https://example.com/ 3 147 True
+https://httpbin.org/html 1 224 True
+https://httpbin.org/html 2 185 True
+https://httpbin.org/html 3 717 True
+result=ok last_stage=response budget_ms=15000 total_ms=213 cleanup_failed=False stages_ms={'validation': 4, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 18, 'tab_setup': 16, 'navigation': 79, 'document_ready': 73, 'page_processing': 10, 'response': 12, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=218 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 20, 'tab_setup': 6, 'navigation': 74, 'document_ready': 91, 'page_processing': 16, 'response': 9, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=144 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 13, 'tab_setup': 4, 'navigation': 56, 'document_ready': 54, 'page_processing': 11, 'response': 4, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=220 cleanup_failed=False stages_ms={'validation': 3, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 28, 'tab_setup': 9, 'navigation': 106, 'document_ready': 22, 'page_processing': 27, 'response': 22, 'cleanup': 3}
+result=ok last_stage=response budget_ms=15000 total_ms=182 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 20, 'tab_setup': 6, 'navigation': 108, 'document_ready': 19, 'page_processing': 22, 'response': 6, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=713 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 21, 'tab_setup': 11, 'navigation': 490, 'document_ready': 82, 'page_processing': 94, 'response': 15, 'cleanup': 2}
+830270ecd979
+https://example.com/ 1 964 True
+https://example.com/ 2 403 True
+https://example.com/ 3 451 True
+https://httpbin.org/html 1 433 True
+https://httpbin.org/html 2 185 True
+https://httpbin.org/html 3 357 True
+result=ok last_stage=response budget_ms=15000 total_ms=960 cleanup_failed=False stages_ms={'validation': 4, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 10, 'tab_setup': 40, 'navigation': 728, 'document_ready': 67, 'page_processing': 102, 'response': 5, 'cleanup': 1}
+result=ok last_stage=response budget_ms=15000 total_ms=401 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 8, 'tab_setup': 21, 'navigation': 102, 'document_ready': 203, 'page_processing': 64, 'response': 2, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=449 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 7, 'tab_setup': 21, 'navigation': 104, 'document_ready': 247, 'page_processing': 68, 'response': 2, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=420 cleanup_failed=False stages_ms={'validation': 4, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 7, 'tab_setup': 17, 'navigation': 167, 'document_ready': 0, 'page_processing': 184, 'response': 40, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=182 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 10, 'tab_setup': 20, 'navigation': 126, 'document_ready': 0, 'page_processing': 24, 'response': 1, 'cleanup': 0}
+result=ok last_stage=response budget_ms=15000 total_ms=355 cleanup_failed=False stages_ms={'validation': 0, 'origin_queue': 0, 'capacity_queue': 0, 'browser_start': 0, 'standby_check': 11, 'tab_setup': 22, 'navigation': 137, 'document_ready': 0, 'page_processing': 31, 'response': 154, 'cleanup': 0}

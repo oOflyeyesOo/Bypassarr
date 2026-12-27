@@ -41,16 +41,19 @@ def check(cid, script):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('image')
-    image = parser.parse_args().image
-    with server(image, '-e', 'ALLOW_PRIVATE_URLS=true', '--memory', '1g') as cid:
+    parser.add_argument('--cpuset', help='Optional logical CPU list for Docker, e.g. 0,1')
+    args = parser.parse_args()
+    affinity = ['--cpuset-cpus', args.cpuset] if args.cpuset else []
+    with server(args.image, *affinity, '-e', 'ALLOW_PRIVATE_URLS=true', '--memory', '1g') as cid:
         for script in ('test_cookie_cache.py', 'test_log_redact.py', 'docker_pages.py',
-                       'docker_javascript.py', 'docker_compat.py'):
+                       'docker_javascript.py', 'docker_compat.py', 'docker_context_isolation.py'):
             check(cid, script)
         assert 'oom_kill 0' in docker('exec', cid, 'cat', '/sys/fs/cgroup/memory.events').splitlines()
         check(cid, 'docker_drain.py')
         assert docker('wait', cid, timeout=35) == '0'
         docker('start', cid)
         ready(cid)
-    with server(image, '-e', 'SESSION_IDLE_TTL_SECONDS=2') as cid:
+    with server(args.image, *affinity, '-e', 'SESSION_IDLE_TTL_SECONDS=2') as cid:
         check(cid, 'docker_idle.py')
         check(cid, 'docker_guard.py')
+        check(cid, 'docker_context_cleanup.py')

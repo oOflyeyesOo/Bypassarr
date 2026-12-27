@@ -1,0 +1,13 @@
+{"i": 0, "context": 18, "page": 1009, "event": [1008], "new": [["Web Content", 66]], "cpu": [["camoucat-bin", 75], ["Utility Process", 17]]}
+{"i": 1, "context": 10, "page": 932, "event": [932], "new": [["Web Content", 66]], "cpu": [["camoucat-bin", 50]]}
+{"i": 2, "context": 19, "page": 840, "event": [840], "new": [["Web Content", 67]], "cpu": [["camoucat-bin", 52]]}
+{"i": 3, "context": 31, "page": 859, "event": [859], "new": [["Web Content", 66]], "cpu": [["camoucat-bin", 52]]}
+{"i": 4, "context": 28, "page": 873, "event": [872], "new": [["Web Content", 65]], "cpu": [["camoucat-bin", 60]]}
+{"i": 5, "context": 37, "page": 858, "event": [858], "new": [["Web Content", 63]], "cpu": [["camoucat-bin", 57]]}
+{"i": 6, "context": 20, "page": 770, "event": [769], "new": [["Web Content", 57]], "cpu": [["camoucat-bin", 45]]}
+{"i": 7, "context": 30, "page": 833, "event": [833], "new": [["Web Content", 62], ["sh", 5], ["python", 22]], "cpu": [["camoucat-bin", 45]]}
+{"i": 8, "context": 38, "page": 1164, "event": [1163], "new": [["Web Content", 87]], "cpu": [["camoucat-bin", 63], ["WebExtensions", 5]]}
+['parent.json']
+dict_keys(['processType', 'name', 'processName', 'registerTime', 'unregisterTime', 'samples', 'markers', 'pid', 'tid', 'stackTable', 'frameTable', 'stringTable', 'tracedObjectShapes', 'tracedValues'])
+{'stack': 0, 'time': 1, 'eventDelay': 2, 'argumentValues': 3, 'threadCPUDelta': 4}
+[('(root)', 2585), ('XREMain::XRE_main', 2585), ('0x7c7ff7bc39ce', 2581), ('0x60a2ae012a27', 2581), ('0x60a2ae017ed8', 2581), ('0x7c8008e86ca8', 2581), ('0x7ffe7070c768', 2581), ('0x7c8008e86d65', 2581), ('0x7c7ff78f6ff0', 2581), ('0x7c7ff78f704c', 2581), ('0x7c7ffaf63231', 2581), ('0x7c7ff7bc2bfd', 2581), ('0x7c7ff78f72ce', 2581), ('0x7c7ff5d7aa7f', 1459), ('0x7c8008eec228', 1379), ('0x7c8008ef75ae', 1351), ('0x7c8008eec26d', 1351), ('0x7c7ffe8d1e20', 1324), ('0x7c8008f60686', 1316), ('0x7c7ffe8d1604', 1316), ('PollWrapper', 1316), ('0x7c7ff5d7c44c', 1314), ('0x7c7ffa923454', 1314), ('0x7c7ff5d7a885', 1122), ('js::RunScript', 756), ('0x7c7ff5d7ce75', 740)]

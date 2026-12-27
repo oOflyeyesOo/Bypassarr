@@ -83,5 +83,48 @@ class PageIsChallengeTest(unittest.IsolatedAsyncioTestCase):
             _ChallengeTab('Example', True)))
 
 
+class IsolatedContextCookiesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_isolated_tab_reads_from_its_own_context(self):
+        calls = []
+
+        class _IsolatedTab:
+            def __init__(self):
+                self._standby_context = 'ctx-123'
+
+        class _DefaultBrowser:
+            def __init__(self):
+                self.cookies = self
+
+            async def get_all(self):
+                raise AssertionError('Should not read default browser context cookies')
+
+            async def send(self, command):
+                calls.append(command)
+                return [_cookie(name='cf_clearance', value='isolated-token')]
+
+        self.assertTrue(await svc._has_cf_clearance(
+            _DefaultBrowser(), 'https://example.com/page', _IsolatedTab()))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].gi_frame.f_locals['browser_context_id'], 'ctx-123')
+
+    async def test_isolated_tab_sets_cookies_in_its_own_context(self):
+        calls = []
+
+        class _IsolatedTab:
+            def __init__(self):
+                self._standby_context = 'ctx-456'
+
+            async def send(self, command):
+                raise AssertionError('Should not send browserContextId on a tab target')
+
+        class _DefaultBrowser:
+            async def send(self, command):
+                calls.append(command)
+
+        await svc._set_context_cookies(_DefaultBrowser(), _IsolatedTab(), ['p1'])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].gi_frame.f_locals['browser_context_id'], 'ctx-456')
+
+
 if __name__ == '__main__':
     unittest.main()

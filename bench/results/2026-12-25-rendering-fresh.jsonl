@@ -1,0 +1,3 @@
+{"service":"Bypassarr","image":"bypassarr:bench-2026-12-25","round":1,"ready_ms":1660,"update_ms":2519,"redirect_ms":2264,"ok":true}
+{"service":"Bypassarr","image":"bypassarr:bench-2026-12-25","round":2,"ready_ms":1456,"update_ms":3035,"redirect_ms":2291,"ok":true}
+{"service":"Bypassarr","image":"bypassarr:bench-2026-12-25","round":3,"ready_ms":1351,"update_ms":2368,"redirect_ms":2437,"ok":true}

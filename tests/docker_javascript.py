@@ -4,6 +4,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from time import monotonic, sleep
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -52,6 +53,8 @@ def check(base, path, wait, session=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--ready-burst', type=int, default=0,
+                        help='Run this many consecutive ready pages instead of the mixed workload')
     parser.add_argument('--reuse', action='store_true', help='Create one session for all three pages')
     args = parser.parse_args()
     for attempt in range(40):
@@ -72,10 +75,24 @@ if __name__ == '__main__':
                     raise RuntimeError('Missing session identifier')
             base = f'http://127.0.0.1:{server.server_port}'
             failures = 0
-            for path, wait in (('/ready', 0), ('/delayed', 1), ('/redirect', 1)):
+            if args.ready_burst < 0:
+                parser.error('--ready-burst must be nonnegative')
+            cases = (('/ready', 0), ('/delayed', 1), ('/redirect', 1))
+            if args.ready_burst:
+                cases = (('/ready', 0),) * args.ready_burst
+            for path, wait in cases:
                 try:
                     if not check(base, path, wait, session):
                         failures += 1
+                except HTTPError as exc:
+                    with exc:
+                        body = exc.read(4096)
+                        try:
+                            message = json.loads(body).get('message')
+                        except (ValueError, AttributeError):
+                            message = None
+                        print(path, 'HTTP', exc.code, str(message or exc.reason)[:150])
+                    failures += 1
                 except (OSError, ValueError) as exc:
                     print(path, type(exc).__name__)
                     failures += 1

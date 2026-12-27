@@ -1,0 +1,14 @@
+{"i": 0, "context": 7, "page": 220, "event": [220], "new": [["Web Content", 7]], "cpu": [["python", 4], ["camoucat-bin", 20], ["Renderer", 3]]}
+{"i": 1, "context": 8, "page": 260, "event": [260], "new": [["Web Content", 8]], "cpu": [["python", 4], ["camoucat-bin", 24], ["Renderer", 3]]}
+{"i": 2, "context": 10, "page": 307, "event": [307], "new": [["Web Content", 9]], "cpu": [["python", 4], ["camoucat-bin", 28], ["Renderer", 4], ["Compositor", 5]]}
+{"i": 3, "context": 17, "page": 374, "event": [373], "new": [["Web Content", 10]], "cpu": [["python", 6], ["camoucat-bin", 34], ["Renderer", 11], ["Compositor", 4], ["camoucat-bin", 7]]}
+{"i": 4, "context": 15, "page": 440, "event": [433], "new": [["Web Content", 10]], "cpu": [["python", 6], ["camoucat-bin", 43], ["TaskCon~ller #0", 3], ["Renderer", 7], ["Compositor", 3]]}
+{"i": 5, "context": 45, "page": 404, "event": [402], "new": [["Web Content", 10]], "cpu": [["python", 6], ["camoucat-bin", 44], ["Renderer", 5], ["camoucat-bin", 4], ["TaskCon~ller #0", 4]]}
+{"i": 6, "context": 11, "page": 345, "event": [345], "new": [["Web Content", 10]], "cpu": [["python", 5], ["camoucat-bin", 31], ["Renderer", 4], ["WebExtensions", 3]]}
+{"i": 7, "context": 10, "page": 292, "event": [292], "new": [["Web Content", 9]], "cpu": [["python", 6], ["camoucat-bin", 27], ["Renderer", 6]]}
+{"i": 8, "context": 16, "page": 316, "event": [316], "new": [["Web Content", 8]], "cpu": [["python", 3], ["camoucat-bin", 29], ["Renderer", 4]]}
+{"i": 9, "context": 10, "page": 384, "event": [383], "new": [["sh", 3], ["Web Content", 8], ["python", 15]], "cpu": [["python", 6], ["camoucat-bin", 30], ["Renderer", 6]]}
+{"i": 10, "context": 1022, "page": 544, "event": [544], "new": [["Web Content", 7]], "cpu": [["python", 3], ["camoucat-bin", 152], ["TaskCon~ller #0", 13], ["Renderer", 7], ["WebExtensions", 4]]}
+{"i": 11, "context": 10, "page": 263, "event": [263], "new": [["Web Content", 7]], "cpu": [["camoucat-bin", 24], ["Renderer", 4]]}
+{"i": 12, "context": 6, "page": 312, "event": [312], "new": [["Web Content", 9]], "cpu": [["python", 5], ["camoucat-bin", 27], ["Renderer", 6], ["camoucat-bin", 3]]}
+{"i": 13, "context": 9, "page": 285, "event": [285], "new": [["Web Content", 7]], "cpu": [["python", 5], ["camoucat-bin", 27], ["Renderer", 3], ["Compositor", 3]]}

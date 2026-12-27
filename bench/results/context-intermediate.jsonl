@@ -1,0 +1,5 @@
+{"image": "93fbcfb71167", "digest": "sha256:93fbcfb711677bcc2f2397f44bd484aa6e4fca6d12ab537177be471a5380fffe", "round": 1, "cpu_seconds": 0.12, "peak_mib": 986, "ok": false}
+{"image": "40f1995a0ff2", "digest": "sha256:40f1995a0ff264061b6b1edd64e71bb2af9d596045a7965614df084f1ea834e8", "round": 1, "cpu_seconds": 0.111, "peak_mib": 1041, "ok": false}
+{"image": "bypassarr-audit:contexts", "digest": "sha256:a330cd2aea1ec902d94992ee985527de84446b58a80ea80051f16733e94817a6", "round": 1, "cpu_seconds": 4.564, "peak_mib": 420, "ok": false, "ready_ms": 502, "delayed_ms": 1540}
+{"image": "bypassarr-audit:contexts", "digest": "sha256:a330cd2aea1ec902d94992ee985527de84446b58a80ea80051f16733e94817a6", "round": 2, "cpu_seconds": 3.807, "peak_mib": 420, "ok": true, "ready_ms": 368, "delayed_ms": 1702, "redirect_ms": 1473}
+{"image": "bypassarr-audit:contexts", "digest": "sha256:a330cd2aea1ec902d94992ee985527de84446b58a80ea80051f16733e94817a6", "round": 3, "cpu_seconds": 3.728, "peak_mib": 420, "ok": false, "ready_ms": 414, "redirect_ms": 1568}

@@ -36,7 +36,7 @@ class CapSolverAdapter(CaptchaSolver):
                     result = await resp.json()
 
                 if result.get("errorId", 1) != 0:
-                    logging.error("CapSolver createTask error: %s", result.get("errorDescription", "Unknown"))
+                    logging.error("CapSolver createTask error: %s", log_redact.redact_text(str(result.get("errorDescription", "Unknown"))))
                     return None
 
                 task_id = result.get("taskId")
@@ -63,7 +63,7 @@ class CapSolverAdapter(CaptchaSolver):
                         logging.error("CapSolver result missing token")
                         return None
                     elif status == "failed":
-                        logging.error("CapSolver task failed: %s", result.get("errorDescription", "Unknown"))
+                        logging.error("CapSolver task failed: %s", log_redact.redact_text(str(result.get("errorDescription", "Unknown"))))
                         return None
 
                 logging.error("CapSolver polling timed out")

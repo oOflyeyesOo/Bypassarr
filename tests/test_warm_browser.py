@@ -11,6 +11,13 @@ sys.path.insert(0, 'src')
 import warm_browser
 
 
+def setUpModule():
+    # These tests exercise handoff after the preparation window has elapsed.
+    unittest.enterModuleContext(mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0))
+    unittest.enterModuleContext(mock.patch.object(
+        warm_browser, '_open_context', new=lambda browser: browser.create_context()))
+
+
 def _tab(value=1):
     tab = mock.Mock()
     tab.close = mock.AsyncMock()
@@ -364,7 +371,7 @@ class FillTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.standby.ready)
         browser, tab = self.standby.ready
         self.assertIs(browser, self.browser)
-        self.browser.create_context.assert_awaited_once_with(url='about:blank', new_window=False)
+        self.browser.create_context.assert_awaited_once_with()
         self.assertFalse(self.standby.refill.is_set())
         worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -629,9 +636,10 @@ class RunningGateTest(unittest.TestCase):
         self.standby.start.assert_not_awaited()
         self.standby.stop.assert_not_awaited()
 
-    def test_disabled_when_proxy_url_set(self):
+    def test_enabled_when_proxy_url_set(self):
         self._run(proxy='http://proxy:8080')
-        self.standby.start.assert_not_awaited()
+        self.standby.start.assert_awaited_once()
+        self.standby.stop.assert_awaited_once()
 
 
 class SessionsDoNotUseStandbyTest(unittest.TestCase):

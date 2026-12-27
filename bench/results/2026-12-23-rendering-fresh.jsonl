@@ -1,0 +1,9 @@
+{"service":"Bypassarr","image":"bypassarr:latest","round":1,"ready_ms":292,"update_ms":2287,"redirect_ms":1308,"ok":true}
+{"service":"Bypassarr","image":"bypassarr:latest","round":2,"ready_ms":320,"update_ms":2313,"redirect_ms":1301,"ok":true}
+{"service":"Bypassarr","image":"bypassarr:latest","round":3,"ready_ms":325,"update_ms":2196,"redirect_ms":1245,"ok":true}
+{"service":"FlareSolverr","image":"flaresolverr/flaresolverr:latest","round":1,"ready_ms":2335,"update_ms":3229,"redirect_ms":3406,"ok":true}
+{"service":"FlareSolverr","image":"flaresolverr/flaresolverr:latest","round":2,"ready_ms":2165,"update_ms":3010,"redirect_ms":3155,"ok":true}
+{"service":"FlareSolverr","image":"flaresolverr/flaresolverr:latest","round":3,"ready_ms":2222,"update_ms":3196,"redirect_ms":3260,"ok":true}
+{"service":"Byparr","image":"ghcr.io/thephaseless/byparr:latest","round":1,"ready_ms":2340,"update_ms":2903,"redirect_ms":2980,"ok":true}
+{"service":"Byparr","image":"ghcr.io/thephaseless/byparr:latest","round":2,"ready_ms":2083,"update_ms":2678,"redirect_ms":2845,"ok":true}
+{"service":"Byparr","image":"ghcr.io/thephaseless/byparr:latest","round":3,"ready_ms":2138,"update_ms":2700,"redirect_ms":3047,"ok":true}

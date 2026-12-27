@@ -10,6 +10,7 @@ Rules under test:
 """
 
 import sys
+import threading
 import types
 import unittest
 from unittest import mock
@@ -89,16 +90,30 @@ class ProbeCurlCffiTests(unittest.TestCase):
                 self.text = text
                 self.headers = _FakeHeaders(headers)
                 self.url = url
+                self.encoding = 'utf-8'
 
-        def _fake_get(url, **kwargs):
-            calls.append((url, kwargs))
-            if len(calls) == 1:
-                return _FakeResp(302, '', {'Location': 'https://example.com/final'}, url)
-            return _FakeResp(200, '<html>ok</html>', {'server': 'nginx'}, url)
+            def iter_content(self, chunk_size=65536):
+                if self.text:
+                    yield self.text.encode('utf-8')
 
-        fake_requests = types.SimpleNamespace(get=_fake_get)
+            def close(self):
+                pass
+
+        class _FakeSession:
+            def __init__(self):
+                self.cookies = mock.Mock()
+                self.trust_env = True
+
+            def get(self, url, **kwargs):
+                calls.append((url, kwargs))
+                if len(calls) == 1:
+                    return _FakeResp(302, '', {'Location': 'https://example.com/final'}, url)
+                return _FakeResp(200, '<html>ok</html>', {'server': 'nginx'}, url)
+
+        fake_requests = types.SimpleNamespace(Session=_FakeSession)
         fake_pkg = types.SimpleNamespace(requests=fake_requests)
-        with mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
+        with mock.patch.object(svc, '_probe_worker', threading.local()), \
+                mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
                 mock.patch.object(svc, '_validate_request_url') as mock_validate, \
                 mock.patch.object(svc.utils, 'get_user_agent', return_value='TestUA/1.0'):
             res = svc._probe_without_browser(V1RequestBase({'url': 'https://example.com/start'}))
@@ -118,14 +133,87 @@ class ProbeCurlCffiTests(unittest.TestCase):
             headers = {'Location': 'http://127.0.0.1/secret'}
             url = 'https://example.com/start'
 
-        fake_requests = types.SimpleNamespace(get=lambda url, **kwargs: _FakeResp())
+            def iter_content(self, chunk_size=65536):
+                return iter(())
+
+            def close(self):
+                pass
+
+        class _FakeSession:
+            def __init__(self):
+                self.cookies = mock.Mock()
+                self.trust_env = True
+
+            def get(self, url, **kwargs):
+                return _FakeResp()
+
+        fake_requests = types.SimpleNamespace(Session=_FakeSession)
         fake_pkg = types.SimpleNamespace(requests=fake_requests)
-        with mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
+        with mock.patch.object(svc, '_probe_worker', threading.local()), \
+                mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
                 mock.patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
                 mock.patch.object(svc.utils, 'get_user_agent', return_value='TestUA/1.0'):
             res = svc._probe_without_browser(V1RequestBase({'url': 'https://example.com/start'}))
 
         self.assertIsNone(res)
+
+    def test_curl_cffi_pins_and_clears_resolved_ips(self):
+        import ipaddress
+
+        RESOLVE = 10203
+        seen_resolve = []
+        cleared_resolve = []
+
+        class _FakeCurl:
+            def setopt(self, opt, val):
+                if opt == RESOLVE:
+                    cleared_resolve.append(val)
+
+        class _FakeResp:
+            status_code = 200
+            headers = {'server': 'nginx'}
+            url = 'https://pinned.example/'
+            encoding = 'utf-8'
+
+            def iter_content(self, chunk_size=65536):
+                yield b'<html>ok</html>'
+
+            def close(self):
+                pass
+
+        class _FakeSession:
+            def __init__(self):
+                self.cookies = mock.Mock()
+                self.trust_env = True
+                self.curl_options = {}
+                self.curl = _FakeCurl()
+
+            def get(self, url, **kwargs):
+                seen_resolve.append(list(self.curl_options.get(RESOLVE, [])))
+                return _FakeResp()
+
+        fake_requests = types.SimpleNamespace(Session=_FakeSession)
+        fake_curl_opt = types.SimpleNamespace(RESOLVE=RESOLVE)
+        fake_pkg = types.SimpleNamespace(requests=fake_requests, CurlOpt=fake_curl_opt)
+
+        with mock.patch.object(svc, '_probe_worker', threading.local()), \
+                mock.patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+                mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
+                mock.patch.object(svc.utils, 'get_user_agent', return_value='TestUA/1.0'):
+            svc._dns_cache_put(
+                'pinned.example',
+                (ipaddress.ip_address('93.184.216.34'), ipaddress.ip_address('2606:2800:220:1:248:1893:25c8:1946')),
+                None,
+            )
+            try:
+                res = svc._probe_without_browser(V1RequestBase({'url': 'https://pinned.example/'}))
+            finally:
+                with svc._dns_cache_lock:
+                    svc._dns_cache.pop('pinned.example', None)
+
+        self.assertIsNotNone(res)
+        self.assertEqual(seen_resolve, [['pinned.example:443:93.184.216.34,[2606:2800:220:1:248:1893:25c8:1946]']])
+        self.assertEqual(cleared_resolve, [['-pinned.example:443']])
 
     def test_falls_back_to_urllib_when_curl_cffi_missing(self):
         with mock.patch.dict(sys.modules, {'curl_cffi': None}), \

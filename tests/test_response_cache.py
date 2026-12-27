@@ -4,6 +4,7 @@ Offline only: probe fetches and browser solves are mocked.
 """
 import socket
 import sys
+import threading
 import types
 import unittest
 from unittest import mock
@@ -212,16 +213,15 @@ class ResponseCacheTest(unittest.TestCase):
             self.assertIn(svc._response_cache_key('https://example.com/p2'), svc.response_cache)
 
     def test_deep_copy_prevents_mutation(self):
-        probe = _probe_page(headers={'content-type': 'text/html', 'x-arr': '1'},
-                            cookies=[{'name': 'cf_clearance', 'value': 'v', 'domain': '.example.com'}])
+        probe = _probe_page(headers={'content-type': 'text/html', 'x-arr': '1'})
         with mock.patch.dict(sys.modules, {'curl_cffi': None}), \
                 self.patch_probe(probe), self.patch_resolve(_challenge_result(URL)):
             first = self.get()
-        first.solution.cookies[0]['value'] = 'mutated'
         first.solution.headers.append('bad: x')
         second = self.get()
         self.assert_cached_response(second)
-        self.assertEqual(second.solution.cookies[0]['value'], 'v')
+        # Cookies from probe responses must never be stored or replayed.
+        self.assertEqual(second.solution.cookies, [])
         self.assertNotIn('bad: x', second.solution.headers)
 
     def test_redirect_target_revalidated(self):
@@ -231,9 +231,25 @@ class ResponseCacheTest(unittest.TestCase):
             text = ''
             headers = {'Location': 'http://127.0.0.1/secret'}
             url = 'https://example.com/start'
-        fake_requests = types.SimpleNamespace(get=lambda url, **kwargs: _FakeResp())
+
+            def iter_content(self, chunk_size=65536):
+                return iter(())
+
+            def close(self):
+                pass
+
+        class _FakeSession:
+            def __init__(self):
+                self.cookies = mock.Mock()
+                self.trust_env = True
+
+            def get(self, url, **kwargs):
+                return _FakeResp()
+
+        fake_requests = types.SimpleNamespace(Session=_FakeSession)
         fake_pkg = types.SimpleNamespace(requests=fake_requests)
-        with mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
+        with mock.patch.object(svc, '_probe_worker', threading.local()), \
+                mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}), \
                 mock.patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
                 mock.patch.object(svc.utils, 'get_user_agent', return_value='TestUA/1.0'), \
                 self.patch_resolve(_challenge_result('https://example.com/start')):

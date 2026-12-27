@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "models": {
+    "worker": "opencode/deepseek-v4.1-flash-free",
+    "rotation": [
+      "opencode/hy4-flash-free",
+      "opencode/muse-ember-1.1-free",
+      "opencode/flint-v1.1-free",
+      "opencode/iceman-free",
+      "opencode/nemotron-3.5-lightning-free",
+      "opencode/mimo-v2.6-flash-free"
+    ]
+  }
+}

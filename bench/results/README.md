@@ -1,5 +1,13 @@
 # Benchmark Results
 
+See [rotation timing diagnostics](../../docs/ROTATION-TIMINGS.md) for the [extended comparison](rotation-final.jsonl) of Chrome and the fork with shared and independent drivers.
+
+The [latency follow-up](../../docs/LATENCY-FOLLOWUP.md) compares Chrome socket cleanup and shared-driver rotation across [320 local renders](latency-final.jsonl).
+
+The [browser handoff report](../../docs/HANDOFF-PERFORMANCE.md) covers [320 local requests](handoff-long.jsonl) and [public HTML checks](handoff-public.txt).
+
+The [CPU comparison](../../docs/CPU-BENCHMARKS.md) uses [consecutive requests](processing-long.jsonl) and separate diagnostic runs for [Chrome](processing-profile.jsonl) and [Camoufox](processing-fork.jsonl). The diagnostic sub-timings overlap their parent stage.
+
 Sanitized local benchmark records. Single runs are point-in-time observations. Compare medians across repeated runs and note the browser/image build used.
 
 ## v3.9.3 candidate
@@ -22,10 +30,28 @@ Pass counts below include **all services in each file**. Each row of a JSONL fil
 
 ## Index
 
+### Recent root JSONL records (Dec 22–23, 2026)
+
+| File | Records | Pass | Notes |
+| --- | ---: | ---: | --- |
+| `2026-12-22-warm-live.jsonl` | 2 | 0/2 | Early warm-browser live demo run (`js_timeout` before readiness fix). |
+| `2026-12-22-final-check.jsonl` | 4 | 2/4 | Follow-up live check (`Bypassarr-final-check` 0/2 timeout; `Bypassarr-settled` 2/2 PASS at ~6.1 s). |
+| `2026-12-23-baseline-bypassarr.jsonl` | 1 | — | 20 plain `https://example.com` requests (442 ms median, 790 ms p95, 20/20). |
+| `2026-12-23-baseline-flaresolverr.jsonl` | 1 | — | 20 plain `https://example.com` requests (1,141 ms median, 1,277 ms p95, 20/20). |
+| `2026-12-23-baseline-byparr.jsonl` | 1 | — | 20 plain `https://example.com` requests (2,934 ms median, 3,025 ms p95, 20/20). |
+| `2026-12-23-fresh-bypassarr.jsonl` | 2 | 2/2 | Fresh-container public demos (6.37 s / 6.16 s). |
+| `2026-12-23-fresh-byparr.jsonl` | 2 | 2/2 | Fresh-container public demos (10.05 s / 7.55 s). |
+| `2026-12-23-fresh-flaresolverr.jsonl` | 2 | 2/2 | Fresh-container public demos (11.96 s / 11.90 s). |
+| `2026-12-23-rendering-fresh.jsonl` | 9 | 9/9 | Local JS rendering comparison across Bypassarr, FlareSolverr, and Byparr (3 pages × 3 services). |
+| `2026-12-23-readiness-fix.jsonl` | 6 | 6/6 | Post-readiness-fix demo runs (5.4–9.6 s across both demos, 3 attempts each). |
+| `2026-12-26-burst.jsonl` | 8 | — | 30-request burst comparison (`1b2cfc3e78f2` vs `2e039f3f44ed`, unbound and `--cpuset 0,1`, 240 verified pages). |
+| `2026-12-26-baseline-compare.jsonl` | 4 | — | 20-request `example.com` baseline: Bypassarr default (731 ms), Bypassarr `HTTP_PROBE_FIRST=true` (3.8 ms), GoAndBypassCloudflare `b1` (4.5 ms) and `b3` (4.0 ms). |
+
 ### `challenges/` (`bench/bench.ps1 -Challenges`)
 
 | File | Records | Pass | Notes |
 | --- | ---: | ---: | --- |
+| [2026-12-26-local-public.jsonl](challenges/2026-12-26-local-public.jsonl) | 12 | 1 of 12 | Local builds against the current live ScrapingCourse demos: Bypassarr `674282aa313e` 0/6 (`js_timeout` ~57 s), GoAndBypassCloudflare `93fbcfb71167` 1/6 (`cf-antibot` 6.8 s; five `INCONCLUSIVE`). |
 | [2026-12-21-suite-repeat3.jsonl](challenges/2026-12-21-suite-repeat3.jsonl) | 24 | 24 of 24 | Four services passed both demos three times each. The file omits build IDs. |
 | [2026-12-20-release.jsonl](challenges/2026-12-20-release.jsonl) | 10 | 4/10 | Five images, two demos each. FlareSolverr and Byparr passed both. |
 | [2026-12-20-recheck.jsonl](challenges/2026-12-20-recheck.jsonl) | 2 | 1/2 | Bypassarr `8ee164304613` passed the login demo. JavaScript timed out. All three JavaScript attempts passed the following day. |
@@ -36,6 +62,7 @@ Pass counts below include **all services in each file**. Each row of a JSONL fil
 | `2026-12-18-zen-challenges.jsonl` | 12 | 11/12 | Repeat comparison run for Zendriver (deferred experiment). |
 | `2026-12-19-cherrypick-challenges.jsonl` | 15 | 13/15 | Successive local builds; 7/7 on `/cloudflare-challenge`, 6/8 on `/login/cf-antibot`. |
 | `2026-12-19-suite-challenges.jsonl` | 8 | 8/8 | Fresh cross-solver suite (`Bypassarr`, `Reclassified`, `Byparr`, `FlareSolverr`), 1 fresh container per solver/demo. |
+| `2026-12-21-suite-repeat3.jsonl` | 24 | 24/24 | 3-round apples-to-apples cross-solver suite (`Bypassarr` avg 9.5 s, `Byparr` 9.7 s, `Reclassified` 11.8 s, `FlareSolverr` 12.2 s). |
 
 ### `stacks/` (`bench/stack_bench.py --json`)
 

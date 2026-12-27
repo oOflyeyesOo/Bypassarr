@@ -1,0 +1,1 @@
+{"label":"FlareSolverr","url":"http://127.0.0.1:8301","target":"https://example.com:443","runs":20,"warmup":3,"successes":20,"failures":0,"medianMs":1140.8,"p95Ms":1277.4,"successRate":100.0,"failureReasons":{},"measuredAt":"2026-12-22T20:37:12.1466818-06:00"}

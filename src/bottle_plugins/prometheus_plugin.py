@@ -5,6 +5,7 @@ import urllib.parse
 from bottle import request
 from dtos import V1RequestBase, V1ResponseBase
 from metrics import start_metrics_http_server, REQUEST_COUNTER, REQUEST_DURATION
+import log_redact
 
 PROMETHEUS_ENABLED = os.environ.get('PROMETHEUS_ENABLED', 'false').lower() == 'true'
 PROMETHEUS_PORT = int(os.environ.get('PROMETHEUS_PORT', 8192))
@@ -27,11 +28,16 @@ def prometheus_plugin(callback):
             try:
                 export_metrics(actual_response)
             except Exception as e:
-                logging.warning("Error exporting metrics: " + str(e))
+                logging.warning("Error exporting metrics: %s", log_redact.redact_text(str(e)))
 
         return actual_response
 
     def export_metrics(actual_response):
+        if not isinstance(actual_response, dict):
+            meta = request.environ.get('bypassarr.metrics_response')
+            if not isinstance(meta, dict):
+                return
+            actual_response = meta
         res = V1ResponseBase(actual_response)
 
         if res.startTimestamp is None or res.endTimestamp is None:

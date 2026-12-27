@@ -13,7 +13,9 @@ _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30)
 class TwoCaptchaAdapter(CaptchaSolver):
     def __init__(self):
         self.api_key = os.environ.get('CAPTCHA_API_KEY', '')
-        self.base_url = 'https://2captcha.com'
+        base = os.environ.get('CAPTCHA_API_URL', 'https://2captcha.com').strip()
+        # Trailing-slash normalized; empty falls back to default upstream.
+        self.base_url = base.rstrip('/') or 'https://2captcha.com'
 
     async def solve_turnstile(self, sitekey: str, url: str) -> str | None:
         if not self.api_key:
@@ -35,7 +37,7 @@ class TwoCaptchaAdapter(CaptchaSolver):
                     result = await resp.json()
 
                 if result.get("status") != 1:
-                    logging.error("2Captcha submit error: %s", result.get("request", "Unknown"))
+                    logging.error("2Captcha submit error: %s", log_redact.redact_text(str(result.get("request", "Unknown"))))
                     return None
 
                 captcha_id = result.get("request")
@@ -57,7 +59,7 @@ class TwoCaptchaAdapter(CaptchaSolver):
                         logging.info("2Captcha returned Turnstile token")
                         return token
                     elif result.get("request") != "CAPCHA_NOT_READY":
-                        logging.error("2Captcha error: %s", result.get("request", "Unknown"))
+                        logging.error("2Captcha error: %s", log_redact.redact_text(str(result.get("request", "Unknown"))))
                         return None
 
                 logging.error("2Captcha polling timed out")

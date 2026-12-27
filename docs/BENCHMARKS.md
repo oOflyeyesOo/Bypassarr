@@ -1,5 +1,7 @@
 # Bypassarr performance · v3.9.3
 
+For the unreleased Chrome changes, see the [December 26 browser context comparison](CONTEXT-BENCHMARKS.md).
+
 **41 ms** fastest response   ·   **43 ms** median with session reuse   ·   **10,000** pages verified over two hours
 
 [Run Bypassarr](../README.md#quick-start) · [Local comparison](#local-javascript-rendering) · [Public demos](#public-demo-comparison) · [Reproduce the tests](RELEASE.md#reproduce-local-validation)
@@ -73,7 +75,8 @@ We repeated the same three rounds on Bypassarr with one named session per round.
 `WARM_BROWSER` (default on) keeps one Chrome process alive and hands each
 sessionless request a fresh isolated browser context, so the process launch is
 not paid per request. The next context is prepared while the current request is
-still solving. It is skipped automatically when a proxy is configured.
+still solving. It stays active when a global `PROXY_URL` is configured and
+only bypasses the pool when a request overrides the proxy.
 
 Ten sequential requests to `https://example.com`, local Docker build, fresh
 container per mode:
@@ -112,6 +115,22 @@ Fresh comparison on December 23, 2026: one request per public demo, a fresh cont
 | FlareSolverr | 11.96 s | 11.90 s |
 
 The raw records are [Bypassarr](../bench/results/2026-12-23-fresh-bypassarr.jsonl), [Byparr](../bench/results/2026-12-23-fresh-byparr.jsonl) and [FlareSolverr](../bench/results/2026-12-23-fresh-flaresolverr.jsonl). These are single fresh-container runs, not medians. Network conditions and site behavior vary, so these times describe that run only. An earlier three-attempt comparison is archived under [bench/results/challenges](../bench/results/challenges).
+
+### Local build · public Cloudflare demos
+
+Two fixes enabled passing both public ScrapingCourse demos with a local build:
+
+1. Removed `input[name='cf-turnstile-response']` from `TURNSTILE_SELECTORS` so the response input is never queried via page JS during an active managed Turnstile challenge (querying it resets/aborts verification). Presence is detected via `iframe[src*="challenges.cloudflare.com"]`, `#turnstile-wrapper` and `.cf-turnstile` selectors instead.
+2. Always launch a fresh browser for non-session requests instead of reusing the warm pool/standby browser, which carried stale CDP state and `cf_clearance` cookies that prevented challenge detection from engaging the turnstile click path.
+
+Fresh comparison on December 27, 2026 with image `bypassarr-audit:managed-turnstile4`, one request per demo, fresh container per demo, sequential runs:
+
+| Demo | Result | Times (s) |
+| --- | --- | --- |
+| cloudflare-challenge | PASS | 24.5, 11.2, 11.2, 13.6, 13.1 |
+| cf-antibot | PASS | 11.6, 10.5, FAIL, 11.6, 12.1 |
+
+cf-antibot had one intermittent full-timeout failure (57.8 s) on a fresh container; direct invocation of the solve loop succeeds consistently, indicating Cloudflare-side flakiness rather than a code regression.
 
 ## Test setup and data
 

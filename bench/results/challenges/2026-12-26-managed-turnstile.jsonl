@@ -1,0 +1,2 @@
+{"label":"Bypassarr-managed2-r1","demo":"cloudflare-challenge","url":"https://www.scrapingcourse.com/cloudflare-challenge","result":"API_ERROR","ms":57134.2,"httpStatus":500,"pageStatus":0,"reason":"HTTP 500 from solver (captcha_required)","measuredAt":"2026-12-26T22:00:53.5410057-06:00"}
+{"label":"Bypassarr-managed2-r1","demo":"cf-antibot","url":"https://www.scrapingcourse.com/login/cf-antibot","result":"API_ERROR","ms":57430.1,"httpStatus":500,"pageStatus":0,"reason":"HTTP 500 from solver (captcha_required)","measuredAt":"2026-12-26T22:01:55.4766556-06:00"}
