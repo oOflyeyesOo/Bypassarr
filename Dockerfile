@@ -33,7 +33,11 @@ RUN apt-get update \
     && if [ -d /opt/google/chrome ]; then \
          find /opt/google/chrome/locales -name '*.pak' ! -name 'en-US.pak' -delete \
          && rm -rf /opt/google/chrome/WidevineCdm \
-         && rm -f /opt/google/chrome/liboptimization_guide_internal.so; \
+         && rm -f /opt/google/chrome/liboptimization_guide_internal.so \
+                  /opt/google/chrome/libLiteRtWebGpuAccelerator.so \
+                  /opt/google/chrome/chrome-management-service \
+                  /opt/google/chrome/chrome_200_percent.pak \
+                  /opt/google/chrome/product_logo_*.png; \
        fi \
     && rm -rf /usr/share/icons/Adwaita \
     && rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
