@@ -15,7 +15,7 @@ def setUpModule():
     # These tests exercise handoff after the preparation window has elapsed.
     unittest.enterModuleContext(mock.patch.object(warm_browser, 'PREPARE_DELAY_SECONDS', 0))
     unittest.enterModuleContext(mock.patch.object(
-        warm_browser, '_open_context', new=lambda browser: browser.create_context()))
+        warm_browser, '_open_context', new=lambda browser, **kwargs: browser.create_context(**kwargs)))
 
 
 def _tab(value=1):
@@ -62,6 +62,91 @@ class TakeTest(unittest.IsolatedAsyncioTestCase):
     async def _drain(self):
         for _ in range(10):
             await asyncio.sleep(0)
+
+    async def test_successor_waits_for_idle_then_publishes_only_fresh_context(self):
+        slot = self.standby
+        slot.worker = object()
+        slot.browser = old = _browser()
+        slot.ready_event = asyncio.Event()
+        slot.busy = True
+        slot.uses = 694
+        with mock.patch.dict(os.environ, WARM_POOL_RECYCLE_USES='700',
+                             WARM_POOL_PREWARM_USES='6'):
+            slot._start_successor(old)
+            task = slot.successor
+            await self._drain()
+            self.assertIs(slot.browser, old)
+            self.assertIsNone(slot.ready)
+            self.close_browser.assert_not_awaited()
+            slot.ready = old, _tab()
+            slot.busy = False
+            slot.ready_event.set()
+            await asyncio.wait_for(task, 1)
+            await self._drain()
+        self.assertIs(slot.browser, self.browser)
+        self.assertIsNot(slot.ready[1], self.tab)
+        self.assertEqual(slot.uses, 0)
+        self.close_browser.assert_awaited_once_with(old)
+
+    async def test_successor_sets_ready_event_after_publishing_replacement(self):
+        slot = self.standby
+        slot.worker = object()
+        slot.browser = old = _browser()
+        old_tab = _tab()
+        slot.ready = old, old_tab
+        slot.busy = False
+        slot.ready_event = asyncio.Event()
+        await asyncio.wait_for(slot._prepare_successor(old), 1)
+        await self._drain()
+        self.assertTrue(slot.ready_event.is_set())
+        self.assertIs(slot.browser, self.browser)
+        self.assertIs(slot.ready[0], self.browser)
+        self.assertIsNot(slot.ready[1], old_tab)
+        self.close_browser.assert_awaited_once_with(old)
+
+    async def test_stale_successor_discards_only_its_own_browser(self):
+        slot = self.standby
+        slot.worker = object()
+        slot.browser = old = _browser()
+        slot.ready_event = asyncio.Event()
+        slot.busy = True
+        task = asyncio.create_task(slot._prepare_successor(old))
+        await self._drain()
+        slot.browser = current = _browser()
+        slot.ready_event.set()
+        await asyncio.wait_for(task, 1)
+        await self._drain()
+        self.assertIs(slot.browser, current)
+        self.close_browser.assert_awaited_once_with(self.browser)
+
+    async def test_cancelled_successor_discards_incomplete_context(self):
+        slot = self.standby
+        slot.worker = object()
+        slot.browser = old = _browser()
+        started = asyncio.Event()
+
+        async def stalled():
+            started.set()
+            await asyncio.Event().wait()
+
+        self.browser.create_context.side_effect = stalled
+        task = asyncio.create_task(slot._prepare_successor(old))
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await self._drain()
+        self.assertIs(slot.browser, old)
+        self.close_browser.assert_awaited_once_with(self.browser)
+
+    async def test_early_replacement_is_opt_in(self):
+        slot = self.standby
+        slot.worker = object()
+        slot.ready_event = asyncio.Event()
+        slot.uses = 694
+        with mock.patch.dict(os.environ, WARM_POOL_RECYCLE_USES='700', WARM_POOL_PREWARM_USES='0'):
+            slot._start_successor(_browser())
+        self.assertIsNone(slot.successor)
 
     async def test_no_standby_launches_directly(self):
         result = await self.standby.take()
@@ -371,7 +456,7 @@ class FillTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.standby.ready)
         browser, tab = self.standby.ready
         self.assertIs(browser, self.browser)
-        self.browser.create_context.assert_awaited_once_with()
+        self.browser.create_context.assert_awaited_once_with(background=False)
         self.assertFalse(self.standby.refill.is_set())
         worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -436,6 +521,41 @@ class FillTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ReleaseFailureTest(unittest.IsolatedAsyncioTestCase):
+    async def test_stalled_replacement_times_out_and_refills(self):
+        standby = warm_browser.Standby()
+        browser = _browser()
+        standby.browser = browser
+        standby.busy = True
+        standby.worker = object()
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        standby._new_context_tab = asyncio.Event().wait
+        with mock.patch.object(warm_browser, 'RELEASE_TIMEOUT_SECONDS', 0.01), \
+                mock.patch.object(warm_browser, '_discard') as discard:
+            await asyncio.wait_for(standby._finish_release(browser, None), timeout=1)
+            discard.assert_called_once_with(browser)
+        self.assertFalse(standby.busy)
+        self.assertIsNone(standby.ready)
+        self.assertTrue(standby.refill.is_set())
+        self.assertTrue(standby.ready_event.is_set())
+
+    async def test_cancelled_disposal_cannot_strand_the_slot(self):
+        standby = warm_browser.Standby()
+        browser, tab = _pair()
+        standby.browser = browser
+        standby.busy = True
+        standby.worker = object()
+        standby.refill = asyncio.Event()
+        standby.ready_event = asyncio.Event()
+        tab.close.side_effect = asyncio.CancelledError()
+        with mock.patch.object(warm_browser, '_discard') as discard:
+            with self.assertRaises(asyncio.CancelledError):
+                await standby._finish_release(browser, tab)
+            discard.assert_called_once_with(browser)
+        self.assertFalse(standby.busy)
+        self.assertIsNone(standby.browser)
+        self.assertTrue(standby.refill.is_set())
+
     async def test_recycle_failure_discards_and_refills(self):
         standby = warm_browser.Standby()
         browser = _browser()

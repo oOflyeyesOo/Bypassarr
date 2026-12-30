@@ -19,6 +19,7 @@ STANDBY_WAIT_SECONDS = 1.0
 # Let short pages finish before a second renderer competes for CPU.
 # Release wakes preparation immediately, even on sub-100 ms requests.
 PREPARE_DELAY_SECONDS = 0.75
+RELEASE_TIMEOUT_SECONDS = 15
 
 
 def _parse_int_env(name, default=0, minimum=0):
@@ -109,14 +110,20 @@ def _discard(browser):
     task.add_done_callback(_closing.discard)
 
 
-async def _open_context(browser):
+async def _open_context(browser, background=True):
     """Create and own the entire context, even if attaching the page fails."""
     ctx = await browser.send(target.create_browser_context(dispose_on_detach=True))
     try:
-        # A fresh context has no window for a new tab. Keep its new window
-        # in the background until checkout. Match by target ID, never order.
-        tid = await browser.send(target.create_target(
-            'about:blank', browser_context_id=ctx, new_window=True, background=True))
+        # A fresh context has no window for a new tab. Keep prepared windows
+        # in the background during active solves; idle fills can foreground.
+        # Only size/focus the foreground standby window: giving a background
+        # window an explicit 1920x1080 geometry under Xvfb makes it overlap the
+        # active solve window and steals real X11 clicks from xdotool.
+        target_kwargs = {'browser_context_id': ctx, 'new_window': True,
+                         'background': background}
+        if not background:
+            target_kwargs.update(left=0, top=0, width=1920, height=1080)
+        tid = await browser.send(target.create_target('about:blank', **target_kwargs))
         await browser.update_targets()
         tab = next((t for t in browser.targets if t.target.target_id == tid), None)
         if tab is None or tab.target.browser_context_id != ctx:
@@ -153,6 +160,7 @@ class Standby:
         self.prepared = None
         self.prepare_task = None
         self.prepare_now = None
+        self.successor = None
         self.busy = False
         self.worker = None
         self.refill = None
@@ -202,8 +210,8 @@ class Standby:
             self.refill.set()
             self.worker = asyncio.create_task(self._fill())
 
-    async def _new_context_tab(self):
-        return await _open_context(self.browser)
+    async def _new_context_tab(self, background=True):
+        return await _open_context(self.browser, background=background)
 
     async def _fill(self):
         while True:
@@ -216,7 +224,7 @@ class Standby:
                     browser, _ = await self._launch_browser()
                     self.browser = browser
                     self._reset_recycle_stats()
-                tab = await self._new_context_tab()
+                tab = await self._new_context_tab(background=False)
                 self.ready = (self.browser, tab)
                 logging.debug('Standby browser ready')
             except Exception as exc:
@@ -242,6 +250,10 @@ class Standby:
     async def stop(self):
         if self.worker is None:
             return
+        if self.successor is not None:
+            self.successor.cancel()
+            await asyncio.gather(self.successor, return_exceptions=True)
+            self.successor = None
         worker, self.worker = self.worker, None
         worker.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -276,10 +288,31 @@ class Standby:
         pair, self.ready = self.ready, None
         return pair
 
+    def _retire_browser(self, browser, reset_stats=False, force_discard=False, wake_ready=True):
+        """Clear slot ownership, discard browser if owned/forced, and wake refill."""
+        owned = self.browser is browser
+        self.busy = False
+        if reset_stats:
+            self.uses = 0
+            self.created_at = None
+            self.last_used_at = None
+        if owned:
+            self.browser = None
+            self.ready = None
+        if owned or force_discard:
+            _discard(browser)
+        if (owned or force_discard) and self.refill is not None and self.worker is not None:
+            self.refill.set()
+        if wake_ready and self.ready_event is not None:
+            self.ready_event.set()
+
     def _drop_pool_handoff(self, browser):
         if self.prepare_task is not None:
             self.prepare_task.cancel()
             self.prepare_task = None
+        if self.successor is not None:
+            self.successor.cancel()
+            self.successor = None
         self.handoff.pop(id(browser), None)
         if self.browser is browser:
             self.browser = None
@@ -313,6 +346,49 @@ class Standby:
             # A failed prepare must not leak a context or kill the browser;
             # release() will fall back to recycle/refill.
             return
+
+    def _start_successor(self, owner):
+        lead = _parse_int_env('WARM_POOL_PREWARM_USES')
+        if not lead or self.worker is None or self.ready_event is None:
+            return
+        limit = _recycle_uses_limit()
+        if 0 < lead < limit and self.uses == limit - lead:
+            if self.successor is None or self.successor.done():
+                self.successor = asyncio.create_task(self._prepare_successor(owner))
+
+    async def _prepare_successor(self, owner):
+        """Replace an idle slot early. The normal recycle limit remains a fallback."""
+        candidate = None
+        try:
+            async with asyncio.timeout(15):
+                candidate, _ = await self._launch_browser()
+                tab = await _open_context(candidate)
+                while self.browser is owner and self.busy:
+                    if self.ready_event.is_set():
+                        return  # inconsistent slot state, leave recovery to the worker
+                    await self.ready_event.wait()
+                # No awaits between verifying ownership and swapping the ready pair.
+                if (self.worker is None or self.browser is not owner or not self.ready
+                        or self.ready[0] is not owner or candidate.stopped):
+                    return
+                old_browser, old_tab = self.ready
+                self.ready = candidate, tab
+                self.browser = candidate
+                candidate = None
+                self._reset_recycle_stats()
+                if self.ready_event is not None:
+                    self.ready_event.set()
+                try:
+                    with contextlib.suppress(Exception):
+                        await _dispose(old_browser, old_tab)
+                finally:
+                    _discard(old_browser)
+                logging.debug('Standby replacement ready')
+        except Exception as exc:
+            logging.warning('Standby replacement failed (%s)', type(exc).__name__)
+        finally:
+            if candidate is not None:
+                _discard(candidate)
 
     def _start_prepare(self, browser):
         self.prepare_now = asyncio.Event()
@@ -363,6 +439,7 @@ class Standby:
                             tab.evaluate('document.visibilityState'), timeout=0.1)
                         logging.debug('Standby tab visibility=%s', visibility)
                 self._start_prepare(browser)
+                self._start_successor(browser)
                 return pair
         except asyncio.CancelledError:
             self._drop_pool_handoff(browser)
@@ -382,15 +459,7 @@ class Standby:
                 if tab is not None:
                     await _dispose(browser, tab)
             if poisoned:
-                self.busy = False
-                if self.browser is browser:
-                    self.browser = None
-                    self.ready = None
-                _discard(browser)
-                if self.refill is not None and self.worker is not None:
-                    self.refill.set()
-                if self.ready_event is not None:
-                    self.ready_event.set()
+                self._retire_browser(browser, force_discard=True)
                 return
             if self.browser is not browser or browser.stopped or self.worker is None:
                 return
@@ -406,17 +475,33 @@ class Standby:
                 self.ready_event.set()
         except Exception as exc:
             logging.warning('Standby recycle failed (%s)', type(exc).__name__)
-            if self.browser is browser:
-                self.browser = None
-                self.ready = None
-                self.busy = False
-                _discard(browser)
-                if self.refill is not None and self.worker is not None:
-                    self.refill.set()
-                    if self.ready_event is not None:
-                        self.ready_event.set()
+            self._retire_browser(browser)
 
     async def _finish_release(self, browser, tab, poisoned=False):
+        # A cancelled driver operation bypasses except Exception. Never leave
+        # the slot busy forever, or publish a tab from an incomplete teardown.
+        try:
+            async with asyncio.timeout(RELEASE_TIMEOUT_SECONDS):
+                await self._release_context(browser, tab, poisoned)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
+            if self.browser is browser:
+                logging.warning('Standby release interrupted (%s), retiring browser',
+                                type(exc).__name__)
+                self._drop_pool_handoff(browser)
+                _discard(browser)
+            else:
+                # The browser was replaced while its release was in flight;
+                # still dispose the tab/context or it leaks with the old owner.
+                async def _dispose_orphan():
+                    with contextlib.suppress(Exception):
+                        await _dispose(browser, tab)
+                cleanup = asyncio.ensure_future(_dispose_orphan())
+                _closing.add(cleanup)
+                cleanup.add_done_callback(_closing.discard)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+
+    async def _release_context(self, browser, tab, poisoned):
         prepared = None
         task, self.prepare_task = self.prepare_task, None
         try:
@@ -441,18 +526,7 @@ class Standby:
                     with contextlib.suppress(Exception):
                         await _dispose(browser, prepared)
                     prepared = None
-                self.busy = False
-                self.uses = 0
-                self.created_at = None
-                self.last_used_at = None
-                if self.browser is browser:
-                    self.browser = None
-                    self.ready = None
-                _discard(browser)
-                if self.refill is not None and self.worker is not None:
-                    self.refill.set()
-                if self.ready_event is not None:
-                    self.ready_event.set()
+                self._retire_browser(browser, reset_stats=True, force_discard=True)
                 return
             if self.browser is browser and not browser.stopped and prepared is not None:
                 self.ready = (browser, prepared)
@@ -469,42 +543,18 @@ class Standby:
             if self.browser is browser and not browser.stopped and self.worker is not None:
                 await self._recycle(browser, None)
             elif self.browser is browser:
-                self.busy = False
-                self.browser = None
-                self.ready = None
-                _discard(browser)
-                if self.refill is not None and self.worker is not None:
-                    self.refill.set()
-                    if self.ready_event is not None:
-                        self.ready_event.set()
+                self._retire_browser(browser)
         except Exception as exc:
             logging.warning('Standby recycle failed (%s)', type(exc).__name__)
             if task is not None and not task.done():
                 task.cancel()
             self.prepared = None
-            self.busy = False
             if prepared is not None:
                 with contextlib.suppress(Exception):
                     await _dispose(browser, prepared)
                 prepared = None
-            if poisoned:
-                if self.browser is browser:
-                    self.browser = None
-                    self.ready = None
-                _discard(browser)
-                if self.refill is not None and self.worker is not None:
-                    self.refill.set()
-                if self.ready_event is not None:
-                    self.ready_event.set()
-                return
-            if self.browser is browser:
-                self.browser = None
-                self.ready = None
-                _discard(browser)
-                if self.refill is not None and self.worker is not None:
-                    self.refill.set()
-                    if self.ready_event is not None:
-                        self.ready_event.set()
+            self._retire_browser(browser, force_discard=poisoned,
+                                 wake_ready=poisoned or (self.browser is browser))
 
     async def release(self, browser, tab, poisoned=False):
         info = self.handoff.pop(id(browser), None)

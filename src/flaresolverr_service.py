@@ -20,6 +20,7 @@ from html import escape
 from urllib.parse import parse_qsl, quote, urlparse
 
 import nodriver.cdp.dom as cdp_dom
+import nodriver.cdp.emulation as cdp_emulation
 import nodriver.cdp.fetch as cdp_fetch
 import nodriver.cdp.input_ as cdp_input
 import nodriver.cdp.network as cdp_network
@@ -91,9 +92,13 @@ CHALLENGE_SOLVE_MARGIN = 3
 
 # Turnstile click pacing. Managed challenges reject an immediate click before
 # the widget has settled and recycle the widget if retried too quickly; wait
-# for the first click, then leave verification ample time to finish.
-TURNSTILE_CLICK_FIRST_DELAY = 4.0
-TURNSTILE_CLICK_RETRY_DELAY = 10.0
+# for the first click, then leave verification ample time to finish. When the
+# widget's interactiveBegin postMessage is available it gates the first click
+# exactly; the fallback covers pages where that event is unavailable.
+TURNSTILE_CLICK_FIRST_DELAY = 5.0
+TURNSTILE_INTERACTIVE_FALLBACK_DELAY = 12.0
+TURNSTILE_INTERACTIVE_RETRY_DELAY = 1.2
+TURNSTILE_CLICK_RETRY_DELAY = 6.0
 TURNSTILE_CLICK_ABSENT_DELAY = 0.5
 TURNSTILE_CLICK_MAX = 4
 
@@ -2297,6 +2302,7 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
                 'within the request budget. Raise the cap or add CPU if this recurs.'
                 % MAX_CONCURRENT_SOLVES)
     browser, tab = None, None
+    discard_lease = True
     try:
         with _cache_lock:
             _metrics['active_solves'] += 1
@@ -2349,15 +2355,13 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
             else:
                 lifecycle.mark('browser_start')
                 remaining = _require_budget('browser startup')
-                # Always launch a fresh browser for non-session requests.
-                # Warm-pool / standby browsers can carry stale CDP state,
-                # cookies or cf_clearance from prior solves, which breaks
-                # managed Turnstile detection and clicking.  A fresh browser
-                # matches the verified direct-call path (evil_trace.py).
-                browser, tab = utils.run_async(utils.get_browser(req.proxy), timeout=remaining)
-                logging.debug('Fresh browser instance created to perform the request')
+                # The pool only lends an unused context. Disabled pools and
+                # unmatched proxies return an independently owned browser.
+                browser, tab = utils.run_async(warm_browser.acquire(req.proxy), timeout=remaining)
                 remaining = _require_budget('starting solve')
-                return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=remaining)
+                result = utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=remaining)
+                discard_lease = result.status != STATUS_OK
+                return result
         except (asyncio.TimeoutError, TimeoutError):
             raise Exception(f'Error solving the challenge. [timeout] Timeout after {timeout} seconds.')
         except Exception as e:
@@ -2374,9 +2378,8 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         if browser is not None and not req.session:
             try:
                 with lifecycle.cleanup():
-                    # Fresh browser per solve: always close it (never recycle
-                    # a warm-pool instance that may carry stale challenge state).
-                    utils.run_async(utils.close_browser(browser))
+                    if not utils.run_async(warm_browser.release(browser, tab, poisoned=discard_lease)):
+                        utils.run_async(utils.close_browser(browser))
             except Exception:
                 logging.debug('A used browser instance could not be closed')
 
@@ -2418,10 +2421,15 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
     the cross-origin widget; a mouse click at the checkbox is far more reliable.
     """
     try:
+        # Re-assert foreground + focus emulation right before clicking so any
+        # background-prepared standby window cannot occlude this tab under Xvfb.
+        await _ensure_tab_focus_async(tab)
         rect = None
+        pierced_box = None
         # The widget iframe loads asynchronously; poll briefly instead of
         # assuming it exists the moment the response input appears.
         deadline = time.time() + 2
+        next_pierced_at = 0.0
         while time.time() < deadline and not rect:
             raw = await tab.evaluate("""(() => {
                 const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
@@ -2436,6 +2444,15 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
             })()""")
             rect = json.loads(raw) if raw else None
             if not rect:
+                # Managed widgets live in a closed shadow root where the
+                # light-DOM query above always returns null. Probe the pierced
+                # tree (throttled: it walks the full DOM) but fail fast once
+                # the widget appears instead of burning the full poll window.
+                if time.time() >= next_pierced_at:
+                    pierced_box = await _turnstile_iframe_box_pierced(tab)
+                    if pierced_box is not None:
+                        break
+                    next_pierced_at = time.time() + 0.35
                 await asyncio.sleep(0.1)
         if rect:
             # The checkbox sits at the left edge, vertically centered.
@@ -2445,7 +2462,7 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
         else:
             # The iframe may live in a closed shadow root where page JS
             # cannot see it; walk the pierced DOM tree instead.
-            box = await _turnstile_iframe_box_pierced(tab)
+            box = pierced_box if pierced_box is not None else await _turnstile_iframe_box_pierced(tab)
             if not box:
                 return False
             x, y = box
@@ -2468,12 +2485,10 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
             try:
                 sx = int(float(win_geo['sx']) + float(win_geo['dx']) + x)
                 sy = int(float(win_geo['sy']) + float(win_geo['dy']) + y)
-                await asyncio.to_thread(
-                    subprocess.run, ['xdotool', 'mousemove', str(sx), str(sy)],
-                    timeout=3, capture_output=True, check=False)
-                await asyncio.sleep(0.05)
                 click_res = await asyncio.to_thread(
-                    subprocess.run, ['xdotool', 'click', '1'],
+                    subprocess.run,
+                    ['xdotool', 'mousemove', str(sx), str(sy),
+                     'sleep', '0.03', 'click', '1'],
                     timeout=3, capture_output=True, check=False)
                 if click_res.returncode == 0:
                     return True
@@ -2884,6 +2899,86 @@ _TURNSTILE_CLICK_STATE_JS = r"""(() => {
     } catch (e) {}
     return JSON.stringify({present, verifying});
 })()""" % json.dumps(_TURNSTILE_CLICK_PRESENCE_SELECTORS)
+
+# Turnstile's managed iframe posts lifecycle messages to the host page.  The
+# interactiveBegin message is the real "check ready to accept a click" signal;
+# a blind fixed delay is either too early (widget recycled) or too slow.
+_TURNSTILE_EVENT_HOOK_JS = r"""(() => {
+    if (window.__bypassarrTurnstile) return;
+    const state = {begin: 0, end: 0, complete: 0};
+    window.__bypassarrTurnstile = state;
+    window.addEventListener('message', (e) => {
+        try {
+            if (String(e.origin || '').indexOf('challenges.cloudflare.com') === -1) return;
+            let d = e.data;
+            if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { return; } }
+            if (!d || !d.event) return;
+            if (d.event === 'interactiveBegin') state.begin = performance.now();
+            else if (d.event === 'interactiveEnd') state.end = performance.now();
+            else if (d.event === 'complete') state.complete = performance.now();
+        } catch (_) {}
+    }, true);
+})();"""
+
+
+async def _install_turnstile_event_hook(tab):
+    try:
+        script_id = await asyncio.wait_for(
+            tab.send(cdp_page.add_script_to_evaluate_on_new_document(_TURNSTILE_EVENT_HOOK_JS)),
+            timeout=1.0)
+        if script_id:
+            try:
+                tab._turnstile_event_script_id = script_id
+            except Exception:
+                pass
+        return script_id
+    except Exception as e:
+        logging.debug("Turnstile event hook install failed (%s)", type(e).__name__)
+        return None
+
+
+async def _remove_turnstile_event_hook(tab, script_id):
+    if not script_id:
+        return
+    try:
+        await asyncio.wait_for(
+            tab.send(cdp_page.remove_script_to_evaluate_on_new_document(script_id)),
+            timeout=1.0)
+    except Exception:
+        pass
+    finally:
+        try:
+            if getattr(tab, '_turnstile_event_script_id', None) == script_id:
+                tab._turnstile_event_script_id = None
+        except Exception:
+            pass
+
+
+async def _turnstile_event_state(tab):
+    try:
+        raw = await asyncio.wait_for(
+            tab.evaluate("JSON.stringify(window.__bypassarrTurnstile || null)"),
+            timeout=1.0)
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if not raw or raw == 'null':
+                return None
+            info = json.loads(raw)
+        elif isinstance(raw, dict):
+            info = raw
+        else:
+            return None
+        if isinstance(info, dict):
+            return {
+                'begin': bool(info.get('begin')),
+                'end': bool(info.get('end')),
+                'complete': bool(info.get('complete')),
+            }
+    except Exception:
+        pass
+    return None
+
+
 _CHALLENGE_SELECTOR_JS = r"""(() => {
     const selectors = %s;
     for (const sel of selectors) {
@@ -3544,7 +3639,29 @@ def _is_target_detached_error(error) -> bool:
     return 'navigated or closed' in str(error).lower()
 
 
+async def _ensure_tab_focus_async(tab):
+    """Bring tab to front and enable focus emulation after navigation."""
+    try:
+        await asyncio.wait_for(tab.send(cdp_page.bring_to_front()), timeout=0.5)
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(
+            tab.send(cdp_emulation.set_focus_emulation_enabled(enabled=True)), timeout=0.5)
+    except Exception:
+        pass
+
+
 async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
+    try:
+        return await _evil_logic_impl(req, browser, tab, method)
+    finally:
+        script_id = getattr(tab, '_turnstile_event_script_id', None)
+        if script_id:
+            await _remove_turnstile_event_hook(tab, script_id)
+
+
+async def _evil_logic_impl(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
     request_start = time.time()
     res = ChallengeResolutionT({})
     res.status = STATUS_OK
@@ -3587,6 +3704,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     lifecycle.mark('navigation')
     logging.debug("Navigating to... %s", log_redact.redact_url(req.url))
     turnstile_token = None
+    turnstile_event_script_id = None
 
     if method == "POST":
         await _post_request_async(req, tab)
@@ -3594,7 +3712,9 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         if req.tabs_till_verify is None:
             nav_deadline_mono = time.monotonic() + max(0.0, (request_start + int(req.maxTimeout or 60000) / 1000) - time.time())
             tab._nav_deadline_monotonic = nav_deadline_mono
+            turnstile_event_script_id = await _install_turnstile_event_hook(tab)
             await _navigate(tab, req.url)
+            await _ensure_tab_focus_async(tab)
         else:
             turnstile_token = await _resolve_turnstile_captcha_async(
                 req, browser, tab,
@@ -3647,13 +3767,19 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         last_click_at = 0.0
         next_click_at = None
         verify_clicks = 0
+        turnstile_event_gate = turnstile_event_script_id is not None
+        turnstile_interactive_ready = False
+        turnstile_interactive_ended = False
         # Snapshot any pre-existing clearance: only a cookie minted during
         # this solve may serve as the clearance exit signal below.
         clearance_at_start = await _has_cf_clearance(browser, req.url, tab)
         clearance_persist_since = None
         stale_clearance_reload_done = False
         await _wait_page_ready(tab, deadline)
-        next_click_at = time.time() + TURNSTILE_CLICK_FIRST_DELAY
+        if turnstile_event_gate:
+            next_click_at = time.time() + TURNSTILE_INTERACTIVE_FALLBACK_DELAY
+        else:
+            next_click_at = time.time() + TURNSTILE_CLICK_FIRST_DELAY
         while True:
             attempt += 1
 
@@ -3718,6 +3844,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                                 reload_deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
                                 tab._nav_deadline_monotonic = reload_deadline_mono
                                 await _navigate(tab, req.url)
+                                await _ensure_tab_focus_async(tab)
                                 await _wait_page_ready(tab, deadline, max_wait=2.0)
                             except Exception:
                                 pass
@@ -3811,6 +3938,23 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             # it), then leave each verification ample time to finish, up to 4
             # successful clicks per solve.
             now = time.time()
+            if (turnstile_event_gate
+                    and not (turnstile_interactive_ready and turnstile_interactive_ended)):
+                event_state = await _turnstile_event_state(tab)
+                if event_state:
+                    if event_state['begin'] and not turnstile_interactive_ready:
+                        turnstile_interactive_ready = True
+                        # The widget just became interactive; click now even if
+                        # an earlier fallback click was ignored while it was
+                        # still initializing.
+                        next_click_at = now
+                        logging.debug("Turnstile interactiveBegin received; click ready")
+                    if event_state['end'] and not turnstile_interactive_ended:
+                        turnstile_interactive_ended = True
+                        if verify_clicks > 0 and last_click_at:
+                            next_click_at = max(next_click_at or 0.0,
+                                                last_click_at + TURNSTILE_CLICK_RETRY_DELAY)
+                        logging.debug("Turnstile interactiveEnd received")
             if verify_clicks >= TURNSTILE_CLICK_MAX:
                 logging.debug("Skipping verify click (click budget spent)")
             elif next_click_at is not None and now < next_click_at:
@@ -3830,13 +3974,28 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         if did_click:
                             last_click_at = time.time()
                             verify_clicks += 1
-                            next_click_at = last_click_at + TURNSTILE_CLICK_RETRY_DELAY
+                            if (turnstile_event_gate and turnstile_interactive_ready
+                                    and not turnstile_interactive_ended):
+                                # interactiveBegin was our readiness gate; until
+                                # interactiveEnd confirms the click was consumed,
+                                # retry quickly instead of stalling for 6s.
+                                next_click_at = last_click_at + TURNSTILE_INTERACTIVE_RETRY_DELAY
+                            else:
+                                next_click_at = last_click_at + TURNSTILE_CLICK_RETRY_DELAY
                         else:
                             # No clickable iframe yet: retry soon without burning the click budget.
-                            next_click_at = time.time() + 1.0
+                            if (turnstile_event_gate and turnstile_interactive_ready
+                                    and not turnstile_interactive_ended):
+                                next_click_at = time.time() + TURNSTILE_INTERACTIVE_RETRY_DELAY
+                            else:
+                                next_click_at = time.time() + 1.0
                     except asyncio.TimeoutError:
                         last_click_at = time.time()
-                        next_click_at = last_click_at + TURNSTILE_CLICK_RETRY_DELAY
+                        if (turnstile_event_gate and turnstile_interactive_ready
+                                and not turnstile_interactive_ended):
+                            next_click_at = last_click_at + TURNSTILE_INTERACTIVE_RETRY_DELAY
+                        else:
+                            next_click_at = last_click_at + TURNSTILE_CLICK_RETRY_DELAY
                         logging.debug("Verify click cycle cut short by the deadline")
 
             # Check for Turnstile and try API solve
@@ -3865,37 +4024,43 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 except Exception:
                     pass
 
-        # Wait for redirect
+        await _remove_turnstile_event_hook(tab, turnstile_event_script_id)
+        # The interstitial normally finishes by navigating itself to the real
+        # page. Re-navigate only if it is still on a challenge document after
+        # a brief settle window; skipping the redundant load saves ~1.5s.
         logging.debug("Waiting for redirect")
-        await asyncio.sleep(SHORT_TIMEOUT)
-
-        # Post-solve wait
-        if SOLVE_WAIT > 0:
-            logging.debug("Post-solve wait: %d seconds", SOLVE_WAIT)
-            await asyncio.sleep(SOLVE_WAIT)
-
-        # Re-navigate once after a solve (GET only): the interstitial's own
-        # navigation can leave us on a stale or still-redirecting document,
-        # while the caller wants the real page behind the challenge.  The
-        # clearance cookie is already in the browser, so this load passes
-        # straight through.  POST results are not replayed.
         if method != 'POST':
-            try:
-                postsolve_deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
-                tab._nav_deadline_monotonic = postsolve_deadline_mono
-                await _navigate(tab, req.url)
-            except Exception as e:
-                logging.debug("Post-solve re-navigation failed (%s); validating current page",
-                              type(e).__name__)
+            still_challenge = await _page_is_challenge(tab)
+            if still_challenge:
+                settle_deadline = time.monotonic() + min(0.35, max(0.0, deadline - time.time()))
+                while time.monotonic() < settle_deadline:
+                    await asyncio.sleep(0.05)
+                    still_challenge = await _page_is_challenge(tab)
+                    if not still_challenge:
+                        break
+            if still_challenge:
+                try:
+                    postsolve_deadline_mono = time.monotonic() + max(0.0, deadline - time.time())
+                    tab._nav_deadline_monotonic = postsolve_deadline_mono
+                    await _navigate(tab, req.url)
+                except Exception as e:
+                    logging.debug("Post-solve re-navigation failed (%s); validating current page",
+                                  type(e).__name__)
+                still_challenge = await _page_is_challenge(tab)
             # Never report success for a renewed interstitial: the caller
             # would cache its cookies and trust an unsolved page.
-            if await _page_is_challenge(tab):
+            if still_challenge:
                 try:
                     final_title = await tab.evaluate("document.title")
                 except Exception:
                     final_title = ''
                 final_type = await _classify_challenge(tab, final_title)
                 _raise_unsolved(final_type, has_solver)
+
+        # Post-solve wait
+        if SOLVE_WAIT > 0:
+            logging.debug("Post-solve wait: %d seconds", SOLVE_WAIT)
+            await asyncio.sleep(SOLVE_WAIT)
 
         logging.info("Challenge solved! (type=%s)", challenge_type)
         res.message = "Challenge solved!"
@@ -3924,6 +4089,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         if not passive_solved:
             logging.info("Challenge not detected!")
             res.message = "Challenge not detected!"
+        await _remove_turnstile_event_hook(tab, turnstile_event_script_id)
 
     if not req.returnOnlyCookies and req.waitInSeconds and req.waitInSeconds > 0:
         lifecycle.mark('requested_wait')

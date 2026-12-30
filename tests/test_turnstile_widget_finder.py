@@ -56,8 +56,11 @@ class FakeTab:
         elif method == 'DOM.getBoxModel':
             self.sent.append('GetBoxModelParams')
             result = {'model': BOX}
-        else:
+        elif method.startswith('Input.'):
             self.sent.append('Input')
+            result = {}
+        else:
+            self.sent.append(method)
             result = {}
         try:
             cmd.send(result)
