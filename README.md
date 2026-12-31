@@ -146,7 +146,7 @@ The defaults work for most setups. To change one, add it as an environment varia
 - Cloudflare anti-bot login gate: `scrapingcourse.com/login/cf-antibot` (**6.06 s avg**, 5.79–6.35 s, `cf_clearance`)
 - Cloudflare anti-bot challenge: `scrapingcourse.com/antibot-challenge` (**6.20 s avg**, 5.80–6.74 s, `cf_clearance`)
 - Cloudflare CAPTCHA demo: `nopecha.com/demo/cloudflare` (**6.71 s avg**, 5.99–7.80 s, `cf_clearance`)
-- Embedded interactive Cloudflare Turnstile widget (`tabs_till_verify: 1`): `2captcha.com/demo/cloudflare-turnstile` (**10.48 s avg**, 8.57–13.14 s, `turnstile_token`)
+- Embedded interactive Cloudflare Turnstile widgets (`tabs_till_verify: 1`): `demo.turnstile.workers.dev` (**2.38 s**, `turnstile_token`), `2captcha.com/demo/cloudflare-turnstile` (**10.48 s avg**, 8.57–13.14 s, `turnstile_token`), and official Cloudflare dummy sitekeys (**0.65–2.03 s** on pass keys; clean `[turnstile_unsolved]` on always-fail)
 - `nowsecure.nl`: **5/5 PASS** (19.85 s avg, 19.74–20.04 s, HTTP 200, no interstitial)
 - Browser fingerprint diagnostic: `bot.sannysoft.com` (**24 / 25** every run, 2.75 s avg, real WebGL via SwiftShader)
 

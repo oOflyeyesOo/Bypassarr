@@ -148,6 +148,19 @@ Fresh container per request (`bypassarr:latest`, HEAD `c9999d0`), cycling throug
 
 *(Note: no official public DDoS-Guard educational demo page was found, so DDoS-Guard remains code-supported only and was not tested against unrelated third-party sites.)*
 
+## Official Turnstile & embedded widget suite (2026-12-31, 6/6 expected)
+
+Running Cloudflare's official demo and dummy sitekeys caught a post-solve bug where embedded Turnstile pages re-navigated (wiping the solved token) because `.cf-turnstile` remains in the DOM after solving. Skipping post-solve re-navigation when `challenge_type == 'turnstile'` and a `turnstile_token` was already acquired fixed all 3 failing keys immediately:
+
+| Target | Result | Time | Notes |
+| --- | --- | ---: | --- |
+| `demo.turnstile.workers.dev` (`tabs_till_verify: 1`) | **PASS** | **2.38 s** | 21-char `turnstile_token` |
+| `2captcha.com/demo/cloudflare-turnstile` (`tabs_till_verify: 1`) | **PASS** | **11.56 s** | 21-char `turnstile_token` |
+| Official `1x00000000000000000000AA` (visible always-pass) | **PASS** | **2.03 s** | 21-char `turnstile_token` |
+| Official `1x00000000000000000000BB` (invisible always-pass) | **PASS** | **2.03 s** | 21-char `turnstile_token` |
+| Official `3x00000000000000000000FF` (visible interactive) | **PASS** | **0.65 s** | 21-char `turnstile_token` |
+| Official `2x00000000000000000000AB` (visible always-fail) | Expected error | 17.26 s | Clean `[turnstile_unsolved]` tag |
+
 ## Test setup and data
 
 The [published image measurements](../bench/results/3.9.3-published.txt) used `ghcr.io/ooflyeyesoo/bypassarr:3.9.3` on Linux amd64 with Chrome 159.0.8154.112 and nodriver 0.50.99. Docker limited the container to two CPUs, 3 GiB of memory and 1 GiB of shared memory. The local tests used loopback pages with external networking disabled and excluded one warm-up request.

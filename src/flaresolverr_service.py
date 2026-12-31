@@ -4331,7 +4331,7 @@ async def _evil_logic_impl(req: V1RequestBase, browser, tab, method: str) -> Cha
         # page. Re-navigate only if it is still on a challenge document after
         # a brief settle window; skipping the redundant load saves ~1.5s.
         logging.debug("Waiting for redirect")
-        if method != 'POST':
+        if method != 'POST' and not (challenge_type == CHALLENGE_TYPE_TURNSTILE and turnstile_token):
             still_challenge = await _page_is_challenge(tab)
             if still_challenge:
                 settle_deadline = time.monotonic() + min(0.35, max(0.0, deadline - time.time()))
