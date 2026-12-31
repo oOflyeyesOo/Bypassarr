@@ -1,5 +1,7 @@
 # Firefox window creation and release
 
+See the [window reuse follow-up](WINDOW-REUSE.md) for the fresh-context experiment and extended benchmark.
+
 The [552 ms trace](ROTATION-TIMINGS.md) measured the time spent opening the next page. It overlapped the request's 611 ms wait for a rotating slot. That historical trace cannot reveal the internal Firefox call stack.
 
 ## Where the time goes
@@ -23,3 +25,18 @@ The [early cleanup trial](../bench/results/pageoverlap.jsonl) started closing th
 The [raw traces](../bench/results/window-final.jsonl) contain two fresh 40-request batches per configuration. The second pass reversed the order. Each container used CPUs 0 and 1, a two-CPU quota, 3 GiB memory, 1 GiB shared memory and no external network. CPU affinity does not reserve exclusive cores. Each render checked the JavaScript result, status and final URL.
 
 Run `python bench/summarize_burst.py bench/results/window-final.jsonl` to reproduce the pooled statistics. The field `requests_ge_1s` counts client times of at least 1,000 ms, including the boundary. P95 is the 76th fastest request of 80. Memory peak includes startup and after-burst memory is the median of two readings one second after rendering ended.
+
+| Build | Median ms | P95 ms | Worst ms | ≥1 s | Peak MiB | After burst MiB | CPU ms/page |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Chrome `674282aa313e` | 475 | 608 | 784 | 0 | 391 | 369 | 939.5 |
+| Previous shared driver `b34f5ef3a40d` | 592 | 994 | 1,404 | 3 | 1,055 | 964.5 | 1,165.9 |
+| Updated shared driver `edfc9a4aae18` | 479 | 876 | 1,039 | 3 | 1,056 | 917.5 | 1,002.8 |
+| Updated two drivers `edfc9a4aae18` | 467 | 701 | 854 | 0 | 1,120 | 997 | 931.3 |
+
+Both shared-driver batches improved at the median (592 to 532.5 ms and 591.5 to 453 ms). P95 rose by 16 ms in the first pass and fell by 324 ms in the second. The updated shared driver saved 64 MiB at peak and 79.5 MiB after the burst against the updated two-driver configuration.
+
+Median standby checks fell from 81 to 33 ms and median slot wait from 384.5 to 335.5 ms. Background page creation rose from 427 to 463.5 ms. The gain came from changing when work competed with requests. Firefox still opens a complete window per page.
+
+The three remaining slow requests all occurred in the first updated shared-driver batch. Requests 12, 39 and 40 took 1,006, 1,039 and 1,022 ms. All slots were occupied for 771, 803 and 672 ms respectively. Changing the preferred-slot timeout cannot shorten these waits. The second batch peaked at 845 ms. These measurements do not establish a sub-second bound.
+
+Rotating pools now default to a 750 ms preparation delay. Other pools retain 150 ms. An explicit `WARM_PREPARE_DELAY_SECONDS` overrides both defaults. The two-driver configuration remains available for deployments that favor tail latency over memory savings.

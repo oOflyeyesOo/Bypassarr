@@ -1,5 +1,19 @@
 # Benchmark Results
 
+The [10,000-page runs](../../docs/10K-SOAK.md) cover the current Chrome service and the shared Firefox parent.
+
+The [sequential soak](../../docs/SERIAL-SOAK.md) compares Firefox window lifetimes and early Chrome replacement on the same CPU pair.
+
+The [3,000-page report](../../docs/EXTENDED-MEMORY.md) tracks browser lifetime and memory by process.
+
+The [shared Firefox report](../../docs/SHARED-FIREFOX.md) compares [one parent, two parents and Chrome](shared-firefox-soak.jsonl) and includes 720-page runs for each browser.
+
+The [memory soak report](../../docs/MEMORY-SOAK.md) covers five 360-request runs with startup, active and post-burst memory measurements.
+
+The [window reuse report](../../docs/WINDOW-REUSE.md) covers [360 final renders](reuse-stagger.jsonl) and a [400-render comparison](reuse-final.jsonl) of five configurations.
+
+See the [Firefox window profile](../../docs/FIREFOX-WINDOWS.md) for the [320-render comparison](window-final.jsonl) and one-second request counts.
+
 See [rotation timing diagnostics](../../docs/ROTATION-TIMINGS.md) for the [extended comparison](rotation-final.jsonl) of Chrome and the fork with shared and independent drivers.
 
 The [latency follow-up](../../docs/LATENCY-FOLLOWUP.md) compares Chrome socket cleanup and shared-driver rotation across [320 local renders](latency-final.jsonl).

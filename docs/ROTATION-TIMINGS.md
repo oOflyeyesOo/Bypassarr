@@ -1,5 +1,7 @@
 # Rotation timing investigation
 
+The [Firefox window investigation](FIREFOX-WINDOWS.md) follows the 552 ms page creation trace into the browser and compares cleanup timing.
+
 The [previous 902 ms request](LATENCY-FOLLOWUP.md) had one combined browser acquisition timer. That trace cannot be split retroactively. The instrumented control showed the same pattern at request 12 of its first batch. Of 797 ms elapsed, 580 ms went to waiting for the preferred browser. The incoming tab took 63 ms to create its context and 610 ms to open its page. Much of that work ran during the wait.
 
 ## Reading the trace
