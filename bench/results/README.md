@@ -77,6 +77,7 @@ Pass counts below include **all services in each file**. Each row of a JSONL fil
 | `2026-12-19-cherrypick-challenges.jsonl` | 15 | 13/15 | Successive local builds; 7/7 on `/cloudflare-challenge`, 6/8 on `/login/cf-antibot`. |
 | `2026-12-19-suite-challenges.jsonl` | 8 | 8/8 | Fresh cross-solver suite (`Bypassarr`, `Reclassified`, `Byparr`, `FlareSolverr`), 1 fresh container per solver/demo. |
 | `2026-12-21-suite-repeat3.jsonl` | 24 | 24/24 | 3-round apples-to-apples cross-solver suite (`Bypassarr` avg 9.5 s, `Byparr` 9.7 s, `Reclassified` 11.8 s, `FlareSolverr` 12.2 s). |
+| `2026-12-30-public-5rounds.jsonl` | 35 | 35/35 | 5-round round-robin suite across 7 public test sites (`bypassarr:latest`, HEAD `c9999d0`). |
 
 ### `stacks/` (`bench/stack_bench.py --json`)
 

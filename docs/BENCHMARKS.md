@@ -132,6 +132,22 @@ Fresh comparison on December 27, 2026 with image `bypassarr-audit:managed-turnst
 
 cf-antibot had one intermittent full-timeout failure (57.8 s) on a fresh container; direct invocation of the solve loop succeeds consistently, indicating Cloudflare-side flakiness rather than a code regression.
 
+## 5-round round-robin public test suite (2026-12-30, 35/35 PASS)
+
+Fresh container per request (`bypassarr:latest`, HEAD `c9999d0`), cycling through all 7 public testing sites once per round across 5 rounds to avoid hitting any single domain back-to-back. Recorded in [bench/results/challenges/2026-12-30-public-5rounds.jsonl](../bench/results/challenges/2026-12-30-public-5rounds.jsonl).
+
+| Site | Pass | Avg | Low | High | Verified |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `scrapingcourse.com/cloudflare-challenge` | **5/5** | **6.08 s** | 5.60 s | 6.55 s | `cf_clearance` (5/5) |
+| `scrapingcourse.com/login/cf-antibot` | **5/5** | **6.06 s** | 5.79 s | 6.35 s | `cf_clearance` (5/5) |
+| `scrapingcourse.com/antibot-challenge` | **5/5** | **6.20 s** | 5.80 s | 6.74 s | `cf_clearance` (5/5) |
+| `nopecha.com/demo/cloudflare` | **5/5** | **6.71 s** | 5.99 s | 7.80 s | `cf_clearance` (5/5) |
+| `2captcha.com/demo/cloudflare-turnstile` (`tabs_till_verify: 1`) | **5/5** | **10.48 s** | 8.57 s | 13.14 s | `turnstile_token` (5/5) |
+| `nowsecure.nl` | **5/5** | 19.85 s | 19.74 s | 20.04 s | HTTP 200, no interstitial (`Challenge not detected!`) |
+| `bot.sannysoft.com` (`waitInSeconds: 2`) | **5/5** | 2.75 s | 2.49 s | 3.25 s | `24/25` every run (real WebGL via SwiftShader) |
+
+*(Note: no official public DDoS-Guard educational demo page was found, so DDoS-Guard remains code-supported only and was not tested against unrelated third-party sites.)*
+
 ## Test setup and data
 
 The [published image measurements](../bench/results/3.9.3-published.txt) used `ghcr.io/ooflyeyesoo/bypassarr:3.9.3` on Linux amd64 with Chrome 159.0.8154.112 and nodriver 0.50.99. Docker limited the container to two CPUs, 3 GiB of memory and 1 GiB of shared memory. The local tests used loopback pages with external networking disabled and excluded one warm-up request.
