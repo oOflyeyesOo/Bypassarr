@@ -292,7 +292,7 @@ def record_outcome(res, url: str = None) -> None:
                     'message': FAILURE_REASON_LABELS[reason],
                 })
                 del _metrics['recent_failures'][_MAX_RECENT_FAILURES:]
-            elif '(cached)' in low:
+            elif '(cached)' in low or 'cached clearance' in low:
                 _metrics['cache_hits'] += 1
             elif 'solved' in low:
                 _metrics['solved'] += 1
@@ -462,6 +462,82 @@ def _cookies_for_host(cookies, host):
     return out
 
 
+def _cookie_path_matches(cookie_path, request_path):
+    """RFC 6265 path-match used when replaying a cached cookie."""
+    path = cookie_path if isinstance(cookie_path, str) and cookie_path.startswith('/') else '/'
+    req_path = request_path if isinstance(request_path, str) and request_path.startswith('/') else '/'
+    if req_path == path:
+        return True
+    if not req_path.startswith(path):
+        return False
+    return path.endswith('/') or (len(req_path) > len(path) and req_path[len(path)] == '/')
+
+
+def _cookie_expired(cookie, now=None):
+    """True if a cached cookie has a concrete expiry in the past."""
+    if not isinstance(cookie, dict):
+        return True
+    expires = cookie.get('expires')
+    if expires in (None, '', -1, 0, '-1'):
+        return False
+    try:
+        expires_at = float(expires)
+    except (TypeError, ValueError):
+        return True
+    if expires_at != expires_at:
+        return True
+    if expires_at <= 0:
+        return False
+    return expires_at <= (time.time() if now is None else now)
+
+
+def _cached_cookie_header(url, cookies, now=None, origin=None):
+    """Build a Cookie header for url from cached cf_clearance cookies only."""
+    if not isinstance(cookies, list):
+        return ''
+    try:
+        parts = urlparse(url)
+        scheme = (parts.scheme or '').lower()
+        host = (parts.hostname or '').lower()
+        parts.port
+    except Exception:
+        return ''
+    if scheme not in ('http', 'https') or not host:
+        return ''
+    if origin is not None:
+        url_origin, _ = _origin_and_host(url)
+        if not url_origin or url_origin != origin:
+            return ''
+    request_path = parts.path or '/'
+    if not request_path.startswith('/'):
+        request_path = '/'
+    now_ts = time.time() if now is None else now
+    pairs = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        name = cookie.get('name')
+        value = cookie.get('value')
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        if str(name).lower() != 'cf_clearance':
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7f or ch in ';=' for ch in name):
+            continue
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7f or ch == ';' for ch in value):
+            continue
+        if not _cookie_applies_to_host(cookie, host):
+            continue
+        if cookie.get('secure') and scheme != 'https':
+            continue
+        if not _cookie_path_matches(cookie.get('path'), request_path):
+            continue
+        if _cookie_expired(cookie, now_ts):
+            continue
+        pairs.append(f'{name}={value}')
+    return '; '.join(pairs)
+
+
 def _is_anonymous_request(req: V1RequestBase) -> bool:
     """True when the caller supplied no identity of its own.
 
@@ -530,14 +606,21 @@ def _get_cached_cookies(url):
             cookie_cache.pop(origin, None)
     return None
 
-def _pop_cached_cookies(url):
-    """Remove a cached entry for url's origin, if any. No-op when uncached."""
+def _pop_cached_cookies(url, expected_timestamp=None):
+    """Remove a cached entry for url's origin, if any. No-op when uncached.
+
+    When ``expected_timestamp`` is given, only remove the entry if it is still
+    the same one the caller observed; a concurrent solve may have replaced it.
+    """
     origin, _ = _origin_and_host(url)
     if origin is None:
         return
     removed = False
     with _cache_lock:
-        if origin in cookie_cache:
+        entry = cookie_cache.get(origin)
+        if entry is not None and (
+                expected_timestamp is None
+                or entry.get('timestamp') == expected_timestamp):
             cookie_cache.pop(origin, None)
             removed = True
     if removed:
@@ -1509,6 +1592,7 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
 # marker, an error status, a request carrying identity or asking for a
 # screenshot/session/wait - falls through to the real browser.
 HTTP_PROBE_FIRST = os.environ.get('HTTP_PROBE_FIRST', 'false').lower() == 'true'
+CLEARANCE_REPLAY = os.environ.get('CLEARANCE_REPLAY', 'false').lower() == 'true'
 HTTP_PROBE_TIMEOUT = int(os.environ.get('HTTP_PROBE_TIMEOUT', '10'))
 
 _PROBE_CHALLENGE_MARKERS = (
@@ -1517,8 +1601,22 @@ _PROBE_CHALLENGE_MARKERS = (
     'cf-challenge',
     '_cf_chl_opt',
     'checking your browser',
+    'checking if the site connection is secure',
     'attention required',
     'cf-error-details',
+    'cf-browser-verification',
+    'ddos-guard',
+    'enable javascript and cookies to continue',
+)
+
+# Phrases that can also appear on legitimate pages: only treat these as an
+# interstitial when they appear in the title or in Cloudflare-served HTML.
+_PROBE_GENERIC_CHALLENGE_MARKERS = (
+    'verify you are human',
+    'please wait',
+    'sorry, you have been blocked',
+    'you have been blocked',
+    'error 1020',
 )
 
 
@@ -1528,15 +1626,46 @@ def _probe_allowed(req: V1RequestBase) -> bool:
                 or req.waitInSeconds is not None or req.tabs_till_verify is not None)
 
 
+def _response_title_lower(body_lower: str) -> str:
+    match = re.search(r'<title[^>]*>(.*?)</title>', body_lower or '', re.S)
+    return match.group(1) if match else ''
+
+
 def _looks_like_challenge(status: int, body: str, headers: dict) -> bool:
     if 'challenge' in str(headers.get('cf-mitigated', '')).lower():
         return True
     lower = (body or '')[:200000].lower()
     if any(marker in lower for marker in _PROBE_CHALLENGE_MARKERS):
         return True
-    if 'cloudflare' in str(headers.get('server', '')).lower() and status in (403, 429, 503):
+    server_cf = 'cloudflare' in str(headers.get('server', '')).lower()
+    title = _response_title_lower(lower)
+    if any(marker in title for marker in _PROBE_GENERIC_CHALLENGE_MARKERS):
+        return True
+    if server_cf and any(marker in lower for marker in _PROBE_GENERIC_CHALLENGE_MARKERS):
+        return True
+    if server_cf and status in (403, 429, 503):
         return True
     return status >= 400
+
+
+def _clearance_rejected(status: int, body: str, headers: dict) -> bool:
+    """True only for a definite interstitial, not a generic error page.
+
+    Generic 4xx/5xx or empty responses must not evict a cached clearance;
+    otherwise a transient error would force a needless browser solve.
+    """
+    if 'challenge' in str(headers.get('cf-mitigated', '')).lower():
+        return True
+    lower = (body or '')[:200000].lower()
+    if any(marker in lower for marker in _PROBE_CHALLENGE_MARKERS):
+        return True
+    title = _response_title_lower(lower)
+    if any(marker in title for marker in _PROBE_GENERIC_CHALLENGE_MARKERS):
+        return True
+    if ('cloudflare' in str(headers.get('server', '')).lower()
+            and any(marker in lower for marker in _PROBE_GENERIC_CHALLENGE_MARKERS)):
+        return True
+    return False
 
 
 _PROBE_MAX_BODY_BYTES = int(os.environ.get('PROBE_MAX_BODY_BYTES', str(MAX_RESPONSE_CACHE_BODY_BYTES)))
@@ -1614,12 +1743,16 @@ def _resolve_pinned_ips(url: str):
     return (host, port, formatted)
 
 
-def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float):
+def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float, cookies=None,
+                           cookie_origin=None):
     """Fetch via curl_cffi (Chrome TLS/HTTP2 fingerprint) with SSRF redirect checks.
 
     Uses a per-worker keep-alive Session for TLS/connection reuse but clears
     cookies before every request, never persists Set-Cookie across calls, and
     pins validated DNS IPs via CURLOPT_RESOLVE to close the DNS-rebinding window.
+    When ``cookies`` is given, a scoped Cookie header is rebuilt for every
+    redirect hop so a clearance is never forwarded to an inapplicable host.
+    A credential-bearing fetch fails closed when DNS pinning is unavailable.
     """
     import curl_cffi
     from curl_cffi import requests as creq
@@ -1649,17 +1782,42 @@ def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float):
             except Exception:
                 pass
         pin_key = None
-        if can_pin:
-            pinned = _resolve_pinned_ips(current)
-            if pinned is not None:
-                pin_host, pin_port, pin_ips = pinned
-                pin_key = f'{pin_host}:{pin_port}'
-                session.curl_options[resolve_opt] = [f'{pin_key}:{",".join(pin_ips)}']
         resp = None
         try:
+            parsed_current = urlparse(current)
+            current_host = (parsed_current.hostname or '').rstrip('.').lower()
+            try:
+                current_is_ip = bool(current_host) and ipaddress.ip_address(current_host) is not None
+            except ValueError:
+                current_is_ip = False
+            needs_pin = (
+                cookies is not None
+                and not ALLOW_PRIVATE_URLS
+                and bool(current_host)
+                and not current_is_ip
+            )
+            if can_pin:
+                pinned = _resolve_pinned_ips(current)
+                if pinned is not None:
+                    pin_host, pin_port, pin_ips = pinned
+                    pin_key = f'{pin_host}:{pin_port}'
+                    session.curl_options[resolve_opt] = [f'{pin_key}:{",".join(pin_ips)}']
+                elif needs_pin:
+                    raise Exception('DNS pinning unavailable during cached clearance replay')
+            elif needs_pin:
+                raise Exception('DNS pinning unavailable during cached clearance replay')
+            request_headers = probe_headers
+            if cookies is not None:
+                request_headers = {
+                    k: v for k, v in probe_headers.items() if k.lower() != 'cookie'
+                }
+                cookie_header = _cached_cookie_header(
+                    current, cookies, origin=cookie_origin)
+                if cookie_header:
+                    request_headers['Cookie'] = cookie_header
             resp = session.get(
                 current,
-                headers=probe_headers,
+                headers=request_headers,
                 impersonate='chrome',
                 timeout=timeout,
                 allow_redirects=False,
@@ -1759,6 +1917,122 @@ def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
     return status, body, resp_headers, final_url, raw_set_cookies
 
 
+def _parse_probe_cookies(raw_set_cookies, default_host):
+    import http.cookies
+
+    cookies = []
+    for raw_cookie in raw_set_cookies:
+        if isinstance(raw_cookie, dict) and 'name' in raw_cookie and 'value' in raw_cookie:
+            cookies.append({
+                'name': raw_cookie.get('name'),
+                'value': raw_cookie.get('value'),
+                'domain': raw_cookie.get('domain') or default_host or '',
+                'path': raw_cookie.get('path') or '/',
+                'expires': raw_cookie.get('expires', -1),
+                'httpOnly': raw_cookie.get('httpOnly', False),
+                'secure': bool(raw_cookie.get('secure', False)),
+                'sameSite': raw_cookie.get('sameSite', 'None'),
+            })
+            continue
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            continue
+        for name, morsel in jar.items():
+            cookies.append({
+                'name': name,
+                'value': morsel.value,
+                'domain': morsel['domain'] or default_host or '',
+                'path': morsel['path'] or '/',
+                'expires': -1,
+                'httpOnly': False,
+                'secure': bool(morsel['secure']),
+                'sameSite': 'None',
+            })
+    return cookies
+
+
+_CLEARANCE_REPLAY_REJECTED = object()
+
+
+def _cached_clearance_replay(req: V1RequestBase):
+    """Replay an anonymous full GET with a cached cf_clearance cookie.
+
+    Only runs inside the opt-in no-browser probe path for identity-free
+    requests. The cached UA must be used because Cloudflare binds clearance to
+    it; cookies are scoped per redirect hop and only a definite interstitial
+    invalidates the entry (only when it is still the version we read). Generic
+    errors and transport failures preserve it. Once a replay was attempted and
+    failed, ``_CLEARANCE_REPLAY_REJECTED`` tells the caller to go straight to
+    the browser instead of issuing a second credential-less probe fetch.
+    """
+    if not _probe_allowed(req):
+        return None
+    try:
+        parsed = urlparse(req.url)
+    except Exception:
+        return None
+    if parsed.scheme not in ('http', 'https'):
+        return None
+    origin = _origin_and_host(req.url)[0] or ''
+    if not origin:
+        return None
+    cached = _get_cached_cookies(req.url)
+    if not cached:
+        return None
+    cached_cookies = cached.get('cookies') or []
+    cached_ua = cached.get('user_agent')
+    if not isinstance(cached_ua, str) or not cached_ua or '\r' in cached_ua or '\n' in cached_ua:
+        return None
+    if not _cached_cookie_header(req.url, cached_cookies, origin=origin):
+        return None
+    try:
+        import curl_cffi  # noqa: F401
+    except ImportError:
+        return None
+    replay_headers = {
+        'User-Agent': cached_ua,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+    }
+    timeout = min(HTTP_PROBE_TIMEOUT, int(req.maxTimeout or 60000) / 1000)
+    try:
+        status, body, resp_headers, final_url, raw_set_cookies = _probe_fetch_curl_cffi(
+            req.url, replay_headers, timeout, cookies=cached_cookies,
+            cookie_origin=origin)
+    except Exception as e:
+        logging.debug('Cached clearance replay fell through for %s: %s',
+                      origin, type(e).__name__)
+        return _CLEARANCE_REPLAY_REJECTED
+    if not body or _looks_like_challenge(status, body, resp_headers):
+        if _clearance_rejected(status, body, resp_headers):
+            _pop_cached_cookies(req.url, expected_timestamp=cached.get('timestamp'))
+            logging.debug('Cached clearance rejected for %s; falling back to browser', origin)
+        else:
+            logging.debug('Cached clearance replay got no usable page for %s; falling back to browser', origin)
+        return _CLEARANCE_REPLAY_REJECTED
+    final_host = ''
+    try:
+        final_host = (urlparse(final_url).hostname or '').lower()
+    except Exception:
+        final_host = ''
+    cookies = _parse_probe_cookies(raw_set_cookies, final_host or parsed.hostname or '')
+    logging.debug('Cached clearance replay answered for %s', origin)
+    result = ChallengeResolutionResultT({})
+    result.url = final_url
+    result.status = status
+    result.headers = [f'{k}: {v}' for k, v in resp_headers.items()]
+    result.response = body
+    result.cookies = cookies
+    result.userAgent = cached_ua
+    res = V1ResponseBase({})
+    res.status = STATUS_OK
+    res.message = 'Challenge not detected! (cached clearance)'
+    res.solution = result
+    return res
+
+
 def _probe_without_browser(req: V1RequestBase):
     """Return a full V1 response if a fast HTTP GET already has the page, else None.
 
@@ -1766,11 +2040,14 @@ def _probe_without_browser(req: V1RequestBase):
     to stdlib urllib. Revalidates every redirect target against SSRF rules.
     """
     try:
-        import http.cookies
-
         parsed = urlparse(req.url)
         if parsed.scheme not in ('http', 'https'):
             return None
+        replayed = _cached_clearance_replay(req)
+        if replayed is _CLEARANCE_REPLAY_REJECTED:
+            return None
+        if replayed is not None:
+            return replayed
         ua = _response_cache_ua(req)
         if not ua:
             ua = getattr(utils, 'USER_AGENT', None) or 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -1792,36 +2069,13 @@ def _probe_without_browser(req: V1RequestBase):
         if not body or _looks_like_challenge(status, body, resp_headers):
             return None
 
-        cookies = []
-        for raw_cookie in raw_set_cookies:
-            if isinstance(raw_cookie, dict) and 'name' in raw_cookie and 'value' in raw_cookie:
-                cookies.append({
-                    'name': raw_cookie.get('name'),
-                    'value': raw_cookie.get('value'),
-                    'domain': raw_cookie.get('domain') or parsed.hostname or '',
-                    'path': raw_cookie.get('path') or '/',
-                    'expires': raw_cookie.get('expires', -1),
-                    'httpOnly': raw_cookie.get('httpOnly', False),
-                    'secure': bool(raw_cookie.get('secure', False)),
-                    'sameSite': raw_cookie.get('sameSite', 'None'),
-                })
-                continue
-            jar = http.cookies.SimpleCookie()
-            try:
-                jar.load(raw_cookie)
-            except Exception:
-                continue
-            for name, morsel in jar.items():
-                cookies.append({
-                    'name': name,
-                    'value': morsel.value,
-                    'domain': morsel['domain'] or parsed.hostname or '',
-                    'path': morsel['path'] or '/',
-                    'expires': -1,
-                    'httpOnly': False,
-                    'secure': bool(morsel['secure']),
-                    'sameSite': 'None',
-                })
+        final_host = ''
+        try:
+            final_host = (urlparse(final_url).hostname or '').lower()
+        except Exception:
+            final_host = ''
+        cookies = _parse_probe_cookies(
+            raw_set_cookies, final_host or parsed.hostname or '')
 
         logging.debug('HTTP probe answered without a browser')
         result = ChallengeResolutionResultT({})
@@ -2083,6 +2337,15 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     res = _cached_cookie_response(req)
     if res is not None:
         return res
+
+    # Opt-in cached clearance replay (zero wasted round-trip on cold hits):
+    # if a fresh cf_clearance + bound UA already exist for this origin, try
+    # curl_cffi directly without enabling the generic cookie-less HTTP probe.
+    if CLEARANCE_REPLAY and not HTTP_PROBE_FIRST and _probe_allowed(req):
+        lifecycle.mark('http_probe')
+        replayed = _cached_clearance_replay(req)
+        if replayed is not None and replayed is not _CLEARANCE_REPLAY_REJECTED:
+            return replayed
 
     # Cheap no-browser probe (opt-in): if a plain HTTP GET already returns the
     # final page with no Cloudflare challenge, skip the browser entirely.

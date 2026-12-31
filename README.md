@@ -112,10 +112,12 @@ The defaults work for most setups. To change one, add it as an environment varia
 | `HEADLESS` / `DISABLE_MEDIA` | `true` / `false` | Set `DISABLE_MEDIA=true` to skip loading images, CSS, and fonts (`blockMedia` request alias also supported) |
 | `WARM_BROWSER` / `WARM_POOL_SIZE` | `true` / `1` | Keep warm Chrome standby process(es) ready with a fresh isolated context per request (bounded by `MAX_CONCURRENT_SOLVES`) |
 | `WARM_POOL_RECYCLE_USES` / `WARM_POOL_RECYCLE_SECONDS` / `WARM_POOL_IDLE_TIMEOUT` | `0` / `0` / `0` | Optional warm-pool recycling limits to curb long-lived browser memory growth (`0` disables) |
+| `WARM_POOL_PREWARM_USES` | `0` | Start a replacement this many uses before the recycle limit. For example, use `6` with `WARM_POOL_RECYCLE_USES=700`. Requires temporary memory for two browsers. A zero lead or a lead at least as large as the limit disables early replacement. |
 | `COOKIE_CACHE_TTL` | `1800` | Seconds to cache `cf_clearance` cookies per site (`0` disables) |
 | `COOKIE_CACHE_FILE` | *(none)* | Optional path (e.g. `/config/cookie_cache.json`) to persist anonymous origin-scoped cookie cache entries across restarts |
 | `TURNSTILE_CACHE_TTL` / `TURNSTILE_CACHE_MAX_ENTRIES` | `240` / `256` | Seconds and entry cap for cached anonymous Turnstile tokens (`0` TTL disables) |
 | `HTTP_PROBE_FIRST` | `false` | Try a plain HTTP request (`curl_cffi` with Chrome TLS fingerprint) first and skip Chrome when there's no Cloudflare challenge |
+| `CLEARANCE_REPLAY` | `false` | Replay cached `cf_clearance` cookies via `curl_cffi` on repeat anonymous GETs (zero overhead on cold hits; not for JS-rendered SPAs) |
 | `RESPONSE_CACHE_TTL` / `MAX_RESPONSE_CACHE_ENTRIES` / `MAX_RESPONSE_CACHE_BODY_BYTES` | `300` / `256` / `3145728` | Bounds for the anonymous-GET HTTP response cache used with `HTTP_PROBE_FIRST` |
 | `BYPASSARR_API_TOKEN` | *(none)* | Optional bearer / `X-API-Key` token required on `/v1` and `/stats` (keeps `/health` and `/ready` open; leave unset for drop-in Prowlarr compatibility) |
 | `WAITRESS_THREADS` | auto (`max(16, MAX_CONCURRENT_SOLVES * 4)`) | HTTP server worker threads so blocked solves don't starve `/health`, `/ready`, `/stats`, or cache hits |
