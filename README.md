@@ -134,6 +134,25 @@ The defaults work for most setups. To change one, add it as an environment varia
 
 *(Extra advanced variables — `HOST`, `PORT`, `LOG_FILE`, `LOG_HTML`, `SOLVE_WAIT`, `HTTP_PROBE_TIMEOUT`, and `PROBE_MAX_BODY_BYTES` — are listed in [.env.example](.env.example).)*
 
+### Clearance replay vs. HTTP probe
+
+- **`CLEARANCE_REPLAY` (on by default):** Only runs when Bypassarr already holds a fresh `cf_clearance` cookie and matching `User-Agent` for that origin. Cold hits pay **zero extra latency**. On repeat anonymous GETs it skips Chrome (~50–150 ms) and falls straight back to Chrome on any challenge interstitial or empty JavaScript/SPA shell (non-HTML XML/JSON/RSS feeds always pass through).
+- **`HTTP_PROBE_FIRST` (off by default):** Sends a cookie-less `curl_cffi` GET even on the **first** hit to skip Chrome on non-Cloudflare sites. It stays off by default because Prowlarr/AIOStreams only call Bypassarr *after* hitting Cloudflare, where a cookie-less probe would just add ~100–400 ms before Chrome starts.
+
+### Challenges tested & supported
+
+**Live-verified (with valid `cf_clearance` or Turnstile token):**
+- Cloudflare JS / managed interstitial (`"Just a moment..."`): `scrapingcourse.com/cloudflare-challenge`, `nowsecure.nl`
+- Cloudflare anti-bot login gate: `scrapingcourse.com/login/cf-antibot`
+- Cloudflare anti-bot challenge: `scrapingcourse.com/antibot-challenge`
+- Cloudflare CAPTCHA demo: `nopecha.com/demo/cloudflare`
+- Embedded interactive Cloudflare Turnstile widget (`tabs_till_verify: 1`): `2captcha.com/demo/cloudflare-turnstile`
+- Browser fingerprint diagnostic: `bot.sannysoft.com` (**24 / 25**, real WebGL via SwiftShader)
+
+**Supported in code (not live-verified in our recorded runs):**
+- DDoS-Guard interstitial detection (`CHALLENGE_TYPE_DDOS_GUARD`)
+- External captcha-solver fallback (`capsolver` / `twocaptcha`) for higher-tier challenges
+
 ### Optional "fast mode" preset
 
 Defaults prioritize strict browser fidelity and low idle RAM. When you want maximum speed for read-heavy `*arr` stacks (trading browser fidelity on edge cases for sub-100 ms probe/cache hits):
