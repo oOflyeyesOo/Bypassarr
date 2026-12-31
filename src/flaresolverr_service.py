@@ -1592,7 +1592,7 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
 # marker, an error status, a request carrying identity or asking for a
 # screenshot/session/wait - falls through to the real browser.
 HTTP_PROBE_FIRST = os.environ.get('HTTP_PROBE_FIRST', 'false').lower() == 'true'
-CLEARANCE_REPLAY = os.environ.get('CLEARANCE_REPLAY', 'false').lower() == 'true'
+CLEARANCE_REPLAY = os.environ.get('CLEARANCE_REPLAY', 'true').lower() == 'true'
 HTTP_PROBE_TIMEOUT = int(os.environ.get('HTTP_PROBE_TIMEOUT', '10'))
 
 _PROBE_CHALLENGE_MARKERS = (
@@ -1624,6 +1624,40 @@ def _probe_allowed(req: V1RequestBase) -> bool:
     return not (req.session or req.proxy or req.cookies or req.headers
                 or req.userAgent or req.returnOnlyCookies or req.returnScreenshot
                 or req.waitInSeconds is not None or req.tabs_till_verify is not None)
+
+
+_SPA_ROOT_RE = re.compile(
+    r'(<div[^>]+id=["\'](?:root|app|__next|__nuxt)["\']|<app-root\b|data-reactroot\b)',
+    re.I,
+)
+_BODY_RE = re.compile(r'<body[^>]*>(.*?)</body>', re.I | re.S)
+_NON_VISIBLE_RE = re.compile(r'<(script|style|noscript)[^>]*>.*?</\1>', re.I | re.S)
+_TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _looks_like_spa_shell(body: str, headers: dict) -> bool:
+    """True when an HTML response looks like an unrendered JS/SPA shell.
+
+    Skips non-HTML payloads (JSON/XML/Torznab/RSS feeds) so API responses are
+    always returned fast. Returning True tells clearance replay to let Chrome
+    render the page without evicting the valid cf_clearance cookie.
+    """
+    ctype = str((headers or {}).get('content-type', '')).lower()
+    if ctype and 'html' not in ctype:
+        return False
+    sample = (body or '')[:200000]
+    lower = sample.lower()
+    if '<script' not in lower:
+        return False
+    if 'you need to enable javascript to run this app' in lower:
+        return True
+    if not _SPA_ROOT_RE.search(sample):
+        return False
+    body_match = _BODY_RE.search(sample)
+    inner = body_match.group(1) if body_match else sample
+    visible = _TAG_RE.sub(' ', _NON_VISIBLE_RE.sub(' ', inner))
+    visible = ' '.join(visible.split())
+    return len(visible) < 150
 
 
 def _response_title_lower(body_lower: str) -> str:
@@ -2011,6 +2045,11 @@ def _cached_clearance_replay(req: V1RequestBase):
             logging.debug('Cached clearance rejected for %s; falling back to browser', origin)
         else:
             logging.debug('Cached clearance replay got no usable page for %s; falling back to browser', origin)
+        return _CLEARANCE_REPLAY_REJECTED
+    if _looks_like_spa_shell(body, resp_headers):
+        # Clearance worked, but this HTML needs JS execution; keep the cookie
+        # cached and hand off to Chrome to render the real DOM.
+        logging.debug('Cached clearance replay detected SPA shell for %s; falling back to browser', origin)
         return _CLEARANCE_REPLAY_REJECTED
     final_host = ''
     try:

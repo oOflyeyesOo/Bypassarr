@@ -528,5 +528,57 @@ class StandaloneClearanceReplayToggleTests(unittest.TestCase):
         self.assertEqual(res.solution.response, '<html>BROWSER</html>')
 
 
+class SpaShellDetectionTests(unittest.TestCase):
+    def test_detects_empty_react_root_shell(self):
+        html = '<html><body><div id="root"></div><script src="/bundle.js"></script></body></html>'
+        self.assertTrue(svc._looks_like_spa_shell(html, {'content-type': 'text/html; charset=utf-8'}))
+
+    def test_detects_enable_javascript_phrase(self):
+        html = '<html><body><noscript>You need to enable JavaScript to run this app.</noscript><script src="/app.js"></script></body></html>'
+        self.assertTrue(svc._looks_like_spa_shell(html, {'content-type': 'text/html'}))
+
+    def test_ignores_server_rendered_html_with_root_div(self):
+        body_text = 'Search results for movies and series. ' * 10
+        html = f'<html><body><div id="app">{body_text}</div><script src="/app.js"></script></body></html>'
+        self.assertFalse(svc._looks_like_spa_shell(html, {'content-type': 'text/html'}))
+
+    def test_ignores_xml_and_json_responses(self):
+        payload = '<rss><div id="root"></div><script></script></rss>'
+        self.assertFalse(svc._looks_like_spa_shell(payload, {'content-type': 'application/xml'}))
+        self.assertFalse(svc._looks_like_spa_shell('{"ok":true}', {'content-type': 'application/json'}))
+
+    def test_spa_replay_falls_back_to_browser_without_evicting_clearance(self):
+        orig = svc.cookie_cache.copy()
+        svc.cookie_cache.clear()
+        svc._cache_cookies(URL, CACHED_COOKIES, 'CachedUA/1.0')
+        try:
+            spa_html = '<html><body><div id="__next"></div><script src="/_next/static/app.js"></script></body></html>'
+            browser_result = ChallengeResolutionT({
+                'status': 'ok',
+                'message': 'Challenge not detected!',
+                'result': {
+                    'url': URL,
+                    'status': 200,
+                    'cookies': CACHED_COOKIES,
+                    'userAgent': 'CachedUA/1.0',
+                    'response': '<html><body>Rendered content</body></html>',
+                },
+            })
+            with mock.patch.object(svc, 'HTTP_PROBE_FIRST', False), \
+                    mock.patch.object(svc, 'CLEARANCE_REPLAY', True), \
+                    mock.patch.object(
+                        svc, '_probe_fetch_curl_cffi',
+                        return_value=(200, spa_html, {'content-type': 'text/html'}, URL, [])), \
+                    mock.patch.dict(sys.modules, {'curl_cffi': types.SimpleNamespace()}), \
+                    mock.patch.object(svc, '_resolve_challenge', return_value=browser_result) as mock_solve:
+                res = svc._cmd_request_get(V1RequestBase({'cmd': 'request.get', 'url': URL, 'maxTimeout': 5000}))
+            mock_solve.assert_called_once()
+            self.assertEqual(res.solution.response, '<html><body>Rendered content</body></html>')
+            self.assertIsNotNone(svc._get_cached_cookies(URL))
+        finally:
+            svc.cookie_cache.clear()
+            svc.cookie_cache.update(orig)
+
+
 if __name__ == '__main__':
     unittest.main()

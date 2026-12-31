@@ -117,7 +117,7 @@ The defaults work for most setups. To change one, add it as an environment varia
 | `COOKIE_CACHE_FILE` | *(none)* | Optional path (e.g. `/config/cookie_cache.json`) to persist anonymous origin-scoped cookie cache entries across restarts |
 | `TURNSTILE_CACHE_TTL` / `TURNSTILE_CACHE_MAX_ENTRIES` | `240` / `256` | Seconds and entry cap for cached anonymous Turnstile tokens (`0` TTL disables) |
 | `HTTP_PROBE_FIRST` | `false` | Try a plain HTTP request (`curl_cffi` with Chrome TLS fingerprint) first and skip Chrome when there's no Cloudflare challenge |
-| `CLEARANCE_REPLAY` | `false` | Replay cached `cf_clearance` cookies via `curl_cffi` on repeat anonymous GETs (zero overhead on cold hits; not for JS-rendered SPAs) |
+| `CLEARANCE_REPLAY` | `true` | Replay cached `cf_clearance` cookies via `curl_cffi` on repeat anonymous GETs (zero overhead on cold hits; auto-falls back to Chrome on challenges or empty SPA shells) |
 | `RESPONSE_CACHE_TTL` / `MAX_RESPONSE_CACHE_ENTRIES` / `MAX_RESPONSE_CACHE_BODY_BYTES` | `300` / `256` / `3145728` | Bounds for the anonymous-GET HTTP response cache used with `HTTP_PROBE_FIRST` |
 | `BYPASSARR_API_TOKEN` | *(none)* | Optional bearer / `X-API-Key` token required on `/v1` and `/stats` (keeps `/health` and `/ready` open; leave unset for drop-in Prowlarr compatibility) |
 | `WAITRESS_THREADS` | auto (`max(16, MAX_CONCURRENT_SOLVES * 4)`) | HTTP server worker threads so blocked solves don't starve `/health`, `/ready`, `/stats`, or cache hits |
