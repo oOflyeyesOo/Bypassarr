@@ -1,6 +1,6 @@
 """Tests for the opt-in cached-clearance HTTP replay fast path.
 
-The replay is only reachable through the HTTP_PROBE_FIRST anonymous-GET probe.
+The replay flag applies both standalone and during the optional HTTP probe.
 It sends a cached ``cf_clearance`` with its bound User-Agent over plain HTTP,
 revalidates redirect targets, falls back to the browser on any challenge or
 ambiguous response, and never sends a clearance across cookie boundaries.
@@ -148,6 +148,7 @@ class CookieHeaderTests(unittest.TestCase):
 
 class ClearanceReplayTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(svc, 'CLEARANCE_REPLAY', True))
         self._saved_probe_first = svc.HTTP_PROBE_FIRST
         self._saved_cookie_cache = dict(svc.cookie_cache)
         self._saved_response_cache = dict(svc.response_cache)
@@ -403,9 +404,24 @@ class ClearanceReplayTests(unittest.TestCase):
         self.assertEqual(calls[0][1]['headers'].get('Cookie'), 'cf_clearance=CACHED_VALUE')
         self.assertEqual(sessions[0].curl_options, {})
 
-    def test_full_get_with_probe_disabled_never_uses_or_pops_cache(self):
+    def test_probe_respects_replay_opt_out(self):
+        self.seed()
+        svc.CLEARANCE_REPLAY = False
+        with mock.patch.dict(sys.modules, {'curl_cffi': types.SimpleNamespace()}), \
+                mock.patch.object(svc, '_cached_clearance_replay', return_value=None) as replay, \
+                mock.patch.object(svc, '_probe_fetch_curl_cffi',
+                                  return_value=(200, 'ok', {}, URL, [])) as fetch:
+            svc._cmd_request_get(self.req())
+        replay.assert_not_called()
+        fetch.assert_called_once()
+        self.assertNotIn('cookies', fetch.call_args.kwargs)
+        self.assertNotIn('Cookie', fetch.call_args.args[1])
+
+    def test_full_get_with_both_flags_disabled_never_uses_or_pops_cache(self):
         self.seed()
         svc.HTTP_PROBE_FIRST = False
+        svc.CLEARANCE_REPLAY = False
+        self.enterContext(mock.patch.dict(sys.modules, {'curl_cffi': types.SimpleNamespace()}))
         browser_result = ChallengeResolutionT({
             'status': 'ok',
             'message': 'Challenge not detected!',
@@ -442,6 +458,16 @@ class ClearanceReplayTests(unittest.TestCase):
         self.assertIn('cached clearance', res.message)
         svc.record_outcome(res, URL)
         self.assertEqual(svc._metrics['cache_hits'], before + 1)
+
+    def test_credentialed_body_is_not_shared_as_anonymous_html(self):
+        self.seed()
+        with mock.patch.dict(sys.modules, {'curl_cffi': types.SimpleNamespace()}), \
+                mock.patch.object(svc, '_probe_fetch_curl_cffi',
+                                  return_value=(200, '<html>private</html>', {}, URL, [])), \
+                mock.patch.object(svc, '_cache_response') as cache:
+            result = svc._cmd_request_get(self.req())
+        self.assertEqual(result.solution.response, '<html>private</html>')
+        cache.assert_not_called()
 
     def test_stale_replay_falls_back_to_browser_and_repopulates(self):
         self.seed()

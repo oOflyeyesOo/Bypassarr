@@ -6,6 +6,20 @@ For the unreleased Chrome changes, see the [December 26 browser context comparis
 
 [Run Bypassarr](../README.md#quick-start) · [Local comparison](#local-javascript-rendering) · [Public demos](#public-demo-comparison) · [Reproduce the tests](RELEASE.md#reproduce-local-validation)
 
+## Local release candidate · 2026-12-31
+
+Image `7706c480b66c` passed [five consecutive Docker smoke rounds](../bench/results/release-local-7706c480b66c.jsonl). Each round used fresh containers with external networking disabled, two CPUs pinned to 0 and 1 and 1 GiB shared memory. The rendering container had a 1 GiB memory limit. These local results do not update the historical public-site score.
+
+| JavaScript fixture | Verified | Median | Range |
+|---|---:|---:|---:|
+| Immediate render | 5/5 | 120 ms | 113–223 ms |
+| Delayed render | 5/5 | 1,392 ms | 1,307–1,457 ms |
+| Redirect | 5/5 | 1,111 ms | 1,103–1,141 ms |
+
+Times include the API round trip. The delayed and redirect requests each specified a one-second wait. Each result required the rendered marker, expected final URL and HTTP 200. Five samples per page support a median and range, not tail-latency claims.
+
+The suite also checked API compatibility, cookie and storage isolation, idle cleanup, shutdown and restart, request guards and Chrome context disposal. In five separate rounds, both urllib and curl_cffi passed loopback tests for exact-limit responses, oversized bodies, redirect deadlines and reuse after timeout. Those checks are now part of `tests/smoke.py`.
+
 ## What session reuse saves
 
 On the published Docker image, reusing Chrome saved **823 ms per request** at the median on local pages. That is about **95% less waiting** than launching a browser each time. The biggest benefit comes on repeat visits.
@@ -132,7 +146,25 @@ Fresh comparison on December 27, 2026 with image `bypassarr-audit:managed-turnst
 
 cf-antibot had one intermittent full-timeout failure (57.8 s) on a fresh container; direct invocation of the solve loop succeeds consistently, indicating Cloudflare-side flakiness rather than a code regression.
 
-## 5-round round-robin public test suite (2026-12-30, 35/35 PASS)
+## Direct HTTP checks
+
+On 2026-12-31 from 06:38 to 06:41 UTC, five rounds against the seven saved URLs returned **10 HTTP 200, 20 HTTP 403 and 5 HTTP 522** responses. Each URL returned the same status in all five rounds. All 35 transfers completed without client errors or redirects. [Raw HTTP results](../bench/results/public-http-2026-12-31.jsonl)
+
+| URL | HTTP status in all five rounds | Median time to response |
+|---|---:|---:|
+| `www.scrapingcourse.com/cloudflare-challenge` | 403 | 87 ms |
+| `nowsecure.nl/` | 522 | 19,490 ms |
+| `nopecha.com/demo/cloudflare` | 403 | 73 ms |
+| `www.scrapingcourse.com/login/cf-antibot` | 403 | 78 ms |
+| `2captcha.com/demo/cloudflare-turnstile` | 200 | 487 ms |
+| `www.scrapingcourse.com/antibot-challenge` | 403 | 76 ms |
+| `bot.sannysoft.com/` | 200 | 227 ms |
+
+Each request used a fresh curl 8.23.0 process on Windows, an ordinary HTTPS GET, a 10-second connection timeout and a 35-second total limit. Requests ran sequentially with a two-second pause, no retries, no cookies and no redirect following. Times measure the full transfer, including error responses. Bodies were discarded. HTTP 200 alone cannot verify page content, JavaScript behavior or Bypassarr compatibility. The browser results below come from a separate historical run.
+
+## Five-round public test suite (2026-12-30, 30/35 passed)
+
+The original scorer accepted a page marker even when the target returned HTTP 522. The corrected score requires HTTP 200 and a positive result. The five corrected rows preserve the original verdict in `originalPass`. Their timings measure time to error. No requests were repeated for this correction.
 
 Fresh container per request (`bypassarr:latest`, HEAD `c9999d0`), cycling through all 7 public testing sites once per round across 5 rounds to avoid hitting any single domain back-to-back. Recorded in [bench/results/challenges/2026-12-30-public-5rounds.jsonl](../bench/results/challenges/2026-12-30-public-5rounds.jsonl).
 
@@ -143,7 +175,7 @@ Fresh container per request (`bypassarr:latest`, HEAD `c9999d0`), cycling throug
 | `scrapingcourse.com/antibot-challenge` | **5/5** | **6.20 s** | 5.80 s | 6.74 s | `cf_clearance` (5/5) |
 | `nopecha.com/demo/cloudflare` | **5/5** | **6.71 s** | 5.99 s | 7.80 s | `cf_clearance` (5/5) |
 | `2captcha.com/demo/cloudflare-turnstile` (`tabs_till_verify: 1`) | **5/5** | **10.48 s** | 8.57 s | 13.14 s | `turnstile_token` (5/5) |
-| `nowsecure.nl` | **5/5** | 19.85 s | 19.74 s | 20.04 s | HTTP 200, no interstitial (`Challenge not detected!`) |
+| `nowsecure.nl` | **0/5** | 19.85 s | 19.74 s | 20.04 s | HTTP 522 on all five requests |
 | `bot.sannysoft.com` (`waitInSeconds: 2`) | **5/5** | 2.75 s | 2.49 s | 3.25 s | `24/25` every run (real WebGL via SwiftShader) |
 
 *(Note: no official public DDoS-Guard educational demo page was found, so DDoS-Guard remains code-supported only and was not tested against unrelated third-party sites.)*

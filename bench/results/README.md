@@ -1,5 +1,11 @@
 # Benchmark Results
 
+[Rust and Python browser comparison](rust-comparison.md) covers four local images and the optimized Rust Chrome rerun, including latency, CPU and memory.
+
+[Direct HTTPS status checks](public-http-2026-12-31.jsonl) record five rounds across seven saved URLs, including UTC start time, HTTP status, redirect host, curl exit code and total milliseconds. See [method and results](../../docs/BENCHMARKS.md#direct-http-checks).
+
+[Five local Docker release rounds](release-local-7706c480b66c.jsonl) include full-suite elapsed time and three JavaScript fixture timings in milliseconds. See the [test conditions](../../docs/BENCHMARKS.md#local-release-candidate--2026-12-31).
+
 The [10,000-page runs](../../docs/10K-SOAK.md) cover the current Chrome service and the shared Firefox parent.
 
 The [sequential soak](../../docs/SERIAL-SOAK.md) compares Firefox window lifetimes and early Chrome replacement on the same CPU pair.
@@ -77,7 +83,7 @@ Pass counts below include **all services in each file**. Each row of a JSONL fil
 | `2026-12-19-cherrypick-challenges.jsonl` | 15 | 13/15 | Successive local builds; 7/7 on `/cloudflare-challenge`, 6/8 on `/login/cf-antibot`. |
 | `2026-12-19-suite-challenges.jsonl` | 8 | 8/8 | Fresh cross-solver suite (`Bypassarr`, `Reclassified`, `Byparr`, `FlareSolverr`), 1 fresh container per solver/demo. |
 | `2026-12-21-suite-repeat3.jsonl` | 24 | 24/24 | 3-round apples-to-apples cross-solver suite (`Bypassarr` avg 9.5 s, `Byparr` 9.7 s, `Reclassified` 11.8 s, `FlareSolverr` 12.2 s). |
-| `2026-12-30-public-5rounds.jsonl` | 35 | 35/35 | 5-round round-robin suite across 7 public test sites (`bypassarr:latest`, HEAD `c9999d0`). |
+| `2026-12-30-public-5rounds.jsonl` | 35 | 30/35 | Five rounds across seven sites (`c9999d0`). Five HTTP 522 errors were originally marked as passes. |
 
 ### `stacks/` (`bench/stack_bench.py --json`)
 

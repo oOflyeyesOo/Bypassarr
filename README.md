@@ -136,18 +136,22 @@ The defaults work for most setups. To change one, add it as an environment varia
 
 ### Clearance replay vs. HTTP probe
 
-- **`CLEARANCE_REPLAY` (on by default):** Only runs when Bypassarr already holds a fresh `cf_clearance` cookie and matching `User-Agent` for that origin. Cold hits pay **zero extra latency**. On repeat anonymous GETs it skips Chrome (~50–150 ms) and falls straight back to Chrome on any challenge interstitial or empty JavaScript/SPA shell (non-HTML XML/JSON/RSS feeds always pass through).
-- **`HTTP_PROBE_FIRST` (off by default):** Sends a cookie-less `curl_cffi` GET even on the **first** hit to skip Chrome on non-Cloudflare sites. It stays off by default because Prowlarr/AIOStreams only call Bypassarr *after* hitting Cloudflare, where a cookie-less probe would just add ~100–400 ms before Chrome starts.
+- **`CLEARANCE_REPLAY` (on by default)** allows eligible anonymous GETs to use cached credentials for the same origin. Turning it off also disables replay inside the HTTP probe. Responses fetched with a cached credential are excluded from the anonymous response cache.
+- **`HTTP_PROBE_FIRST` (off by default)** enables a plain HTTP probe even on the first request. Set `CLEARANCE_REPLAY=false` to keep the probe cookie-free. Both transports reject oversized responses instead of returning partial pages. Redirects share the probe timeout.
+
+The probe limit is `PROBE_MAX_BODY_BYTES` (defaults to `MAX_RESPONSE_CACHE_BODY_BYTES`, normally 3 MiB). It applies to feeds and HTML alike. An oversized response falls back to the browser if enough request time remains.
 
 ### Challenges tested & supported
 
-**Live-verified (2026-12-30, 5 round-robin rounds, 35/35 PASS — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):**
+The [direct HTTP checks on 2026-12-31](docs/BENCHMARKS.md#direct-http-checks) recorded 10 HTTP 200, 20 HTTP 403 and 5 HTTP 522 responses without running Bypassarr.
+
+**[Public browser benchmark](docs/BENCHMARKS.md) from 2026-12-30 — 30/35 passed (85.7%) across five rounds.**
 - Cloudflare JS / managed interstitial (`"Just a moment..."`): `scrapingcourse.com/cloudflare-challenge` (**6.08 s avg**, 5.60–6.55 s, `cf_clearance`)
 - Cloudflare anti-bot login gate: `scrapingcourse.com/login/cf-antibot` (**6.06 s avg**, 5.79–6.35 s, `cf_clearance`)
 - Cloudflare anti-bot challenge: `scrapingcourse.com/antibot-challenge` (**6.20 s avg**, 5.80–6.74 s, `cf_clearance`)
 - Cloudflare CAPTCHA demo: `nopecha.com/demo/cloudflare` (**6.71 s avg**, 5.99–7.80 s, `cf_clearance`)
 - Embedded interactive Cloudflare Turnstile widgets (`tabs_till_verify: 1`): `demo.turnstile.workers.dev` (**2.38 s**, `turnstile_token`), `2captcha.com/demo/cloudflare-turnstile` (**10.48 s avg**, 8.57–13.14 s, `turnstile_token`), and official Cloudflare dummy sitekeys (**0.65–2.03 s** on pass keys; clean `[turnstile_unsolved]` on always-fail)
-- `nowsecure.nl`: **5/5 PASS** (19.85 s avg, 19.74–20.04 s, HTTP 200, no interstitial)
+- `nowsecure.nl` returned HTTP 522 in all five rounds. **0/5 passed.** The average time to error was 19.85 seconds.
 - Browser fingerprint diagnostic: `bot.sannysoft.com` (**24 / 25** every run, 2.75 s avg, real WebGL via SwiftShader)
 
 **Supported in code (not live-verified in our recorded runs):**

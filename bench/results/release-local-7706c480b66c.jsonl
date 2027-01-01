@@ -1,0 +1,5 @@
+{"round":1,"image":"sha256:7706c480b66cb2eb982f31dd4f5e0c9dcc400251906e4a2e311984af3a902b5a","suite":"tests/smoke.py","cpuset":"0,1","elapsed_ms":64970,"ready_ms":223,"delayed_ms":1457,"redirect_ms":1141,"passed":true}
+{"round":2,"image":"sha256:7706c480b66cb2eb982f31dd4f5e0c9dcc400251906e4a2e311984af3a902b5a","suite":"tests/smoke.py","cpuset":"0,1","elapsed_ms":60022,"ready_ms":120,"delayed_ms":1307,"redirect_ms":1111,"passed":true}
+{"round":3,"image":"sha256:7706c480b66cb2eb982f31dd4f5e0c9dcc400251906e4a2e311984af3a902b5a","suite":"tests/smoke.py","cpuset":"0,1","elapsed_ms":59547,"ready_ms":163,"delayed_ms":1345,"redirect_ms":1103,"passed":true}
+{"round":4,"image":"sha256:7706c480b66cb2eb982f31dd4f5e0c9dcc400251906e4a2e311984af3a902b5a","suite":"tests/smoke.py","cpuset":"0,1","elapsed_ms":58812,"ready_ms":113,"delayed_ms":1393,"redirect_ms":1111,"passed":true}
+{"round":5,"image":"sha256:7706c480b66cb2eb982f31dd4f5e0c9dcc400251906e4a2e311984af3a902b5a","suite":"tests/smoke.py","cpuset":"0,1","elapsed_ms":59305,"ready_ms":119,"delayed_ms":1392,"redirect_ms":1113,"passed":true}

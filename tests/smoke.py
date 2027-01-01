@@ -45,7 +45,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     affinity = ['--cpuset-cpus', args.cpuset] if args.cpuset else []
     with server(args.image, *affinity, '-e', 'ALLOW_PRIVATE_URLS=true', '--memory', '1g') as cid:
-        for script in ('test_cookie_cache.py', 'test_log_redact.py', 'docker_pages.py',
+        for script in ('test_cookie_cache.py', 'test_log_redact.py', 'docker_probe_limits.py',
+                       'docker_pages.py',
                        'docker_javascript.py', 'docker_compat.py', 'docker_context_isolation.py'):
             check(cid, script)
         assert 'oom_kill 0' in docker('exec', cid, 'cat', '/sys/fs/cgroup/memory.events').splitlines()

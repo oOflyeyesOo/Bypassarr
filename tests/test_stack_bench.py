@@ -61,6 +61,24 @@ def _table_cells(line):
 
 
 class UnknownStatusClassificationTests(unittest.TestCase):
+    def test_positive_marker_cannot_override_http_error(self):
+        for status in (403, 500, 522):
+            with self.subTest(status=status):
+                result, _ = sb.classify(DEMO, status, PASS_HTML)
+                self.assertNotEqual(result, 'PASS')
+
+    def test_published_five_round_results_require_http_success(self):
+        from pathlib import Path
+        folder = Path(__file__).resolve().parents[1] / 'bench/results/challenges'
+        rows = [json.loads(line) for line in
+                (folder / '2026-12-30-public-5rounds.jsonl').read_text(encoding='utf-8-sig').splitlines()]
+        self.assertEqual(len(rows), 35)
+        self.assertEqual(len({(r['site'], r['round']) for r in rows}), 35)
+        for row in rows:
+            self.assertEqual(row['pass'], row.get('originalPass', row['pass']) and
+                             row['status'] == 'ok' and row['httpStatus'] == 200)
+        self.assertEqual(sum(r['pass'] for r in rows), 30)
+
     def test_unknown_status_with_positive_marker_is_pass(self):
         result, detail = sb.classify(DEMO, None, PASS_HTML)
         self.assertEqual(result, "PASS")

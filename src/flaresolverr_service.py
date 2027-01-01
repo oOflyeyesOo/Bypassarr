@@ -98,7 +98,7 @@ CHALLENGE_SOLVE_MARGIN = 3
 TURNSTILE_CLICK_FIRST_DELAY = 5.0
 TURNSTILE_INTERACTIVE_FALLBACK_DELAY = 12.0
 TURNSTILE_INTERACTIVE_RETRY_DELAY = 1.2
-TURNSTILE_CLICK_RETRY_DELAY = 6.0
+TURNSTILE_CLICK_RETRY_DELAY = 3.8
 TURNSTILE_CLICK_ABSENT_DELAY = 0.5
 TURNSTILE_CLICK_MAX = 4
 
@@ -1777,6 +1777,14 @@ def _resolve_pinned_ips(url: str):
     return (host, port, formatted)
 
 
+def _probe_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    # libcurl treats a timeout rounded down to zero milliseconds as unlimited.
+    if remaining < 0.001:
+        raise TimeoutError('HTTP probe deadline exhausted')
+    return remaining
+
+
 def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float, cookies=None,
                            cookie_origin=None):
     """Fetch via curl_cffi (Chrome TLS/HTTP2 fingerprint) with SSRF redirect checks.
@@ -1788,6 +1796,7 @@ def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float, cookie
     redirect hop so a clearance is never forwarded to an inapplicable host.
     A credential-bearing fetch fails closed when DNS pinning is unavailable.
     """
+    deadline = time.monotonic() + timeout
     import curl_cffi
     from curl_cffi import requests as creq
     from urllib.parse import urljoin
@@ -1803,10 +1812,16 @@ def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float, cookie
         _probe_worker.curl_session = session
 
     resolve_opt = getattr(getattr(curl_cffi, 'CurlOpt', None), 'RESOLVE', None)
-    can_pin = resolve_opt is not None and isinstance(getattr(session, 'curl_options', None), dict)
+    timeout_opt = getattr(getattr(curl_cffi, 'CurlOpt', None), 'TIMEOUT_MS', None)
+    options = getattr(session, 'curl_options', None)
+    can_pin = resolve_opt is not None and isinstance(options, dict)
+    use_transfer_limit = timeout_opt is not None and isinstance(options, dict)
+    missing = object()
+    previous_limit = options.get(timeout_opt, missing) if use_transfer_limit else missing
     cap = _probe_body_cap()
     current = url
     for _ in range(6):
+        _probe_remaining(deadline)
         # Strictly clear cookies before every request.
         try:
             session.cookies.clear()
@@ -1849,14 +1864,19 @@ def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float, cookie
                     current, cookies, origin=cookie_origin)
                 if cookie_header:
                     request_headers['Cookie'] = cookie_header
+            remaining = _probe_remaining(deadline)
+            if use_transfer_limit:
+                # Streaming curl requests otherwise only limit connect and low-speed time.
+                options[timeout_opt] = int(remaining * 1000)
             resp = session.get(
                 current,
                 headers=request_headers,
                 impersonate='chrome',
-                timeout=timeout,
+                timeout=remaining,
                 allow_redirects=False,
                 stream=True,
             )
+            _probe_remaining(deadline)
             status = int(resp.status_code)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             if status in (301, 302, 303, 307, 308):
@@ -1875,25 +1895,19 @@ def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float, cookie
             chunks = []
             total = 0
             for chunk in resp.iter_content(chunk_size=65536):
+                _probe_remaining(deadline)
                 if not chunk:
                     continue
-                chunks.append(chunk)
                 total += len(chunk)
                 if total > cap:
-                    break
+                    raise ValueError('HTTP probe response exceeds byte limit')
+                chunks.append(chunk)
             body_bytes = b''.join(chunks)
-            if len(body_bytes) > cap:
-                body = body_bytes[:cap].decode('utf-8', 'replace')
-            else:
-                charset = None
-                try:
-                    charset = getattr(resp, 'encoding', None)
-                except Exception:
-                    charset = None
-                try:
-                    body = body_bytes.decode(charset or 'utf-8', 'replace')
-                except Exception:
-                    body = body_bytes.decode('utf-8', 'replace')
+            try:
+                body = body_bytes.decode(getattr(resp, 'encoding', None) or 'utf-8', 'replace')
+            except (LookupError, TypeError):
+                body = body_bytes.decode('utf-8', 'replace')
+            _probe_remaining(deadline)
             return status, body, resp_headers, str(getattr(resp, 'url', None) or current), raw_set_cookies
         finally:
             if resp is not None:
@@ -1901,6 +1915,11 @@ def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float, cookie
                     resp.close()
                 except Exception:
                     pass
+            if use_transfer_limit:
+                if previous_limit is missing:
+                    options.pop(timeout_opt, None)
+                else:
+                    options[timeout_opt] = previous_limit
             if pin_key is not None:
                 try:
                     session.curl_options.pop(resolve_opt, None)
@@ -1926,7 +1945,12 @@ def _new_probe_opener():
     class _SafeRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req_obj, fp, code, msg, headers, newurl):
             _validate_request_url(newurl)
-            return super().redirect_request(req_obj, fp, code, msg, headers, newurl)
+            redirected = super().redirect_request(req_obj, fp, code, msg, headers, newurl)
+            if redirected is not None:
+                redirected._probe_deadline = req_obj._probe_deadline
+                # urllib reopens the new request using the previous request's timeout.
+                req_obj.timeout = _probe_remaining(req_obj._probe_deadline)
+            return redirected
 
     # ProxyHandler({}) disables env proxy inheritance.
     return urllib.request.build_opener(_SafeRedirect, urllib.request.ProxyHandler({}))
@@ -1936,15 +1960,22 @@ def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
     """Reuse TLS configuration per worker, without a cookie jar or shared headers."""
     import urllib.request
 
+    deadline = time.monotonic() + timeout
     opener = getattr(_probe_worker, 'opener', None)
     if opener is None:
         _probe_worker.opener = opener = _new_probe_opener()
     cap = _probe_body_cap()
-    with opener.open(urllib.request.Request(url, headers=probe_headers), timeout=timeout) as resp:
+    request = urllib.request.Request(url, headers=probe_headers)
+    request._probe_deadline = deadline
+    with opener.open(request, timeout=_probe_remaining(deadline)) as resp:
+        _probe_remaining(deadline)
         status = resp.status
         charset = resp.headers.get_content_charset() or 'utf-8'
         body_bytes = resp.read(cap + 1)
-        body = body_bytes[:cap].decode(charset, 'replace')
+        if len(body_bytes) > cap:
+            raise ValueError('HTTP probe response exceeds byte limit')
+        body = body_bytes.decode(charset, 'replace')
+        _probe_remaining(deadline)
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
         final_url = resp.geturl()
         raw_set_cookies = resp.headers.get_all('Set-Cookie') or []
@@ -1990,11 +2021,15 @@ def _parse_probe_cookies(raw_set_cookies, default_host):
 _CLEARANCE_REPLAY_REJECTED = object()
 
 
+class _CredentialedProbeResponse(V1ResponseBase):
+    """Internal provenance marker. Do not share this body through the anonymous cache."""
+
+
 def _cached_clearance_replay(req: V1RequestBase):
     """Replay an anonymous full GET with a cached cf_clearance cookie.
 
-    Only runs inside the opt-in no-browser probe path for identity-free
-    requests. The cached UA must be used because Cloudflare binds clearance to
+    Only runs for identity-free requests when CLEARANCE_REPLAY is enabled.
+    The cached UA must be used because Cloudflare binds clearance to
     it; cookies are scoped per redirect hop and only a definite interstitial
     invalidates the entry (only when it is still the version we read). Generic
     errors and transport failures preserve it. Once a replay was attempted and
@@ -2065,7 +2100,7 @@ def _cached_clearance_replay(req: V1RequestBase):
     result.response = body
     result.cookies = cookies
     result.userAgent = cached_ua
-    res = V1ResponseBase({})
+    res = _CredentialedProbeResponse({})
     res.status = STATUS_OK
     res.message = 'Challenge not detected! (cached clearance)'
     res.solution = result
@@ -2082,7 +2117,7 @@ def _probe_without_browser(req: V1RequestBase):
         parsed = urlparse(req.url)
         if parsed.scheme not in ('http', 'https'):
             return None
-        replayed = _cached_clearance_replay(req)
+        replayed = _cached_clearance_replay(req) if CLEARANCE_REPLAY else None
         if replayed is _CLEARANCE_REPLAY_REJECTED:
             return None
         if replayed is not None:
@@ -2377,13 +2412,14 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     if res is not None:
         return res
 
-    # Opt-in cached clearance replay (zero wasted round-trip on cold hits):
+    # Standalone replay when the general probe is disabled.
     # if a fresh cf_clearance + bound UA already exist for this origin, try
     # curl_cffi directly without enabling the generic cookie-less HTTP probe.
     if CLEARANCE_REPLAY and not HTTP_PROBE_FIRST and _probe_allowed(req):
         lifecycle.mark('http_probe')
         replayed = _cached_clearance_replay(req)
         if replayed is not None and replayed is not _CLEARANCE_REPLAY_REJECTED:
+            _probe_remaining(deadline)
             return replayed
 
     # Cheap no-browser probe (opt-in): if a plain HTTP GET already returns the
@@ -2408,7 +2444,8 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
                     _probe_inflight[probe_key] = inflight_evt
                     is_leader = True
         if probe_key is not None and not is_leader:
-            inflight_evt.wait(timeout=min(HTTP_PROBE_TIMEOUT + 2, max(1, int(req.maxTimeout or 60000) / 1000)))
+            inflight_evt.wait(timeout=min(HTTP_PROBE_TIMEOUT + 2, _probe_remaining(deadline)))
+            _probe_remaining(deadline)
             cached_response = _get_cached_response(req)
             if cached_response is not None:
                 return cached_response
@@ -2417,6 +2454,9 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
             try:
                 probed = _probe_without_browser(req)
                 if probed is not None:
+                    _probe_remaining(deadline)
+                    if isinstance(probed, _CredentialedProbeResponse):
+                        return probed
                     headers_dict = {}
                     if probed.solution.headers:
                         for h in probed.solution.headers:
@@ -2868,7 +2908,7 @@ async def _read_turnstile_token(tab) -> str:
 
 
 async def _submit_turnstile_owner_form_async(tab, deadline_mono=None, max_wait: float = 3.0,
-                                             poll_interval: float = 0.25) -> str:
+                                             poll_interval: float = 0.15) -> str:
     """After token injection, let the widget callback proceed; else submit the owning form.
 
     Polls briefly (bounded by max_wait and deadline_mono, monotonic) for the page to
@@ -2997,30 +3037,41 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: fl
 
     current_value = await _read_turnstile_token(tab)
     verify_clicks = 0
+    miss_retries = 0
 
     while True:
         budget_left = None if deadline is None else deadline - time.time()
         expired = budget_left is not None and budget_left <= 0
-        if not expired and verify_clicks < 4:
-            verify_clicks += 1
+        if not expired and verify_clicks < 4 and miss_retries < 8:
+            did_click = False
             try:
                 if budget_left is None:
-                    await click_verify_async(tab, num_tabs=tabs)
+                    did_click = bool(await click_verify_async(tab, num_tabs=tabs))
                 else:
                     # Never let one click cycle run past the request budget;
                     # the outer maxTimeout would cancel us with an opaque
                     # timeout instead of the classified error below.
-                    await asyncio.wait_for(click_verify_async(tab, num_tabs=tabs),
-                                           timeout=budget_left)
+                    did_click = bool(await asyncio.wait_for(
+                        click_verify_async(tab, num_tabs=tabs),
+                        timeout=budget_left))
             except asyncio.TimeoutError:
                 expired = True
+            if did_click:
+                verify_clicks += 1
+            else:
+                miss_retries += 1
+        else:
+            did_click = False
 
         # Wait for the widget to publish a token instead of reading once and
         # sleeping a fixed second: the promise resolves the moment the
-        # response input changes, bounded by the remaining budget. Use a
-        # progressive cap: 4s after click #1 (in case the widget was still
-        # arming), 8s thereafter so we never hammer Turnstile.
-        cap_ms = 4000 if verify_clicks == 1 else 8000
+        # response input changes, bounded by the remaining budget. When a real
+        # checkbox click landed, give verification room (3.5s -> 7s); when the
+        # iframe was not ready yet (did_click=False), retry quickly (350ms).
+        if did_click:
+            cap_ms = 3500 if verify_clicks == 1 else 7000
+        else:
+            cap_ms = 350 if (not expired and verify_clicks < 4 and miss_retries < 8) else 3500
         wait_ms = cap_ms
         if deadline is not None:
             wait_ms = max(100, min(cap_ms, int((deadline - time.time()) * 1000)))
@@ -3156,7 +3207,7 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
                 turnstile_challenge_found = True
                 logging.info("Turnstile challenge detected. Selector found: " + selector)
             if not turnstile_challenge_found:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.15)
 
         if turnstile_challenge_found:
             turnstile_token = await _get_turnstile_token_async(
@@ -4290,7 +4341,7 @@ async def _evil_logic_impl(req: V1RequestBase, browser, tab, method: str) -> Cha
                                     and not turnstile_interactive_ended):
                                 next_click_at = time.time() + TURNSTILE_INTERACTIVE_RETRY_DELAY
                             else:
-                                next_click_at = time.time() + 1.0
+                                next_click_at = time.time() + TURNSTILE_CLICK_ABSENT_DELAY
                     except asyncio.TimeoutError:
                         last_click_at = time.time()
                         if (turnstile_event_gate and turnstile_interactive_ready
