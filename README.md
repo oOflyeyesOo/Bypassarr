@@ -50,7 +50,6 @@ Use a single origin for the example request. Authentication is optional; set `BY
   - Warm browser pool (`WARM_POOL_SIZE`, `MAX_CONCURRENT_SOLVES`) with recycling (`WARM_POOL_RECYCLE_USES`, `WARM_POOL_RECYCLE_SECONDS`, `WARM_POOL_IDLE_TIMEOUT`) and session limits/TTL (`MAX_SESSIONS`, `SESSION_IDLE_TTL_SECONDS`).
   - Bounded TTL/LRU response cache with singleflight coalescing (`RESPONSE_CACHE_TTL`, `MAX_RESPONSE_CACHE_ENTRIES`, `MAX_RESPONSE_CACHE_BODY_BYTES`) and optional plain HTTP probe first (`HTTP_PROBE_FIRST`, `HTTP_PROBE_TIMEOUT`, `PROBE_MAX_BODY_BYTES`) for eligible anonymous `request.get` calls only.
   - Optional auth (`BYPASSARR_API_TOKEN`) accepts `Authorization: Bearer <token>` or `X-API-Key: <token>` using constant-time comparison.
-- Challenge solving, Turnstile/CAPTCHA handling, `cf_clearance` replay, and stealth/evasion remain out of scope.
 
 ## Chrome performance settings
 
