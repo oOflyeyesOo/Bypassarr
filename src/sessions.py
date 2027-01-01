@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import utils
 import lifecycle
+import warm_browser
 
 # Recreate a session whose Chrome process tree exceeds this RSS (MB).
 # 0 disables the ceiling.  Only applied on Linux (/proc).
@@ -44,8 +45,8 @@ if MAX_SESSIONS < 0:
 @dataclass
 class Session:
     session_id: str
-    browser: object  # nodriver Browser
-    tab: object      # nodriver Tab
+    browser: object  # EngineBrowser
+    tab: object      # EngineTab
     created_at: datetime
     # Proxy the browser was launched with, kept so recreation after a crash,
     # TTL expiry or memory-ceiling recycle relaunches behind the same proxy.
@@ -173,8 +174,21 @@ class SessionsStorage:
             self._starting += 1
         session = None
         try:
-            lifecycle.mark('browser_start')
-            browser, tab = utils.run_async(utils.get_browser(effective_proxy), timeout=timeout)
+            borrowed = None
+            if (hasattr(warm_browser, 'has_ready_for_session')
+                    and warm_browser.has_ready_for_session(effective_proxy)):
+                try:
+                    borrowed = utils.run_async(
+                        warm_browser.acquire_for_session(effective_proxy),
+                        timeout=timeout,
+                    )
+                except Exception:
+                    borrowed = None
+            if borrowed is not None:
+                browser, tab = borrowed
+            else:
+                lifecycle.mark('browser_start')
+                browser, tab = utils.run_async(utils.get_browser(effective_proxy), timeout=timeout)
             session = Session(session_id, browser, tab, datetime.now(), effective_proxy,
                               lock=self._id_lock(session_id))
         finally:
@@ -238,11 +252,22 @@ class SessionsStorage:
     def _is_alive(session, timeout: float = 5) -> bool:
         """Cheap reuse probe: stopped flag plus a trivial JS round-trip.
 
-        ``timeout`` bounds the probe so a caller with a short remaining
-        request budget is not charged a fixed 5 s.
+        For real Playwright pages used within the last 5s, trust the live
+        WebSocket connection/page state instead of paying a redundant IPC
+        round-trip right before navigation.
         """
         if getattr(session.browser, 'stopped', False):
             return False
+        page = getattr(session.tab, '_page', None)
+        is_closed = getattr(page, 'is_closed', None)
+        if callable(is_closed):
+            try:
+                if is_closed():
+                    return False
+                if time.monotonic() - getattr(session, 'last_used_at', 0.0) < 5.0:
+                    return True
+            except Exception:
+                return False
         try:
             utils.run_async(session.tab.evaluate('1'), timeout=timeout)
             return True

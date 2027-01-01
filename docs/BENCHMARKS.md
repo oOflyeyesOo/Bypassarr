@@ -1,120 +1,60 @@
-# Bypassarr performance · v3.9.3
+# Bypassarr (Camoucat) benchmarks
 
-**41 ms** fastest response   ·   **43 ms** median with session reuse   ·   **10,000** pages verified over two hours
+All measurements below are **offline `--network none` loopback benchmarks** run locally in Docker (no external network, no live challenge sites). Image sizes are reported by `docker image ls`.
 
-[Run Bypassarr](../README.md#quick-start) · [Local comparison](#local-javascript-rendering) · [Public demos](#public-demo-comparison) · [Reproduce the tests](RELEASE.md#reproduce-local-validation)
+## Fresh 4-way `--network none` comparison (December 25, 2026)
 
-## What session reuse saves
+Identical `--network container:` sidecar runner (`bench/local_pages.py`) for every image. Note: sidecar TCP boot polls via short-lived helper containers and adds ~1.5–3 s overhead compared to in-container `/health` polling.
 
-On the published Docker image, reusing Chrome saved **823 ms per request** at the median on local pages. That is about **95% less waiting** than launching a browser each time. The biggest benefit comes on repeat visits.
+| Service | Image | Digest | Size | Sidecar TCP boot | Idle / post RAM | Stateless first / repeat med | Session first / repeat med |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`Bypassarr-camoufox` (fast-mode, `pool=1`)** | `bypassarr-camoufox:local` | `4e8ba5ee34bc` | `2.28 GB` | `8.39 s` *(in-container: `5.34 s`)* | `599.2 / 594.0 MiB` | **`22 ms` / `3.0 ms`** | **`114 ms` / `56.0 ms`** |
+| **`Bypassarr-camoufox` (browser, `pool=1`)** | `bypassarr-camoufox:local` | `4e8ba5ee34bc` | `2.28 GB` | `9.40 s` *(in-container: `6.30 s`)* | `598.4 / 521.9 MiB` | **`124 ms`** / `385.5 ms` | **`64 ms` / `45.5 ms`** |
+| **`Bypassarr-nodriver`** | `bypassarr:latest` | `a4e4bd5be26b` | **`1.25 GB`** | **`3.76 s`** | `334.5 / 361.6 MiB` | `158 ms` / `257.0 ms` | `725 ms` / `73.0 ms` |
+| **`GoAndBypassCloudflare` (`CF_BROWSERS=1`)** | `ghcr.io/athuld/goandbypasscloudflare:latest` | `40f1995a0ff2` | `1.55 GB` | `6.53 s` | **`310.9 / 310.9 MiB`** | *HTTP 500 (loopback rejected)* | *HTTP 500 (loopback rejected)* |
+| **`Byparr`** | `ghcr.io/thephaseless/byparr:latest` | `c66fa161187b` | `3.62 GB` | `7.13 s` | `93.8 / 125.4 MiB` | `4,997 ms` / `3,089.5 ms` | `3,611 ms` / `3,264.0 ms` *(destroy HTTP 502)* |
 
-| Browser use | Fastest | Typical (median) | 95% finished within | Verified |
-| --- | ---: | ---: | ---: | ---: |
-| Launch Chrome for each page | 817 ms | 866 ms | 956 ms | 10 of 10 |
-| **Reuse an open session** | 41 ms | 43 ms | 387 ms | 10 of 10 |
+### Key takeaways
 
-**Fastest** is the quickest correct response. **Median** is the middle of the sorted times. **95% finished within** is the 95th percentile (p95). With ten samples, that column shows the slowest observation. Lower times are better. One second equals 1,000 milliseconds (ms).
+- **vs `Byparr`:** `Bypassarr-camoufox` is `1.34 GB` smaller, **~1,030× faster** on fast-mode stateless repeat (`3.0 ms` vs `3,089.5 ms`), **8× faster** on browser-mode stateless repeat (`385.5 ms` vs `3,089.5 ms`), **56× faster** on first session request (`64 ms` vs `3,611 ms`), and **72× faster** on session repeat (`45.5 ms` vs `3,264.0 ms`). `Byparr` also returned `HTTP 502` on session destroy.
+- **vs `Bypassarr-nodriver`:** `Bypassarr-nodriver` has a smaller image (`1.25 GB`), faster TCP boot (`3.76 s`), lower RAM (`334.5 MiB`), and faster browser-mode stateless repeat (`257 ms` vs `385.5 ms`). `Bypassarr-camoufox` wins on fast-mode stateless (`3.0 ms` vs `257 ms`), first session request (`64 ms` vs `725 ms`), and session repeat (`45.5 ms` vs `73.0 ms`).
+- **vs `GoAndBypassCloudflare`:** `GoAndBypassCloudflare` is a static Go binary with a direct Juggler/BiDi client (no Python runtime or Node.js Playwright driver), giving it a smaller image (`1.55 GB`), lower idle RAM (`310.9 MiB`), and `6.53 s` sidecar TCP boot. Because it rejects loopback requests with `HTTP 500`, offline per-request latency cannot be compared directly here. *(For reference, its README self-reports `4.9–7.9 s` cold, `34–39 ms` repeat, `~800 MiB` peak RAM — not independently measured offline.)*
 
-## Four simultaneous workers
+## Additional `bypassarr-camoufox:local` measurements (`8a6a39441ccee` / `4e8ba5ee34bc`)
 
-Four browser sessions delivered **200 of 200 correct pages** at **13.94 requests per second**. Each page contained a unique marker, so the test verified that the browser returned exactly the page requested. Container memory peaked at 991 MiB and fell to 70 MiB after cleanup.
+Changes included in `4e8ba5ee34bc` (with `GeoIP` kept, `WARM_POOL_SIZE=1`):
+- `36260fb` — probe validation, WS backstop, LRU proxy standby reuse, single-eval inspect
+- `9bfb7d7` — offset `curl_cffi` warm import (`time.sleep(1.0)` before import) to cut boot GIL contention
+- `collections.OrderedDict` LRU for `_response_cache`
+- `sessions.create` idle warm-pool borrowing with background refill (`warm_browser.has_ready_for_session` / `acquire_for_session`)
+- `CURLOPT_RESOLVE` DNS pinning on `curl_cffi` HTTP probes (initial URL and every redirect hop, unpinned via `-{host}:{port}` in `finally:`)
+- `EngineBrowser._process_pid` exposing the Playwright Node driver PID so `SESSION_MAX_MEMORY_MB` works on Linux `/proc` (verified live in Docker: `over_at_1mb=True`, `over_at_16gb=False`)
 
-<details>
-<summary>See all five rounds of 40 requests</summary>
+| Metric (`8a6a39441ccee`, `--network none`, `pool=1`) | Browser mode | Fast-mode (`HTTP_PROBE_FIRST=true`) |
+|---|---:|---:|
+| In-container `/health` boot | **6,304 ms** | **5,342 ms** |
+| Wall boot (`docker run` → `/health`) | 8,258 ms | 6,453 ms |
+| Paced `400 ms` median (min) | `68.0 ms` (`42 ms`) | **`4.0 ms`** (`3 ms`) |
+| Concurrent `2×10` wall (throughput) | `4,407 ms` (`2.27 rps`, med `662 ms`) | **`58 ms`** (`172.41 rps`, med `9.0 ms`) |
+| Protected-origin clearance cold → repeat med | `2,017 ms` → `487 ms` | `2,045 ms` → **`4 ms`** (`[4, 6, 4, 3, 3]`, `cached clearance probe`) |
 
-| Round | Fastest | Median | 95% finished within | Whole round |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 144 ms | 277 ms | 397 ms | 2.76 s |
-| 2 | 186 ms | 393 ms | 509 ms | 3.71 s |
-| 3 | 142 ms | 267 ms | 305 ms | 2.60 s |
-| 4 | 116 ms | 286 ms | 314 ms | 2.71 s |
-| 5 | 179 ms | 252 ms | 301 ms | 2.58 s |
+### What changed vs earlier builds
 
-</details>
+- **Browser-mode `--session` first request:** `3,175 ms` → **`64–73 ms`** (**-97.7% to -98.0%**)
+- **Fast-mode `--session` first request:** `2,848 ms` → **`114–151 ms`** (**-94.7% to -96.0%**)
+- **Fast-mode in-container `/health` boot:** `7.38–7.71 s` (pre-`9bfb7d7`) → **`5,342 ms`**
+- **Clearance replay note:** The transient `HTTP 500` seen once in an earlier inline fixture run was caused by Firefox requesting `/favicon.ico`, hitting the fixture's fallback branch and overwriting `cf_clearance=cleared-tok` with `local-test`. Returning `404` for `/favicon.ico` eliminated it completely (both modes passed `clearance_cold` + all 5 repeats with zero 500s).
 
-## Two-hour stability test
+### Docker verification checks (`8a6a39441ccee`, browser mode, `--network none`)
 
-The v3.9.3 release candidate verified **10,000 of 10,000 pages**. Every 1,000 pages, the test closed all four sessions. At each of the ten checks, Chrome left zero singleton sockets and the container returned to its starting five processes and 35 open file handles.
+- `docker_pages.py`: **PASS** (`exit=0`) — verified `/first`, `/second`, `/set`, `/reuse`, `/after-error`, `/form`, `/cookie-form`
+- `docker_javascript.py`: **PASS** (`exit=0`) — `/ready 44 ms`, `/delayed 1,363 ms`, `/redirect 1,076 ms` (all `rendered True`, `final_url True`, `status 200`)
+- `docker_javascript.py --reuse`: **PASS** (`exit=0`) — **`/ready 59 ms`** *(was `335 ms`)*, `/delayed 1,056 ms`, `/redirect 1,058 ms`
+- `docker_drain.py`: **PASS** (`exit=0`) — verified in-flight response completed on `SIGTERM`
 
-The test deliberately spaced requests over two hours. Peak container memory was 1,027 MiB, about 1 GiB. [Memory measurements and sizing guidance](RELEASE.md#upgrade-and-sizing) cover longer deployments.
+### Caveats & test suite
 
-## Local JavaScript rendering
-
-| Service | Render on load | Delayed update | Delayed redirect | Verified |
-| :--- | ---: | ---: | ---: | ---: |
-| **Bypassarr (main)** | **320 ms** | **2,287 ms** | **1,301 ms** | 9 of 9 |
-| FlareSolverr (latest) | 2,222 ms | 3,196 ms | 3,260 ms | 9 of 9 |
-| Byparr (latest) | 2,138 ms | 2,700 ms | 2,980 ms | 9 of 9 |
-
-Each cell is the median of three requests in milliseconds, including browser startup and cleanup. We tested one service at a time with Docker networking disabled, two CPUs, 3 GiB of RAM and 1 GiB of shared memory. A client sharing the container network served the same [local pages](../tests/docker_javascript.py). Each check verified generated text, the final URL and HTTP status. The update and redirect happened after 250 ms. Both requested a one-second wait. All services received `LOG_LEVEL=debug`.
-
-The [raw timings](../bench/results/2026-12-23-rendering-fresh.jsonl) identify the exact images. Bypassarr ran the local main build (commit `046dd31`); FlareSolverr's image digest starts `c80ae007` and Byparr's starts `c66fa161`. The container stayed running between rounds. Bypassarr was given `ALLOW_PRIVATE_URLS=true` because the local pages are served on loopback, which its SSRF policy blocks by default; the other services needed no such setting. Measured on December 23, 2026.
-
-### Where the time went
-
-Across nine Bypassarr requests in the earlier published-image run, the [diagnostic logs](../bench/results/3.9.3-rendering-lifecycle.txt) showed median browser startup of **380 ms**, document readiness of **16 ms** and cleanup of **96 ms**. Startup was the largest measured stage apart from the explicit wait. These medians come from different requests and do not add up to the end-to-end median.
-
-The tested Byparr revision creates a [browser context and page](https://github.com/ThePhaseless/Byparr/blob/b041dd2998110fc61789ae65e2506bd5b79edba5/src/utils.py#L261-L278) and [waits for the document and network activity to settle](https://github.com/ThePhaseless/Byparr/blob/b041dd2998110fc61789ae65e2506bd5b79edba5/src/endpoints.py#L131-L148). The local timings cannot explain the historical public demo gap. The published v3.9.3 image has only been verified on these local JavaScript pages in this comparison.
-
-### Reusing a session
-
-We repeated the same three rounds on Bypassarr with one named session per round. All nine checks passed. Session creation and destruction happen outside the per-page timings, so reuse pays off when a client can share browser state across multiple requests.
-
-| Local page | Fresh browser | Existing session |
-| --- | ---: | ---: |
-| Render on load | 899 ms | **334 ms** |
-| Delayed update | 1,793 ms | **1,054 ms** |
-| Delayed redirect | 1,797 ms | **1,059 ms** |
-
-[Session timings](../bench/results/3.9.3-rendering-reused.jsonl) · [Session diagnostics](../bench/results/3.9.3-rendering-reused-lifecycle.txt) · [Reproduce locally](TESTING.md#javascript-rendering)
-
-## Warm browser standby
-
-`WARM_BROWSER` (default on) keeps one Chrome process alive and hands each
-sessionless request a fresh isolated browser context, so the process launch is
-not paid per request. The next context is prepared while the current request is
-still solving. It is skipped automatically when a proxy is configured.
-
-Ten sequential requests to `https://example.com`, local Docker build, fresh
-container per mode:
-
-| Mode | Average | Median | Range |
-|---|---|---|---|
-| `WARM_BROWSER=false` | 694 ms | 607 ms | 561-1534 ms |
-| `WARM_BROWSER=true` | 409 ms | 460 ms | 211-582 ms |
-
-The same pooled Chrome process (verified by PID) also solved five consecutive
-Cloudflare challenge pages, each in a freshly created context. These are local
-build measurements, not the published image.
-
-## Browser and client compatibility
-
-The published image passed all three local JavaScript checks. They verify generated text, a delayed update and a redirect, including the final URL and HTTP status. The release candidate also passed [Prowlarr 3.1.0.5799 integration](TESTING.md#live-prowlarr-integration) with a synthetic indexer.
-
-On the same December 23 run, 20 plain `https://example.com` requests (3 warm-up) per service:
-
-| Service | Median | p95 | Success |
-| --- | ---: | ---: | ---: |
-| **Bypassarr** | **442 ms** | **790 ms** | 20 of 20 |
-| FlareSolverr | 1,141 ms | 1,277 ms | 20 of 20 |
-| Byparr | 2,934 ms | 3,025 ms | 20 of 20 |
-
-Raw records: [Bypassarr](../bench/results/2026-12-23-baseline-bypassarr.jsonl), [FlareSolverr](../bench/results/2026-12-23-baseline-flaresolverr.jsonl), [Byparr](../bench/results/2026-12-23-baseline-byparr.jsonl).
-
-## Public demo comparison
-
-Fresh comparison on December 23, 2026: one request per public demo, a fresh container per demo, and the three services run one at a time on the same machine. All services returned the expected content on both pages.
-
-| Service | cloudflare-challenge | cf-antibot |
-| --- | ---: | ---: |
-| **Bypassarr** | **6.37 s** | **6.16 s** |
-| Byparr | 10.05 s | 7.55 s |
-| FlareSolverr | 11.96 s | 11.90 s |
-
-The raw records are [Bypassarr](../bench/results/2026-12-23-fresh-bypassarr.jsonl), [Byparr](../bench/results/2026-12-23-fresh-byparr.jsonl) and [FlareSolverr](../bench/results/2026-12-23-fresh-flaresolverr.jsonl). These are single fresh-container runs, not medians. Network conditions and site behavior vary, so these times describe that run only. An earlier three-attempt comparison is archived under [bench/results/challenges](../bench/results/challenges).
-
-## Test setup and data
-
-The [published image measurements](../bench/results/3.9.3-published.txt) used `ghcr.io/ooflyeyesoo/bypassarr:3.9.3` on Linux amd64 with Chrome 159.0.8154.112 and nodriver 0.50.99. Docker limited the container to two CPUs, 3 GiB of memory and 1 GiB of shared memory. The local tests used loopback pages with external networking disabled and excluded one warm-up request.
-
-[Two-hour test data](../bench/results/3.9.3-soak.jsonl) · [Candidate load test](../bench/results/3.9.3-load.txt) · [Full results archive](../bench/results/README.md)
+- `WARM_POOL_SIZE=1` is the default because doubling to `pool=2` added `~365 MiB` idle RAM for negligible stateless gain in `fast-mode`.
+- `HTTP_PROBE_FIRST=true` skips the browser when a response has no challenge markers, so bare client-side JS pages (e.g. `docker_javascript.py` `/ready` returning raw `<main>pending</main>`) are not executed unless a browser session/challenge triggers.
+- Skipping Camoucat's throwaway headless Linux GPU probe (when no `DISPLAY` or `/dev/dri/renderD*` is present) saved **`~6.0 s`** on startup; set `CAMOUCAT_GPU_PROBE=true` to force it.
+- Unit tests (`4e8ba5ee34bc`): **`505 tests in 8.233s — OK (skipped=1)`**.

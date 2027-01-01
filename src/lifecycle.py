@@ -55,6 +55,14 @@ def mark(stage):
         timings.switch(stage)
 
 
+def record_preparation(tab):
+    """Attach overlapping creation durations to the checkout that received this tab."""
+    timings = _current.get()
+    durations = getattr(tab, 'preparation_times', None)
+    if timings is not None and isinstance(durations, tuple):
+        timings.elapsed['background_context'], timings.elapsed['background_page'] = durations
+
+
 def cleanup_failed():
     timings = _current.get()
     if timings is not None:

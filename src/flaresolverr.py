@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 import os
@@ -33,6 +34,34 @@ class JSONErrorBottle(Bottle):
 app = JSONErrorBottle()
 
 
+def _authorized() -> bool:
+    """Opt-in token check for /v1 and /stats (disabled when env var is unset)."""
+    token = os.environ.get('BYPASSARR_API_TOKEN', '')
+    if not token:
+        return True
+    if not token.strip():
+        return False
+    auth = request.headers.get('Authorization', '')
+    presented = ''
+    if auth:
+        if auth.lower().startswith('bearer '):
+            presented = auth[7:].strip()
+        if not presented:
+            return False
+    else:
+        presented = request.headers.get('X-API-Key', '').strip()
+    if not presented:
+        return False
+    return hmac.compare_digest(presented.encode('utf-8'), token.encode('utf-8'))
+
+
+def _unauthorized_response():
+    response.status = 401
+    response.set_header('WWW-Authenticate', 'Bearer')
+    response.content_type = 'application/json'
+    return json.dumps({'status': 'error', 'message': 'Unauthorized'})
+
+
 @app.route('/')
 def index():
     """
@@ -52,11 +81,22 @@ def health():
     return utils.object_to_dict(res)
 
 
+@app.route('/ready')
+def ready():
+    """Readiness probe: event loop, concurrency, and warm-pool status."""
+    status = flaresolverr_service.get_readiness()
+    response.status = 200 if status.get('ready') else 503
+    response.content_type = 'application/json'
+    return json.dumps(status)
+
+
 @app.post('/v1')
 def controller_v1():
     """
     Controller v1
     """
+    if not _authorized():
+        return _unauthorized_response()
     data = request.json
     if not isinstance(data, dict):
         data = {}
@@ -78,8 +118,10 @@ def controller_v1():
 def stats():
     """
     Lightweight HTML dashboard (or JSON with ?format=json): request counts,
-    cache size, uptime, and the running Chrome / nodriver versions.
+    cache size, uptime, and the running Camoucat engine version.
     """
+    if not _authorized():
+        return _unauthorized_response()
     from html import escape
     s = flaresolverr_service.get_stats()
     if request.query.get('format') == 'json':
@@ -139,6 +181,10 @@ def stats():
         f'<div class="recent">{recent_html}</div>'
     )
 
+    wp = s.get('warm_pool') or {}
+    wp_text = (f"{wp.get('ready', 0)}/{wp.get('size', 0)} ready · "
+               f"{wp.get('busy', 0)} busy · {wp.get('launching', 0)} launching"
+               if wp.get('enabled') else 'disabled')
     response.content_type = 'text/html; charset=utf-8'
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -188,8 +234,9 @@ border-radius:6px;padding:2px 8px;font-size:11px;font-family:ui-monospace,monosp
 <div><span>Uptime</span><span><code>{escape(uptime)}</code></span></div>
 <div><span>Cached domains</span><span><code>{s['cache_size']}</code> (TTL {s['cache_ttl_seconds']}s)</span></div>
 <div><span>Concurrency</span><span><code>{s['active_solves']}</code> active / <code>{s['max_concurrent'] or '&#8734;'}</code> max · peak <code>{s['peak_concurrent']}</code></span></div>
-<div><span>Chrome</span><span><code>{escape(s['chrome_version'])}</code></span></div>
-<div><span>nodriver</span><span><code>{escape(s['nodriver_version'])}</code></span></div>
+<div><span>Warm pool</span><span><code>{escape(wp_text)}</code></span></div>
+<div><span>Response cache</span><span><code>{s.get('response_cache_size', 0)}</code> entries · <code>{s.get('response_cache_hits', 0)}</code> hits / <code>{s.get('response_cache_misses', 0)}</code> misses</span></div>
+<div><span>Engine (Camoucat)</span><span><code>{escape(s['engine_version'])}</code></span></div>
 <div><span>Bypassarr</span><span><code>{escape(s['flaresolverr_version'])}</code></span></div>
 </div>
 {failures_html}
@@ -203,7 +250,13 @@ def serve_until_stopped(handler, host, port):
     from waitress.server import BaseWSGIServer
 
     channels = {}
+    default_threads = max(8, (flaresolverr_service.MAX_CONCURRENT_SOLVES or 4) * 4)
+    try:
+        threads = max(4, int(os.environ.get('WAITRESS_THREADS', default_threads)))
+    except ValueError:
+        threads = default_threads
     server = create_server(handler, host=host, port=port, map=channels,
+                           threads=threads,
                            asyncore_use_poll=True,
                            # Waitress uses an exclusive length limit.
                            max_request_body_size=BaseRequest.MEMFILE_MAX + 1)
@@ -234,10 +287,13 @@ def serve_until_stopped(handler, host, port):
         storage = flaresolverr_service.SESSIONS_STORAGE
         deadline = time.monotonic() + 6
         for sid in storage.session_ids():
-            try:
-                storage.destroy(sid, deadline=deadline)
-            except TimeoutError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
+            try:
+                storage.destroy(sid, deadline=time.monotonic() + min(1.5, remaining))
+            except TimeoutError:
+                continue
 
 
 if __name__ == "__main__":
@@ -254,8 +310,9 @@ if __name__ == "__main__":
     # fix ssl certificates for compiled binaries
     # https://github.com/pyinstaller/pyinstaller/issues/7229
     # https://stackoverflow.com/q/55736855
-    os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
-    os.environ["SSL_CERT_FILE"] = certifi.where()
+    ca_bundle = certifi.where()
+    os.environ["REQUESTS_CA_BUNDLE"] = ca_bundle
+    os.environ["SSL_CERT_FILE"] = ca_bundle
 
     # validate configuration
     log_level = os.environ.get('LOG_LEVEL', 'info').upper()
@@ -294,23 +351,44 @@ if __name__ == "__main__":
 
     # disable warning traces from urllib3
     logging.getLogger('urllib3').setLevel(logging.ERROR)
-    logging.getLogger('nodriver').setLevel(logging.WARNING)
 
     logging.info(f'Bypassarr {utils.get_flaresolverr_version()}')
     logging.debug('Debug log enabled')
+    if (not os.environ.get('BYPASSARR_API_TOKEN')
+            and server_host not in ('127.0.0.1', '::1', 'localhost')):
+        logging.warning('BYPASSARR_API_TOKEN is unset while HOST=%s; keep port %s private.',
+                        server_host, server_port)
 
     # Get current OS for global variable
     utils.get_current_platform()
 
-    # test browser installation
-    flaresolverr_service.test_browser_installation()
+    # test browser installation and reuse its launched browser for the warm pool
+    startup_proxy = None
+    if env_proxy_url is not None:
+        startup_proxy = {"url": env_proxy_url}
+        if env_proxy_username is not None or env_proxy_password is not None:
+            startup_proxy["username"] = env_proxy_username
+            startup_proxy["password"] = env_proxy_password
+    flaresolverr_service.test_browser_installation(
+        seed_warm_pool=os.environ.get('WARM_BROWSER', 'true').lower() != 'false',
+        proxy=startup_proxy,
+    )
+
+    # restore unexpired anonymous cookie cache entries if COOKIE_CACHE_FILE is set
+    loaded_cookies = flaresolverr_service._load_cookie_cache()
+    if loaded_cookies:
+        logging.info('Loaded %d cached origin(s) from COOKIE_CACHE_FILE', loaded_cookies)
 
     # start bootle plugins
     # plugin order is important
     app.install(logger_plugin)
     app.install(error_plugin)
     prometheus_plugin.setup()
-    app.install(prometheus_plugin.prometheus_plugin)
+    if prometheus_plugin.PROMETHEUS_ENABLED:
+        app.install(prometheus_plugin.prometheus_plugin)
+
+    # pre-import curl_cffi off the boot path when HTTP_PROBE_FIRST=true
+    flaresolverr_service.warm_http_probe()
 
     # start webserver
     # default server 'wsgiref' does not support concurrent requests

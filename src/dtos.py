@@ -55,7 +55,8 @@ class V1RequestBase(object):
     tabs_till_verify : int = None
 
     def __init__(self, _dict):
-        self.__dict__.update(_dict)
+        self.__dict__.update({k: v for k, v in _dict.items()
+                              if not (isinstance(k, str) and k.startswith('__'))})
         if self.disableMedia is None and self.blockMedia is not None:
             self.disableMedia = self.blockMedia
 

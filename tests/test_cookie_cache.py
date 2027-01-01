@@ -530,10 +530,8 @@ class StatsLockTest(unittest.TestCase):
         self.rec.entered = 0
         with mock.patch.object(svc.utils, 'get_flaresolverr_version',
                                return_value='v'), \
-             mock.patch.object(svc.utils, 'get_chrome_version',
-                               return_value='c'), \
-             mock.patch.object(svc.utils, 'get_nodriver_version',
-                               return_value='n'):
+             mock.patch.object(svc.utils, 'get_engine_version',
+                               return_value='camoucat 0.5.12'):
             stats = svc.get_stats()
         self.assertGreaterEqual(self.rec.entered, 1,
                                 'get_stats must take _cache_lock')
@@ -548,10 +546,8 @@ class StatsLockTest(unittest.TestCase):
         self.rec.entered = 0
         with mock.patch.object(svc.utils, 'get_flaresolverr_version',
                                return_value='v'), \
-             mock.patch.object(svc.utils, 'get_chrome_version',
-                               return_value='c'), \
-             mock.patch.object(svc.utils, 'get_nodriver_version',
-                               return_value='n'):
+             mock.patch.object(svc.utils, 'get_engine_version',
+                               return_value='camoucat 0.5.12'):
             svc.get_stats()
         stats_entries = self.rec.entered
 

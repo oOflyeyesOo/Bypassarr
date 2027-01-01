@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 from time import perf_counter
@@ -39,7 +40,8 @@ def _ensure_event_loop():
 
 
 def run_async(coro, timeout=None):
-    _ensure_event_loop()
+    if _loop is None:
+        _ensure_event_loop()
     if timeout is not None:
         coro = asyncio.wait_for(coro, timeout)
     future = asyncio.run_coroutine_threadsafe(coro, _loop)
@@ -59,11 +61,10 @@ def get_config_disable_media() -> bool:
 
 
 ENGINE_VERSION = None
-NODRIVER_VERSION = None
 
 
-def get_chrome_version() -> str:
-    """Compatibility name: report the Camoucat engine version (cached)."""
+def get_engine_version() -> str:
+    """Return the installed Camoucat engine version (cached)."""
     global ENGINE_VERSION
     if ENGINE_VERSION is not None:
         return ENGINE_VERSION
@@ -75,17 +76,9 @@ def get_chrome_version() -> str:
     return ENGINE_VERSION
 
 
-def get_nodriver_version() -> str:
-    """Return the installed nodriver package version (cached)."""
-    global NODRIVER_VERSION
-    if NODRIVER_VERSION is not None:
-        return NODRIVER_VERSION
-    try:
-        import importlib.metadata
-        NODRIVER_VERSION = importlib.metadata.version('nodriver')
-    except Exception:
-        NODRIVER_VERSION = 'unknown'
-    return NODRIVER_VERSION
+def get_chrome_version() -> str:
+    """Compatibility alias for get_engine_version (Camoucat, not Chrome)."""
+    return get_engine_version()
 
 
 def get_flaresolverr_version() -> str:
@@ -131,14 +124,28 @@ def _fingerprint_path() -> Path:
 
 def _generate_fingerprint() -> dict:
     from camoucat.fingerprints import generate_fingerprint
+    if sys.platform.startswith('linux'):
+        return generate_fingerprint(os='linux')
     return generate_fingerprint()
+
+
+_PINNED_FP_CACHE = {}
+_PINNED_FP_LOCK = threading.Lock()
 
 
 def _pinned_fingerprint() -> dict:
     """Load the saved identity, or generate and persist one on first use."""
     path = _fingerprint_path()
+    key = str(path)
+    with _PINNED_FP_LOCK:
+        cached = _PINNED_FP_CACHE.get(key)
+        if cached is not None:
+            return cached
     try:
-        return json.loads(path.read_text(encoding='utf-8'))
+        fingerprint = json.loads(path.read_text(encoding='utf-8'))
+        with _PINNED_FP_LOCK:
+            _PINNED_FP_CACHE[key] = fingerprint
+        return fingerprint
     except (OSError, ValueError):
         pass
     fingerprint = _generate_fingerprint()
@@ -147,10 +154,13 @@ def _pinned_fingerprint() -> dict:
         path.write_text(json.dumps(fingerprint), encoding='utf-8')
     except OSError as exc:
         logging.warning('Could not persist fingerprint to %s: %s', path, exc)
+    with _PINNED_FP_LOCK:
+        _PINNED_FP_CACHE[key] = fingerprint
     return fingerprint
 
 
 _EXIT_GEO_CACHE = {}
+_EXIT_GEO_CACHE_LOCK = threading.Lock()
 _EXIT_GEO_CACHE_MAX = 128
 _LOCAL_PROXY_HOSTS = {'localhost', '127.0.0.1', '::1'}
 
@@ -205,15 +215,17 @@ def _resolve_exit_geo(proxy: dict):
 def _pinned_exit_geo(proxy: dict):
     """Resolve once per egress and pin it for this process; failures retry."""
     key = _proxy_egress_key(proxy)
-    cached = _EXIT_GEO_CACHE.get(key)
-    if cached is not None:
-        return dict(cached)
+    with _EXIT_GEO_CACHE_LOCK:
+        cached = _EXIT_GEO_CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
     geo = _resolve_exit_geo(proxy)
     if geo is None:
         return None
-    if len(_EXIT_GEO_CACHE) >= _EXIT_GEO_CACHE_MAX:
-        _EXIT_GEO_CACHE.pop(next(iter(_EXIT_GEO_CACHE)))
-    _EXIT_GEO_CACHE[key] = dict(geo)
+    with _EXIT_GEO_CACHE_LOCK:
+        if len(_EXIT_GEO_CACHE) >= _EXIT_GEO_CACHE_MAX:
+            _EXIT_GEO_CACHE.pop(next(iter(_EXIT_GEO_CACHE)))
+        _EXIT_GEO_CACHE[key] = dict(geo)
     return dict(geo)
 
 
@@ -232,11 +244,68 @@ def _geo_launch_options(geo, language) -> dict:
     return options
 
 
-async def get_browser(proxy: dict = None):
+def _normalize_locale(raw):
+    """Map POSIX LANG (e.g. 'en_US.UTF-8') to a BCP-47 tag; ignore 'C'/'POSIX'."""
+    if not raw:
+        return None
+    base = raw.split('.', 1)[0].split('@', 1)[0].strip()
+    if not base or base.upper() in ('C', 'POSIX'):
+        return None
+    return base.replace('_', '-')
+
+
+def _skip_host_gpu_probe_allowed() -> bool:
+    """True when headless Linux has no display or DRM render node to probe.
+
+    In headless containers without a GPU or DISPLAY, camoucore's child-process
+    WebGL probe launches a throwaway Firefox (~6s) only to return None.
+    Set CAMOUCAT_GPU_PROBE=true to force the probe anyway.
+    """
+    if os.environ.get('CAMOUCAT_GPU_PROBE', '').lower() == 'true':
+        return False
+    if not sys.platform.startswith('linux') or not get_config_headless():
+        return False
+    if os.environ.get('DISPLAY'):
+        return False
+    try:
+        dri = Path('/dev/dri')
+        if dri.is_dir() and any(dri.glob('renderD*')):
+            return False
+    except OSError:
+        pass
+    return True
+
+
+_GPU_PROBE_PRIMED = False
+
+
+def _prime_headless_gpu_probe() -> None:
+    """Skip camoucore's redundant ~6s GPU probe when no GPU/display exists."""
+    global _GPU_PROBE_PRIMED
+    if _GPU_PROBE_PRIMED or not _skip_host_gpu_probe_allowed():
+        return
+    _GPU_PROBE_PRIMED = True
+    try:
+        import camoucore.camoucat.host_rendering as hr
+        if callable(getattr(hr, '_probe_host_gpu', None)):
+            hr._probe_host_gpu = lambda *args, **kwargs: None
+            logging.debug('Skipped headless host GPU probe (no DISPLAY or /dev/dri/renderD*)')
+    except Exception:
+        pass
+
+
+def share_rotation_driver():
+    return (os.getenv('WARM_POOL_SHARE_DRIVER', 'false').lower() == 'true'
+            and os.getenv('WARM_POOL_ROTATE', 'false').lower() == 'true'
+            and os.getenv('WARM_POOL_SIZE', '1').strip() in ('2', '3', '4', '5', '6', '7', '8'))
+
+
+async def get_browser(proxy: dict = None, *, shared_driver=False):
     """Launch a browser with the active engine and return (browser, tab)."""
     started = perf_counter()
     logging.debug('Launching web browser...')
 
+    _prime_headless_gpu_probe()
     from camoucat import DefaultAddons
 
     launch_options = {
@@ -245,8 +314,11 @@ async def get_browser(proxy: dict = None):
         'exclude_addons': [DefaultAddons.UBO],
     }
     context_options = {'viewport': {'width': 1920, 'height': 1080}}
+    if os.environ.get('ALLOW_PRIVATE_URLS', 'false').lower() != 'true':
+        # Service Workers bypass Playwright's page.route() SSRF guard.
+        context_options['service_workers'] = 'block'
 
-    language = os.environ.get('LANG', None)
+    language = _normalize_locale(os.environ.get('LANG', None))
     if language is not None:
         launch_options['locale'] = language
 
@@ -256,9 +328,49 @@ async def get_browser(proxy: dict = None):
         'dom.security.https_first': False,
         'browser.tabs.remote.useCrossOriginOpenerPolicy': False,
         'browser.tabs.remote.useCrossOriginEmbedderPolicy': False,
+        'devtools.jsonview.enabled': False,
+        # Speed & RAM tuning for ephemeral headless containers (no fingerprint impact).
+        'browser.cache.disk.enable': False,
+        'browser.cache.memory.capacity': 16384,
+        'browser.sessionstore.enabled': False,
+        'browser.sessionstore.resume_from_crash': False,
+        'dom.ipc.processPrelaunch.enabled': False,
+        'dom.ipc.keepProcessesAlive.web': 0,
+        'accessibility.force_disabled': 1,
+        'browser.safebrowsing.malware.enabled': False,
+        'browser.safebrowsing.phishing.enabled': False,
+        'browser.safebrowsing.downloads.enabled': False,
+        'browser.safebrowsing.downloads.remote.enabled': False,
+        'toolkit.telemetry.enabled': False,
+        'datareporting.healthreport.uploadEnabled': False,
+        'datareporting.policy.dataSubmissionEnabled': False,
+        'extensions.update.enabled': False,
+        'extensions.getAddons.cache.enabled': False,
+        'places.history.enabled': False,
+        'browser.formfill.enable': False,
+        'network.predictor.enabled': False,
+        'network.http.speculative-parallel-limit': 0,
+        'network.prefetch-next': False,
+        'network.dns.disablePrefetch': True,
+        'browser.urlbar.speculativeConnect.enabled': False,
+        'media.autoplay.default': 5,
     }
     if USER_AGENT is not None:
         firefox_prefs['general.useragent.override'] = USER_AGENT
+    if (shared_driver and os.getenv('WARM_POOL_SHARE_BROWSER', 'false').lower() == 'true'
+            and os.getenv('WARM_POOL_REUSE_WINDOW', 'false').lower() != 'true'):
+        raise ValueError('Sharing Firefox requires window reuse')
+    if shared_driver and os.getenv('WARM_POOL_REUSE_WINDOW', 'false').lower() == 'true':
+        if not Path('/app/.window-adapter').is_file():
+            raise RuntimeError('Window reuse needs an image built with FIREFOX_WINDOW_REUSE=true')
+        firefox_prefs['bypassarr.reuseWindow'] = True
+        if os.getenv('WARM_POOL_SHARE_BROWSER', 'false').lower() == 'true':
+            if not share_rotation_driver() or os.getenv('WARM_POOL_SIZE', '').strip() != '2':
+                raise ValueError('Sharing Firefox requires two rotating slots with a shared driver')
+            firefox_prefs['bypassarr.shareBrowser'] = True
+            # Anonymous rotating windows never restore closed tabs or windows.
+            firefox_prefs['browser.sessionstore.max_tabs_undo'] = 0
+            firefox_prefs['browser.sessionstore.max_windows_undo'] = 0
     launch_options['firefox_user_prefs'] = firefox_prefs
 
     if os.environ.get('IGNORE_CERTIFICATE_ERRORS', 'false').lower() == 'true':
@@ -284,7 +396,10 @@ async def get_browser(proxy: dict = None):
         context_options=context_options,
     )
     try:
-        await browser.start()
+        if shared_driver:
+            await browser.start(shared_driver=True)
+        else:
+            await browser.start()
         logging.debug('Browser startup driver_start_ms=%.1f',
                       (perf_counter() - started) * 1000)
         return browser, browser.main_tab
@@ -308,6 +423,28 @@ def get_chrome_exe_path():
     return None
 
 
+def launch_and_get_user_agent(proxy: dict = None):
+    """Launch a browser, capture its User-Agent, and return (ua, browser, tab)."""
+    global USER_AGENT
+    if share_rotation_driver():
+        browser, tab = run_async(get_browser(proxy, shared_driver=True), timeout=60)
+    else:
+        browser, tab = run_async(get_browser(proxy) if proxy is not None else get_browser(), timeout=60)
+    try:
+        ua = None
+        try:
+            ua = run_async(tab.evaluate("navigator.userAgent"), timeout=5)
+        except Exception as e:
+            logging.debug("navigator.userAgent failed, falling back to browser version: %s", e)
+        if not ua:
+            ua = browser.version
+        USER_AGENT = re.sub('HEADLESS', '', ua, flags=re.IGNORECASE)
+        return USER_AGENT, browser, tab
+    except Exception:
+        run_async(close_browser(browser))
+        raise
+
+
 def get_user_agent() -> str:
     global USER_AGENT
     if USER_AGENT is not None:
@@ -319,16 +456,8 @@ def get_user_agent() -> str:
 
     browser = None
     try:
-        browser, tab = run_async(get_browser(), timeout=60)
-        ua = None
-        try:
-            ua = run_async(tab.evaluate("navigator.userAgent"), timeout=5)
-        except Exception as e:
-            logging.debug("navigator.userAgent failed, falling back to browser version: %s", e)
-        if not ua:
-            ua = browser.version
-        USER_AGENT = re.sub('HEADLESS', '', ua, flags=re.IGNORECASE)
-        return USER_AGENT
+        ua, browser, _ = launch_and_get_user_agent()
+        return ua
     except Exception as e:
         raise Exception("Error getting browser User-Agent. " + str(e))
     finally:
@@ -336,7 +465,19 @@ def get_user_agent() -> str:
             run_async(close_browser(browser))
 
 
+def _to_plain(obj):
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    if isinstance(obj, dict):
+        return {k: _to_plain(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_plain(v) for v in obj]
+    if hasattr(obj, '__dict__'):
+        return {k: _to_plain(v) for k, v in obj.__dict__.items()}
+    return obj
+
+
 def object_to_dict(_object):
-    json_dict = json.loads(json.dumps(_object, default=lambda o: o.__dict__))
+    plain = _to_plain(_object)
     # remove hidden fields
-    return {k: v for k, v in json_dict.items() if not k.startswith('__')}
+    return {k: v for k, v in plain.items() if not k.startswith('__')}

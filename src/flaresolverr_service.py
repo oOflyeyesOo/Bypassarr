@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import contextlib
 import copy
 import ipaddress
@@ -710,10 +711,9 @@ MAX_RESPONSE_CACHE_BODY_BYTES = int(os.environ.get('MAX_RESPONSE_CACHE_BODY_BYTE
 MAX_RESPONSE_CACHE_TOTAL_BYTES = int(os.environ.get('MAX_RESPONSE_CACHE_TOTAL_BYTES', str(64 * 1024 * 1024)))
 RESPONSE_CACHE_TTL = int(os.environ.get('RESPONSE_CACHE_TTL', '1740'))
 
-_response_cache = {}
+_response_cache = collections.OrderedDict()
 response_cache = _response_cache
 _response_cache_lock = threading.Lock()
-_response_cache_lru = {}
 _response_cache_total_bytes = 0
 _metrics.setdefault('response_cache_hits', 0)
 _metrics.setdefault('response_cache_misses', 0)
@@ -877,12 +877,6 @@ def _response_entry_size(entry) -> int:
 
 def _response_cache_sync_locked():
     global _response_cache_total_bytes
-    for key in list(_response_cache_lru.keys()):
-        if key not in _response_cache:
-            _response_cache_lru.pop(key, None)
-    for key in list(_response_cache.keys()):
-        if key not in _response_cache_lru:
-            _response_cache_lru[key] = True
     _response_cache_total_bytes = sum(int(e.get('size', 0)) for e in _response_cache.values())
     return _response_cache_total_bytes
 
@@ -947,16 +941,11 @@ def _cache_response(req, res, cache_key=None) -> None:
         removed = _response_cache.pop(key, None)
         if removed is not None:
             _response_cache_total_bytes = max(0, _response_cache_total_bytes - int(removed.get('size', 0)))
-        _response_cache_lru.pop(key, None)
         _response_cache[key] = entry
-        _response_cache_lru[key] = True
+        _response_cache.move_to_end(key)
         _response_cache_total_bytes += entry['size']
         while _response_cache and (len(_response_cache) > max_entries or _response_cache_total_bytes > max_total):
-            oldest = next(iter(_response_cache_lru), None)
-            if oldest is None:
-                break
-            evicted = _response_cache.pop(oldest, None)
-            _response_cache_lru.pop(oldest, None)
+            _, evicted = _response_cache.popitem(last=False)
             if evicted is not None:
                 _response_cache_total_bytes = max(0, _response_cache_total_bytes - int(evicted.get('size', 0)))
 
@@ -978,13 +967,11 @@ def _lookup_cached_response(req, count_metrics=True, cache_key=None):
             miss = True
         elif (time.monotonic() - entry['timestamp']) >= ttl:
             evicted = _response_cache.pop(key, None)
-            _response_cache_lru.pop(key, None)
             if evicted is not None:
                 _response_cache_total_bytes = max(0, _response_cache_total_bytes - int(evicted.get('size', 0)))
             miss = True
         else:
-            _response_cache_lru.pop(key, None)
-            _response_cache_lru[key] = True
+            _response_cache.move_to_end(key)
             snapshot = {
                 'url': entry['url'],
                 'status': entry['status'],
@@ -1025,7 +1012,6 @@ def _pop_cached_response(req) -> None:
         for key in list(_response_cache.keys()):
             if isinstance(key, tuple) and len(key) >= 4 and key[2] == norm_url and key[3] == proxy_identity:
                 _response_cache.pop(key, None)
-                _response_cache_lru.pop(key, None)
         _response_cache_sync_locked()
 
 
@@ -1239,8 +1225,21 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
 # marker, an error status, a request carrying identity or asking for a
 # screenshot/session/wait - falls through to the real browser.
 HTTP_PROBE_FIRST = os.environ.get('HTTP_PROBE_FIRST', 'false').lower() == 'true'
+CLEARANCE_REPLAY = os.environ.get('CLEARANCE_REPLAY', 'true').lower() == 'true'
 HTTP_PROBE_TIMEOUT = int(os.environ.get('HTTP_PROBE_TIMEOUT', '10'))
 HTTP_PROBE_IMPERSONATE = 'firefox'
+
+
+def _probe_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    # libcurl treats a timeout rounded down to zero milliseconds as unlimited.
+    if remaining < 0.001:
+        raise TimeoutError('HTTP probe deadline exhausted')
+    return remaining
+
+
+class _CredentialedProbeResponse(V1ResponseBase):
+    """Internal provenance marker. Do not share this body through the anonymous cache."""
 
 _PROBE_CHALLENGE_MARKERS = (
     'just a moment',
@@ -1333,37 +1332,115 @@ def _read_cffi_body_capped(resp, max_bytes: int) -> str:
     return text
 
 
+def _resolve_probe_pin(url: str):
+    """Resolve and SSRF-validate a probe hop, returning (host, port, addr) or None.
+
+    Returns None for IP literals (no DNS lookup) or when ALLOW_PRIVATE_URLS is True.
+    Every returned IP is checked so mixed public/private DNS responses are rejected.
+    """
+    if ALLOW_PRIVATE_URLS:
+        return None
+    parsed = urlparse(url)
+    host = (parsed.hostname or '').rstrip('.').lower()
+    if not host:
+        raise Exception("[invalid_url] URL host is missing.")
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    port = parsed.port or (443 if parsed.scheme.lower() == 'https' else 80)
+    try:
+        addrinfo = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise Exception("[invalid_url] Could not resolve URL host.")
+    if not addrinfo:
+        raise Exception("[invalid_url] Could not resolve URL host.")
+    chosen = None
+    for family, _, _, _, sockaddr in addrinfo:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            continue
+        resolved = ipaddress.ip_address(sockaddr[0])
+        if _is_blocked_ip_address(resolved):
+            raise Exception("[invalid_url] Private or local network URLs are not allowed.")
+        if chosen is None:
+            raw_ip = str(resolved)
+            chosen = f'[{raw_ip}]' if ':' in raw_ip else raw_ip
+    if chosen is None:
+        raise Exception("[invalid_url] Could not resolve URL host.")
+    return (host, port, chosen)
+
+
+def _cffi_setopt_resolve(session, entries):
+    """Apply CURLOPT_RESOLVE entries on a real curl_cffi Session, ignoring mock sessions."""
+    if session is None or not entries:
+        return False
+    curl_handle = getattr(session, 'curl', None)
+    setopt = getattr(curl_handle, 'setopt', None)
+    if not callable(setopt):
+        return False
+    try:
+        from curl_cffi import CurlOpt
+        setopt(CurlOpt.RESOLVE, list(entries))
+        return True
+    except Exception:
+        return False
+
+
 def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float):
     """Fetch via curl_cffi (Firefox TLS/HTTP2 fingerprint) with SSRF redirect checks.
 
-    Reuses a per-worker Session for TCP/TLS keep-alive while clearing cookies
-    before and after every request so anonymous probes never share cookies.
-    Strips any Cookie header before following a cross-origin redirect.
+    Reuses a per-worker Session for TCP/TLS keep-alive while pinning each
+    validated hostname resolution via CURLOPT_RESOLVE (closing DNS-rebinding
+    TOCTOU) and clearing cookies before and after every request so anonymous
+    probes never share cookies. Strips any Cookie header before following a
+    cross-origin redirect.
     """
     _validate_request_url(url)
+    deadline = time.monotonic() + timeout
     from curl_cffi import requests as creq
     from urllib.parse import urljoin
 
     session = _get_probe_cffi_session(creq)
     getter = session.get if session is not None else creq.get
+    options = getattr(session, 'curl_options', None)
+    timeout_opt = None
+    try:
+        from curl_cffi import CurlOpt
+        timeout_opt = getattr(CurlOpt, 'TIMEOUT_MS', None)
+    except Exception:
+        timeout_opt = None
+    use_transfer_limit = timeout_opt is not None and isinstance(options, dict)
+    missing = object()
+    previous_limit = options.get(timeout_opt, missing) if use_transfer_limit else missing
     max_bytes = _response_cache_cap('MAX_RESPONSE_CACHE_BODY_BYTES', 3 * 1024 * 1024)
     start_origin, _ = _origin_and_host(url)
     headers = dict(probe_headers)
     current = url
+    pinned_hosts = set()
     try:
         for _ in range(6):
+            remaining = _probe_remaining(deadline)
             if not _clear_cffi_cookies(session):
                 session = None
                 getter = creq.get
+            pin = _resolve_probe_pin(current)
+            if pin is not None and session is not None:
+                pin_host, pin_port, pin_addr = pin
+                if _cffi_setopt_resolve(session, [f'+{pin_host}:{pin_port}:{pin_addr}']):
+                    pinned_hosts.add((pin_host, pin_port))
+            if use_transfer_limit:
+                options[timeout_opt] = int(remaining * 1000)
             req_kwargs = dict(
                 headers=headers,
                 impersonate=HTTP_PROBE_IMPERSONATE,
-                timeout=timeout,
+                timeout=remaining,
                 allow_redirects=False,
             )
             if session is not None:
                 req_kwargs['stream'] = True
             resp = getter(current, **req_kwargs)
+            _probe_remaining(deadline)
             status = int(resp.status_code)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             if status in (301, 302, 303, 307, 308):
@@ -1396,6 +1473,13 @@ def _probe_fetch_curl_cffi(url: str, probe_headers: dict, timeout: float):
                 raw_set_cookies = [resp_headers['set-cookie']]
             return status, body, resp_headers, str(resp.url or current), raw_set_cookies
     finally:
+        if use_transfer_limit:
+            if previous_limit is missing:
+                options.pop(timeout_opt, None)
+            else:
+                options[timeout_opt] = previous_limit
+        if pinned_hosts and session is not None:
+            _cffi_setopt_resolve(session, [f'-{h}:{p}' for h, p in pinned_hosts])
         _clear_cffi_cookies(session)
     raise Exception('Too many redirects during HTTP probe')
 
@@ -1417,18 +1501,21 @@ def _new_probe_opener():
 def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
     """Reuse TLS configuration per worker, without a cookie jar or shared headers."""
     _validate_request_url(url)
+    deadline = time.monotonic() + timeout
     import urllib.request
 
     opener = getattr(_probe_worker, 'opener', None)
     if opener is None:
         _probe_worker.opener = opener = _new_probe_opener()
     max_bytes = _response_cache_cap('MAX_RESPONSE_CACHE_BODY_BYTES', 3 * 1024 * 1024)
-    with opener.open(urllib.request.Request(url, headers=probe_headers), timeout=timeout) as resp:
+    with opener.open(urllib.request.Request(url, headers=probe_headers), timeout=_probe_remaining(deadline)) as resp:
+        _probe_remaining(deadline)
         status = resp.status
         charset = resp.headers.get_content_charset() or 'utf-8'
         raw = resp.read(max_bytes + 1)
         if len(raw) > max_bytes:
             raise Exception('HTTP probe response exceeded size cap')
+        _probe_remaining(deadline)
         body = raw.decode(charset, 'replace')
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
         final_url = resp.geturl()
@@ -1437,8 +1524,8 @@ def _probe_fetch_urllib(url: str, probe_headers: dict, timeout: float):
 
 
 def warm_http_probe() -> None:
-    """Pre-import curl_cffi off the startup path when HTTP_PROBE_FIRST=true."""
-    if not HTTP_PROBE_FIRST:
+    """Pre-import curl_cffi off the startup path when probing or replay is enabled."""
+    if not (HTTP_PROBE_FIRST or CLEARANCE_REPLAY):
         return
 
     def _preload():
@@ -1465,6 +1552,35 @@ def _cached_clearance_header(url: str, ua: str):
     return None
 
 
+_SPA_ROOT_RE = re.compile(
+    r'(<div[^>]+id=["\'](?:root|app|__next|__nuxt)["\']|<app-root\b|data-reactroot\b)',
+    re.I,
+)
+_BODY_RE = re.compile(r'<body[^>]*>(.*?)</body>', re.I | re.S)
+_NON_VISIBLE_RE = re.compile(r'<(script|style|noscript)[^>]*>.*?</\1>', re.I | re.S)
+_TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _looks_like_spa_shell(body: str, headers: dict) -> bool:
+    """True when an HTML response looks like an unrendered JS/SPA shell."""
+    ctype = str((headers or {}).get('content-type', '')).lower()
+    if ctype and 'html' not in ctype:
+        return False
+    sample = (body or '')[:200000]
+    lower = sample.lower()
+    if '<script' not in lower:
+        return False
+    if 'you need to enable javascript to run this app' in lower:
+        return True
+    if not _SPA_ROOT_RE.search(sample):
+        return False
+    body_match = _BODY_RE.search(sample)
+    inner = body_match.group(1) if body_match else sample
+    visible = _TAG_RE.sub(' ', _NON_VISIBLE_RE.sub(' ', inner))
+    visible = ' '.join(visible.split())
+    return len(visible) < 150
+
+
 def _probe_without_browser(req: V1RequestBase):
     """Return a full V1 response if a fast HTTP GET already has the page, else None.
 
@@ -1487,7 +1603,11 @@ def _probe_without_browser(req: V1RequestBase):
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': os.environ.get('LANG', 'en-US,en;q=0.9').split('.')[0].replace('_', '-'),
         }
-        clearance_hdr = _cached_clearance_header(req.url, ua) if _is_anonymous_request(req) else None
+        clearance_hdr = (
+            _cached_clearance_header(req.url, ua)
+            if (CLEARANCE_REPLAY and _is_anonymous_request(req))
+            else None
+        )
         if clearance_hdr:
             probe_headers['Cookie'] = clearance_hdr
             used_clearance = True
@@ -1508,6 +1628,11 @@ def _probe_without_browser(req: V1RequestBase):
         if not body or _looks_like_challenge(status, body, resp_headers):
             if used_clearance:
                 _pop_cached_cookies(req.url)
+            return None
+        if _looks_like_spa_shell(body, resp_headers):
+            # Clearance worked, but this HTML needs JS execution; keep the cookie
+            # cached and hand off to Camoufox to render the real DOM.
+            logging.debug('HTTP probe detected SPA shell for %s; falling back to browser', req.url)
             return None
 
         cookies = []
@@ -1537,7 +1662,7 @@ def _probe_without_browser(req: V1RequestBase):
         result.response = body
         result.cookies = cookies
         result.userAgent = ua
-        res = V1ResponseBase({})
+        res = _CredentialedProbeResponse({}) if used_clearance else V1ResponseBase({})
         res.status = STATUS_OK
         res.message = (
             'Challenge not detected! (cached clearance probe)'
@@ -1733,25 +1858,31 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     if res is not None:
         return res
 
-    # Cheap no-browser probe (opt-in): serve from bounded response cache or
-    # coalesce concurrent probes for the same key before touching a browser.
-    if HTTP_PROBE_FIRST and _probe_allowed(req):
+    # Cheap no-browser probe (opt-in) and standalone cached clearance replay
+    # (enabled by default). Never store credentialed replay bodies in the
+    # anonymous response cache.
+    if (HTTP_PROBE_FIRST or CLEARANCE_REPLAY) and _probe_allowed(req):
         lifecycle.mark('http_probe')
-        cache_key = _response_cache_key(req)
-        cached_response = _lookup_cached_response(req, count_metrics=True, cache_key=cache_key)
-        if cached_response is not None:
-            return cached_response
-        probe_wait = min(HTTP_PROBE_TIMEOUT, max(0.0, int(req.maxTimeout or 60000) / 1000))
-        with _probe_singleflight(cache_key, timeout=probe_wait) as acquired:
-            cached_response = _lookup_cached_response(req, count_metrics=False, cache_key=cache_key)
+        if HTTP_PROBE_FIRST:
+            cache_key = _response_cache_key(req)
+            cached_response = _lookup_cached_response(req, count_metrics=True, cache_key=cache_key)
             if cached_response is not None:
                 return cached_response
-            if acquired:
-                probed = _probe_without_browser(req)
-                if probed is not None:
-                    if 'cached clearance probe' not in (probed.message or ''):
-                        _cache_response(req, probed, cache_key=cache_key)
-                    return probed
+            probe_wait = min(HTTP_PROBE_TIMEOUT, max(0.0, int(req.maxTimeout or 60000) / 1000))
+            with _probe_singleflight(cache_key, timeout=probe_wait) as acquired:
+                cached_response = _lookup_cached_response(req, count_metrics=False, cache_key=cache_key)
+                if cached_response is not None:
+                    return cached_response
+                if acquired:
+                    probed = _probe_without_browser(req)
+                    if probed is not None:
+                        if not isinstance(probed, _CredentialedProbeResponse):
+                            _cache_response(req, probed, cache_key=cache_key)
+                        return probed
+        elif CLEARANCE_REPLAY and _has_cached_cookies(req.url):
+            replayed = _probe_without_browser(req)
+            if replayed is not None and isinstance(replayed, _CredentialedProbeResponse):
+                return replayed
 
     # One solve at a time per origin: concurrent requests for the same domain
     # queue here instead of each launching a browser.  A single monotonic
@@ -2199,7 +2330,7 @@ async def _read_turnstile_token(tab) -> str:
 
 
 async def _submit_turnstile_owner_form_async(tab, deadline_mono=None, max_wait: float = 3.0,
-                                             poll_interval: float = 0.25) -> str:
+                                             poll_interval: float = 0.15) -> str:
     """After token injection, let the widget callback proceed; else submit the owning form.
 
     Polls briefly (bounded by max_wait and deadline_mono, monotonic) for the page to
@@ -3207,9 +3338,9 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
             logging.debug("Waiting for challenge to be solved (attempt %d, type=%s)...", attempt, challenge_type)
 
-            # Keep the 8s click rate limit; poll at 0.5s for the first few
-            # attempts, then at the short timeout.
-            await asyncio.sleep(0.5 if attempt <= 6 else SHORT_TIMEOUT)
+            # Poll briskly early so cleared interstitials return promptly
+            # while still keeping click rate limiting below.
+            await asyncio.sleep(0.15 if attempt <= 12 else 0.4)
 
             # Check if title has changed
             try:
@@ -3218,7 +3349,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 if not _is_target_detached_error(e):
                     raise
                 # The target navigated mid-poll; re-read the new document.
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.15)
                 continue
             title_changed = True
             for title in CHALLENGE_TITLES:
@@ -3249,12 +3380,12 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 except Exception as e:
                     if not _is_target_detached_error(e):
                         raise
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.15)
                     continue
 
-            # Click verify if stuck, with a shorter 4s retry after the very first
-            # click (in case the iframe was still arming) and 8s thereafter, up
-            # to 4 clicks per solve so we never hammer Turnstile.
+            # Click verify if stuck, with a 4s first retry cooldown and 8s
+            # thereafter (up to 4 clicks per solve) so we never interrupt an
+            # in-flight verification.
             now = time.time()
             cooldown = 4 if verify_clicks == 1 else 8
             if verify_clicks >= 4:
@@ -3269,8 +3400,8 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         last_click_at = now
                         verify_clicks += 1
                     else:
-                        # No iframe yet: retry shortly without burning the 4-click budget.
-                        last_click_at = now - max(0, cooldown - 3)
+                        # No iframe yet: retry quickly without burning the 4-click budget.
+                        last_click_at = now - max(0, cooldown - 0.5)
                 except asyncio.TimeoutError:
                     last_click_at = now
                     logging.debug("Verify click cycle cut short by the deadline")
@@ -3306,35 +3437,41 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 except Exception:
                     pass
 
-        # Wait for redirect
+        # The interstitial normally finishes by navigating itself to the real
+        # page. Only wait briefly and re-navigate if it is still on a challenge
+        # document (skipping the redundant load saves ~2-3s). Never re-navigate
+        # after acquiring an embedded Turnstile token, or the widget resets.
         logging.debug("Waiting for redirect")
-        await asyncio.sleep(SHORT_TIMEOUT)
-
-        # Post-solve wait
-        if SOLVE_WAIT > 0:
-            logging.debug("Post-solve wait: %d seconds", SOLVE_WAIT)
-            await asyncio.sleep(SOLVE_WAIT)
-
-        # Re-navigate once after a solve (GET only): the interstitial's own
-        # navigation can leave us on a stale or still-redirecting document,
-        # while the caller wants the real page behind the challenge.  The
-        # clearance cookie is already in the browser, so this load passes
-        # straight through.  POST results are not replayed.
-        if method != 'POST':
-            try:
-                await _navigate(tab, req.url)
-            except Exception as e:
-                logging.debug("Post-solve re-navigation failed (%s); validating current page",
-                              type(e).__name__)
+        if method != 'POST' and not (challenge_type == CHALLENGE_TYPE_TURNSTILE and turnstile_token):
+            still_challenge = await _page_is_challenge(tab)
+            if still_challenge:
+                settle_deadline = time.monotonic() + min(0.35, max(0.0, deadline - time.time()))
+                while time.monotonic() < settle_deadline:
+                    await asyncio.sleep(0.05)
+                    still_challenge = await _page_is_challenge(tab)
+                    if not still_challenge:
+                        break
+            if still_challenge:
+                try:
+                    await _navigate(tab, req.url)
+                except Exception as e:
+                    logging.debug("Post-solve re-navigation failed (%s); validating current page",
+                                  type(e).__name__)
+                still_challenge = await _page_is_challenge(tab)
             # Never report success for a renewed interstitial: the caller
             # would cache its cookies and trust an unsolved page.
-            if await _page_is_challenge(tab):
+            if still_challenge:
                 try:
                     final_title = await tab.evaluate("document.title")
                 except Exception:
                     final_title = ''
                 final_type = await _classify_challenge(tab, final_title)
                 _raise_unsolved(final_type, has_solver)
+
+        # Post-solve wait
+        if SOLVE_WAIT > 0:
+            logging.debug("Post-solve wait: %d seconds", SOLVE_WAIT)
+            await asyncio.sleep(SOLVE_WAIT)
 
         logging.info("Challenge solved! (type=%s)", challenge_type)
         res.message = "Challenge solved!"

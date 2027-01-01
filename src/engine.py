@@ -6,9 +6,11 @@ on top of Playwright so the tuned solve loop runs unchanged on Camoufox.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import fnmatch
 import itertools
+import time
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
@@ -120,8 +122,6 @@ class EngineTab:
 
     async def close(self):
         context = self.context
-        if context in self._owner.contexts:
-            self._owner.contexts.remove(context)
         try:
             await self._page.close()
         finally:
@@ -133,7 +133,11 @@ class EngineTab:
             try:
                 await context.close()
             except Exception:
-                pass
+                if getattr(self._owner, 'reuse_window', False) is True:
+                    raise
+            # Keep a failed or cancelled context reachable for slot teardown.
+            if context in self._owner.contexts:
+                self._owner.contexts.remove(context)
 
     # -- event plumbing ------------------------------------------------
     def add_handler(self, event_type, callback):
@@ -427,6 +431,9 @@ class EngineBrowser:
     def __init__(self, headless=True, launch_options=None, context_options=None):
         self._headless = headless
         self._launch_options = dict(launch_options or {})
+        self.reuse_window = self._launch_options.get('firefox_user_prefs', {}).get(
+            'bypassarr.reuseWindow', False)
+        self._shared_slot = None
         self._context_options = dict(context_options or {})
         self._launch_cm = None
         self._browser = None
@@ -446,9 +453,35 @@ class EngineBrowser:
     def version(self):
         return self._browser.version if self._browser is not None else None
 
-    async def start(self):
-        self._launch_cm = AsyncCamoucat(headless=self._headless, **self._launch_options)
-        self._browser = await self._launch_cm.__aenter__()
+    @property
+    def _process_pid(self):
+        """PID of this browser's Playwright Node driver (parent of the Camoucat subtree)."""
+        browser = self._browser
+        if browser is None:
+            return None
+        try:
+            impl = getattr(browser, '_impl_obj', None)
+            conn = getattr(impl, '_connection', None)
+            transport = getattr(conn, '_transport', None)
+            proc = getattr(transport, '_proc', None)
+            pid = getattr(proc, 'pid', None)
+            return int(pid) if isinstance(pid, int) and pid > 0 else None
+        except Exception:
+            return None
+
+    async def start(self, *, shared_driver=False):
+        factory = AsyncCamoucat
+        shared = shared_driver and self.reuse_window and self._launch_options[
+            'firefox_user_prefs'].get('bypassarr.shareBrowser', False)
+        if shared_driver:
+            from rotation_driver import rotation_driver
+            factory = rotation_driver.share if shared else rotation_driver.launch
+        self._launch_cm = factory(headless=self._headless, **self._launch_options)
+        opened = await self._launch_cm.__aenter__()
+        if shared:
+            self._browser, self._shared_slot = opened
+        else:
+            self._browser = opened
         try:
             self._main_tab = await self.create_context()
         except BaseException:
@@ -460,10 +493,16 @@ class EngineBrowser:
         opts = dict(self._context_options)
         if proxy is not None:
             opts['proxy'] = proxy
+        started = time.monotonic()
         context = await self._browser.new_context(**opts)
+        created = time.monotonic()
         self.contexts.append(context)
         try:
+            if self._shared_slot is not None:
+                # Inert routing label read by the pinned adapter before any page opens.
+                await context.add_init_script(script=f'/*BypassarrWindow:{self._shared_slot}*/')
             tab = EngineTab(self, await context.new_page())
+            tab.preparation_times = (created - started, time.monotonic() - created)
             if url and url != 'about:blank':
                 await tab.get(url)
             return tab
@@ -471,7 +510,9 @@ class EngineBrowser:
             try:
                 await context.close()
             except Exception:
-                pass
+                if self._shared_slot is not None:
+                    await self.close()
+                    raise
             if context in self.contexts:
                 self.contexts.remove(context)
             raise
@@ -480,10 +521,21 @@ class EngineBrowser:
         if self._browser is None:
             return
         browser, self._browser = self._browser, None
-        self.contexts.clear()
+        contexts, self.contexts = self.contexts, []
         self._main_tab = None
         try:
-            await browser.close()
+            if self._shared_slot is None:
+                await browser.close()
+            else:
+                self._shared_slot = None
+                try:
+                    for context in contexts:
+                        await asyncio.wait_for(context.close(), timeout=3)
+                except BaseException:
+                    # Never hand a window with uncertain ownership to a new lease.
+                    if browser.is_connected():
+                        await browser.close()
+                    raise
         finally:
             if self._launch_cm is not None:
                 launch_cm, self._launch_cm = self._launch_cm, None

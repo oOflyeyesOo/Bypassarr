@@ -1,71 +1,108 @@
 # syntax=docker/dockerfile:1
+FROM python:3.13-slim-trixie AS builder
+
+ARG TARGETARCH
+RUN test "${TARGETARCH:-amd64}" = "amd64" \
+    || (echo "Bypassarr Camoufox image supports amd64 only" >&2; exit 1)
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    HOME=/home/flaresolverr \
+    XDG_CACHE_HOME=/home/flaresolverr/.cache
+
+WORKDIR /build
+
+RUN --mount=type=bind,source=requirements.txt,target=/tmp/requirements.txt \
+    --mount=type=cache,target=/root/.cache/pip \
+    pip install --no-compile -r /tmp/requirements.txt && pip check \
+    && SP=/usr/local/lib/python3.13/site-packages \
+    && rm -rf "$SP"/pip "$SP"/pip-*.dist-info \
+              /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.13 \
+              "$SP"/numpy/*/tests "$SP"/numpy/testing "$SP"/numpy/f2py \
+              "$SP"/playwright/driver/package/lib/vite \
+              "$SP"/playwright/driver/package/lib/tools \
+              "$SP"/playwright/driver/package/types \
+              "$SP"/camoucore/camouwolf \
+              "$SP"/greenlet/tests \
+    && find "$SP/numpy" -type f \( -name '*.pyi' -o -name '*.pxd' -o -name '*.h' \) -delete \
+    && find "$SP" -type d -name '__pycache__' -exec rm -rf {} +
+
+# Fetch the pinned Camoucat Firefox build, GeoIP DB (kept for proxied GEOIP=true),
+# and fpgen model in the builder stage. Drop non-Linux font packs (M/W/MW: ~1.18 GB),
+# Iosevka font variants inside LMW (~514 MB), unused uBlock Origin addon (80 MB),
+# non-linked on-device ML libs (libonnxruntime/libmozinference: ~17 MB), and CLI-only
+# Python deps after fetch completes.
+RUN (python -m camoucat fetch || python -m camoucat fetch || python -m camoucat fetch) \
+    && BDIR="$(echo /home/flaresolverr/.cache/camoucat/browsers/official/*)" \
+    && rm -rf "$BDIR/fonts/M" "$BDIR/fonts/W" "$BDIR/fonts/MW" "$BDIR/addons/UBO" \
+    && rm -f "$BDIR/fonts/LMW/"*Iosevka*.ttf \
+             "$BDIR/libonnxruntime.so" "$BDIR/libmozinference.so" \
+    && test ! -d "$BDIR/fonts/M" \
+    && SP=/usr/local/lib/python3.13/site-packages \
+    && rm -rf "$SP"/pygments "$SP"/wcwidth "$SP"/blessed "$SP"/jinxed \
+              "$SP"/inquirer "$SP"/runs "$SP"/editor "$SP"/xmod \
+              "$SP"/readchar "$SP"/markdown_it "$SP"/mdurl \
+    && chmod -R a+rX,go-w /home/flaresolverr/.cache "$SP/fpgen/data"
+
+ARG FIREFOX_WINDOW_REUSE=false
+RUN --mount=type=bind,source=src/build_window_adapter.py,target=/tmp/window_adapter.py \
+    if [ "$FIREFOX_WINDOW_REUSE" = true ]; then python /tmp/window_adapter.py; fi
+
 FROM python:3.13-slim-trixie AS runtime
 LABEL org.opencontainers.image.source="https://github.com/oOflyeyesOo/Bypassarr"
 
-# Install dependencies and create flaresolverr user
-# You can test Chromium running this command inside the container:
-#    xvfb-run -s "-screen 0 1600x1200x24" chromium --no-sandbox
+ARG TARGETARCH
+RUN test "${TARGETARCH:-amd64}" = "amd64" \
+    || (echo "Bypassarr Camoufox image supports amd64 only" >&2; exit 1)
+
 WORKDIR /app
 
-# TARGETARCH is provided automatically by Docker buildx (amd64 / arm64).
-ARG TARGETARCH
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    HOME=/home/flaresolverr \
+    XDG_CACHE_HOME=/home/flaresolverr/.cache
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends xvfb xdotool dumb-init \
-        procps curl xauth gnupg ca-certificates \
-    # Browser: real Google Chrome on amd64 for the freshest fingerprint;
-    # Debian chromium on arm64 (Google ships no official arm64 Chrome).
-    && if [ "$TARGETARCH" = "amd64" ]; then \
-         curl -fsSL --retry 3 https://dl.google.com/linux/linux_signing_key.pub -o /tmp/chrome.asc \
-         && gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg /tmp/chrome.asc \
-         && rm /tmp/chrome.asc \
-         && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
-         && apt-get update \
-         && apt-get install -y --no-install-recommends google-chrome-stable; \
-       else \
-         apt-get install -y --no-install-recommends chromium chromium-common; \
-       fi \
-    # gnupg was only needed to trust the Chrome repo at build time.
-    && apt-get purge -y --auto-remove gnupg \
-    # Drop what challenge solving never uses: non-English locale packs,
-    # the DRM module, the optimization-guide model and the GTK icon
-    # theme (~130 MB together).
-    && if [ -d /opt/google/chrome ]; then \
-         find /opt/google/chrome/locales -name '*.pak' ! -name 'en-US.pak' -delete \
-         && rm -rf /opt/google/chrome/WidevineCdm \
-         && rm -f /opt/google/chrome/liboptimization_guide_internal.so; \
-       fi \
+# Minimal runtime libraries for headless Camoucat (no curl, no fonts-liberation —
+# Camoucat's generated fonts.conf locks fontconfig to its bundled fonts only).
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update \
+    && apt-get install -y --no-install-recommends \
+        dumb-init ca-certificates \
+        libdbus-glib-1-2 libnss3 libnspr4 libxt6 libx11-xcb1 \
+        libatk1.0-0t64 libatk-bridge2.0-0t64 libgbm1 libasound2t64 \
+        libxcomposite1 libxdamage1 libxfixes3 libxi6 libxrandr2 \
+        libdrm2 libcups2t64 libcairo2 libpango-1.0-0 \
+        libgtk-3-0t64 libgdk-pixbuf-2.0-0 libcairo-gobject2 libpangocairo-1.0-0 libxcursor1 \
     && rm -rf /usr/share/icons/Adwaita \
     && rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
     && find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en' ! -name 'en_US*' -exec rm -rf {} + \
-    && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /usr/sbin/nologin flaresolverr \
-    # Create config dir
-    && mkdir /config \
-    && chown flaresolverr:flaresolverr /config
+    && mkdir -p /config /home/flaresolverr/.local /home/flaresolverr/.bypassarr \
+    && chown -R flaresolverr:flaresolverr /config /home/flaresolverr/.local /home/flaresolverr/.bypassarr
 
-# Install Python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && pip check \
-    # pip is a build-time tool only; drop it from the runtime image.
-    && rm -rf /usr/local/lib/python3.13/site-packages/pip \
-              /usr/local/lib/python3.13/site-packages/pip-*.dist-info \
-              /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.13
+COPY --link --from=builder /usr/local/lib/python3.13/site-packages /usr/local/lib/python3.13/site-packages
+COPY --link --from=builder /home/flaresolverr/.cache/camoucat /home/flaresolverr/.cache/camoucat
+COPY --link --from=builder /home/flaresolverr/.cache/camoucore /home/flaresolverr/.cache/camoucore
+RUN mkdir -p /home/flaresolverr/.cache/camoucat/fontconfig /home/flaresolverr/.camoucat \
+    && chown flaresolverr:flaresolverr /home/flaresolverr /home/flaresolverr/.cache \
+        /home/flaresolverr/.cache/camoucat /home/flaresolverr/.cache/camoucore \
+        /home/flaresolverr/.cache/camoucat/fontconfig /home/flaresolverr/.camoucat
+ARG FIREFOX_WINDOW_REUSE=false
+RUN if [ "$FIREFOX_WINDOW_REUSE" = true ]; then touch /app/.window-adapter; fi
+COPY --link src .
+COPY --link package.json ../
+RUN SP=/usr/local/lib/python3.13/site-packages \
+    && python -m compileall -q /app "$SP/camoucat" "$SP/camoucore" "$SP/fpgen" "$SP/playwright" "$SP/numpy" || true
 
 USER flaresolverr
-
-COPY src .
-COPY package.json ../
 
 EXPOSE 8191
 EXPOSE 8192
 
-# Container healthcheck — the /health endpoint is cheap and trace-free.
-# start-period gives the browser time to launch on first boot.
+# Container healthcheck — stdlib urllib avoids shipping curl.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD curl -fsS "http://localhost:${PORT:-8191}/health" || exit 1
+    CMD python -c "import os,urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\",\"8191\")}/health', timeout=5).read()" || exit 1
 
-# dumb-init avoids zombie chromium processes
+# dumb-init avoids zombie browser processes
 ENTRYPOINT ["/usr/bin/dumb-init", "--single-child", "--"]
 
 CMD ["/usr/local/bin/python", "-u", "/app/flaresolverr.py"]

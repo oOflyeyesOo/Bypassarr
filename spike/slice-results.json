@@ -1,0 +1,37 @@
+{
+  "shim": {
+    "steps": {
+      "launch": 4.934707300039008,
+      "guard": 0.00017229991499334574,
+      "navigate": 0.2368807999882847,
+      "wait_ready": 0.09946470009163022,
+      "evaluate_title": 0.026930699939839542,
+      "query_selector": 0.044159900047816336,
+      "cookie_jar": 0.001833300106227398,
+      "screenshot": 0.12881150003522635,
+      "close": 0.5993839000584558
+    },
+    "title": "Example Domain",
+    "heading_found": false,
+    "cf_clearance": false,
+    "screenshot_b64_len": 61292
+  },
+  "native": {
+    "steps": {
+      "launch": 9.110773899941705,
+      "navigate": 0.1390561000443995,
+      "wait_ready": 0.061185300000943244,
+      "evaluate_title": 0.004004499991424382,
+      "query_selector": 0.026488499948754907,
+      "cookie_jar": 0.0012376999948173761,
+      "screenshot": 0.04681089997757226,
+      "close": 0.35854060004930943
+    },
+    "title": "Example Domain",
+    "heading_found": false,
+    "cf_clearance": false,
+    "screenshot_b64_len": 61018,
+    "status": 200
+  },
+  "shim_loc": 237
+}

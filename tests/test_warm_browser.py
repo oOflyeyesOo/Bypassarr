@@ -988,6 +988,38 @@ class SessionsDoNotUseStandbyTest(unittest.TestCase):
         get_browser.assert_called_once()
         acquire.assert_not_called()
 
+    def test_borrow_for_session_detaches_and_refills(self):
+        async def run():
+            slot = warm_browser.Standby()
+            browser, tab = _browser(), _tab()
+            slot.worker = mock.Mock()
+            slot.refill = asyncio.Event()
+            slot.ready_event = asyncio.Event()
+            slot.seed(browser, tab)
+            slot.ready_event.set()
+            got = await slot.borrow_for_session()
+            self.assertEqual(got, (browser, tab))
+            self.assertIsNone(slot.browser)
+            self.assertIsNone(slot.ready)
+            self.assertFalse(slot.busy)
+            self.assertEqual(slot.handoff, {})
+            self.assertTrue(slot.refill.is_set())
+            # Second borrow while empty returns None without waiting.
+            self.assertIsNone(await slot.borrow_for_session())
+        asyncio.run(run())
+
+    def test_has_ready_for_session_respects_proxy_and_busy(self):
+        slot = warm_browser.Standby()
+        slot.worker = mock.Mock()
+        slot.seed(_browser(), _tab())
+        with mock.patch.object(warm_browser, '_pool', None), \
+             mock.patch.object(warm_browser, '_standby', slot), \
+             mock.patch.object(warm_browser, '_global_proxy', None):
+            self.assertTrue(warm_browser.has_ready_for_session(None))
+            self.assertFalse(warm_browser.has_ready_for_session({'url': 'http://other:8080'}))
+            slot.busy = True
+            self.assertFalse(warm_browser.has_ready_for_session(None))
+
 
 if __name__ == '__main__':
     unittest.main()

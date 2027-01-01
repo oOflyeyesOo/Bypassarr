@@ -89,7 +89,8 @@ class GetUserAgentTests(unittest.TestCase):
                 return browser, tab
             if coro == 'eval_coro':
                 self.assertEqual(timeout, 5)
-                return 'Mozilla/5.0 HeadlessChrome/159.0'
+                return ('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) '
+                        'Gecko/20100101 HeadlessFirefox/159.0')
             return None
 
         close_mock = mock.Mock(return_value='close_coro')
@@ -98,7 +99,8 @@ class GetUserAgentTests(unittest.TestCase):
                 mock.patch.object(utils, 'run_async', side_effect=_fake_run):
             ua = utils.get_user_agent()
 
-        self.assertEqual(ua, 'Mozilla/5.0 Chrome/159.0')
+        self.assertEqual(ua, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) '
+                             'Gecko/20100101 Firefox/159.0')
         tab.evaluate.assert_called_once_with('navigator.userAgent')
         close_mock.assert_called_once_with(browser)
 

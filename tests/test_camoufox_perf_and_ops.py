@@ -179,7 +179,7 @@ class CurlCffiKeepAliveTests(unittest.TestCase):
 class ResponseCacheAndSingleflightTests(unittest.TestCase):
     def setUp(self):
         svc._response_cache.clear()
-        svc._response_cache_lru.clear()
+        svc._response_cache_total_bytes = 0
         svc._metrics['response_cache_hits'] = 0
         svc._metrics['response_cache_misses'] = 0
 
@@ -863,6 +863,7 @@ class SpeedAndPoolingUpgradeTests(unittest.IsolatedAsyncioTestCase):
         fake_pkg = types.SimpleNamespace(requests=fake_requests)
         with mock.patch.object(svc, '_probe_worker', threading.local()), \
                 mock.patch.object(svc, '_validate_request_url'), \
+                mock.patch.object(svc, '_resolve_probe_pin', return_value=None), \
                 mock.patch.dict(sys.modules, {'curl_cffi': fake_pkg, 'curl_cffi.requests': fake_requests}):
             svc._probe_fetch_curl_cffi('https://example.com/start', {'Cookie': 'cf_clearance=secret'}, 2)
         self.assertIn('Cookie', seen[0][1])

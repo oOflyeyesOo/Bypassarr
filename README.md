@@ -1,191 +1,160 @@
-# Bypassarr
+# Bypassarr (Camoucat)
 
-**A FlareSolverr-compatible browser service for Prowlarr and AIOStreams.** Run Chrome in one Docker container and connect through the familiar `/v1` API.
+**A FlareSolverr-compatible Camoucat (Firefox) browser service for Prowlarr and AIOStreams.** This local branch runs a slimmed Camoucat/Playwright engine in one Docker container (kept separate from the `nodriver`/Chrome fork) and connects through the familiar `/v1` API.
 
-[Quick start](#quick-start) · [Prowlarr](#connect-prowlarr) · [AIOStreams](#connect-aiostreams) · [Benchmarks](docs/BENCHMARKS.md) · [Latest release](https://github.com/oOflyeyesOo/Bypassarr/releases/latest)
+[Quick start](#quick-start) · [Prowlarr](#connect-prowlarr) · [Benchmarks](docs/BENCHMARKS.md) · [Settings](#settings)
 
-## Performance
+## Performance (local `--network none`, `WARM_POOL_SIZE=1`)
 
-| **41 ms** | **43 ms** | **13.94 pages/s** | **10,000 of 10,000** |
+| **5.34 s** | **2.5 ms** | **73 ms** | **39.5 ms** |
 | :---: | :---: | :---: | :---: |
-| Fastest session request | Median session request | Four workers | Pages verified in two hours |
+| Fast-mode in-container `/health` boot | Fast-mode stateless repeat median | Browser-mode first session request | Browser-mode session repeat median |
 
-On local pages, reusing a browser cut the median request time from **866 ms to 43 ms**. The timings come from the published v3.9.3 image. The two-hour run used the release candidate.
+Measured on the local `bypassarr-camoufox:local` image (`sha256:8a6a39441ccee`, `2.28 GB`, `GeoIP` kept). Borrowing an idle warm browser for `sessions.create` cut the first session request from **3,175 ms → 73 ms** (browser mode) and **2,848 ms → 151 ms** (fast-mode). Full tables and comparison caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-### JavaScript rendering on local pages
+## Why Bypassarr (Camoucat)
 
-Bypassarr had the **lowest median time in all three tests**. Each service rendered the same pages three times without a named session. Lower times are better.
-
-| Service | Render on load | Delayed update | Delayed redirect | Verified |
-| :--- | ---: | ---: | ---: | ---: |
-| **Bypassarr v3.9.3** | **899 ms** | **1,793 ms** | **1,797 ms** | 9 of 9 |
-| FlareSolverr v3.5.2 | 2,247 ms | 3,163 ms | 3,207 ms | 9 of 9 |
-| Byparr | 2,081 ms | 2,634 ms | 4,287 ms | 9 of 9 |
-
-Both delayed tests requested a one-second wait. These numbers measure local rendering in isolated containers. In the [earlier public demo comparison](docs/BENCHMARKS.md#public-demo-comparison), Byparr had the lowest medians. [See test conditions and raw timings](docs/BENCHMARKS.md#local-javascript-rendering).
-
-![Bypassarr banner: Prowlarr and AIOStreams requests passing through a Cloudflare shield into real Chrome via nodriver](resources/bypassarr-banner.svg)
-
-## Why Bypassarr
-
-- **Keep your existing clients.** Use the FlareSolverr API for GET, POST and named sessions. The release candidate passed a Prowlarr registration and search test with a synthetic indexer.
-- **Reuse Chrome across requests.** Named sessions preserve cookies and browser state. Idle cleanup closes unused browsers after 30 minutes by default.
-- **Control resource use.** Set limits for concurrent work and persistent sessions. Bypassarr recreates crashed session browsers and checks session memory on Linux.
-- **Monitor one container.** Check `/health`, open the [stats dashboard](#built-in-stats-dashboard) or enable Prometheus metrics. The container runs as a non-root user.
-
-[Settings](#settings) · [Safety basics](#safety-basics) · [Troubleshooting](#troubleshooting) · [Upgrade notes](CHANGELOG.md) · [Rollback](docs/RELEASE.md)
+- **FlareSolverr API compatible.** Supports GET, POST, named sessions, `returnOnlyCookies`, and per-request proxies.
+- **Fast warm-pool & optional HTTP probe.** Keeps one warm Camoucat browser (`WARM_POOL_SIZE=1` default) with isolated contexts, detaches idle warm browsers into new named sessions with background refill, and optionally tries `curl_cffi` (Firefox TLS/HTTP2 impersonation) first when `HTTP_PROBE_FIRST=true` (including exact-origin, UA-matched anonymous `cf_clearance` replay).
+- **Slimmed container with GeoIP kept.** Multi-stage Docker build (`2.28 GB`), `nodriver` removed, non-Linux font packs and unused ML libs stripped, `GeoIP` (`120 MB`) preserved, and headless host GPU probing skipped automatically when no `DISPLAY` or `/dev/dri/renderD*` is present.
+- **Hardened & observable.** Non-root container, SSRF checks on URLs and redirects, bounded `OrderedDict` HTTP response cache, opt-in `BYPASSARR_API_TOKEN`, `/ready`, `/health`, `/stats`, and opt-in Prometheus metrics bound to `127.0.0.1` by default.
 
 ## Quick start
 
-### Option 1: Docker (`docker run`)
-
-This starts the published image, gives Chrome enough shared memory (`--shm-size 1g`), and keeps it listening only on your own machine (`127.0.0.1:8191`):
+Build locally (this branch is kept local):
 
 ```bash
-docker run -d --name bypassarr \
+docker build -t bypassarr-camoufox:local .
+```
+
+Run in default warm-browser mode (`WARM_POOL_SIZE=1`):
+
+```bash
+docker run -d --name bypassarr-camoufox \
   --shm-size 1g --stop-timeout 35 --cap-drop ALL --security-opt no-new-privileges \
   -p 127.0.0.1:8191:8191 \
-  -v bypassarr-config:/config \
+  -v bypassarr-camoufox-config:/config \
   --restart unless-stopped \
-  ghcr.io/ooflyeyesoo/bypassarr:latest
+  bypassarr-camoufox:local
 ```
 
-### Option 2: Docker Compose
+Or enable fast-mode (`HTTP_PROBE_FIRST=true`) to serve clean pages and cleared anonymous origins via `curl_cffi` before falling back to Camoucat:
 
-If you prefer Compose (for example, to run Bypassarr on the same Docker network as Prowlarr or AIOStreams):
-
-```yaml
-services:
-  bypassarr:
-    image: ghcr.io/ooflyeyesoo/bypassarr:latest
-    container_name: bypassarr
-    restart: unless-stopped
-    stop_grace_period: 35s
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    shm_size: 1gb
-    ports:
-      - "127.0.0.1:8191:8191"
-    volumes:
-      - bypassarr-config:/config
-
-volumes:
-  bypassarr-config:
+```bash
+docker run -d --name bypassarr-camoufox \
+  --shm-size 1g --stop-timeout 35 --cap-drop ALL --security-opt no-new-privileges \
+  -e HTTP_PROBE_FIRST=true \
+  -p 127.0.0.1:8191:8191 \
+  -v bypassarr-camoufox-config:/config \
+  --restart unless-stopped \
+  bypassarr-camoufox:local
 ```
 
-To build from source instead, clone this repo, optionally copy `.env.example` to `.env`, and run `docker compose up -d --build`.
-
-### Which URL should I use?
-
-- **From your own computer (browser / curl):** `http://127.0.0.1:8191`
-- **From another container on the same Docker network:** `http://bypassarr:8191`
-
-Open `http://127.0.0.1:8191/stats` in your browser to see request counts, cache hits, uptime, and recent errors.
+*(Note: `HTTP_PROBE_FIRST=true` skips the browser for pages without challenge markers, so client-side JS-only pages that return bare HTML without a challenge may not be executed.)*
 
 ## Connect Prowlarr
 
 1. Open Prowlarr and go to **Settings → Indexer Proxies → + → FlareSolverr**.
-2. Set **Host** to `http://bypassarr:8191` (if Prowlarr is in the same Docker Compose network) or `http://127.0.0.1:8191` (if Prowlarr runs directly on your machine).
-3. Add a **Tag**, such as `bypassarr`. *(Prowlarr disables any proxy that doesn't have a tag.)*
-4. Add that same tag to each indexer that needs Cloudflare solving.
-
-**Request Timeout** controls how long Bypassarr waits on a challenge (default 60 s, Prowlarr max 180 s).
-
-## Connect AIOStreams
-
-For AIOStreams stacks that use Prowlarr, configure the FlareSolverr indexer proxy in Prowlarr. The AIOStreams All Local bootstrap reads `FLARESOLVERR_URL`. Use `http://bypassarr:8191` when both services share a Docker network and Bypassarr has that service name. Use `http://127.0.0.1:8191` only when the client and solver share a host network namespace. Supply the base URL without `/v1`.
-
-## Built-in stats dashboard
-
-Open [the local dashboard](http://127.0.0.1:8191/stats) for request counts, cache hits, active browsers and recent errors. For automation use `GET /stats?format=json`. Keep this unauthenticated endpoint private because it can show target hostnames.
-
-![Bypassarr dashboard with request counts, cache hits and browser versions](resources/stats-dashboard.png)
+2. Set **Host** to `http://bypassarr:8191` (same Docker network) or `http://127.0.0.1:8191` (host).
+3. Add a **Tag**, then assign that tag to each indexer that needs it.
 
 ## Settings
 
-The defaults work for most setups. To change one, add it as an environment variable (in `docker run -e ...`, your Compose `environment:` list, or `.env` when using this repo's [compose.yaml](compose.yaml)).
+See [.env.example](.env.example) for the full commented list. Key variables:
 
-| Setting | Default | When to change it |
+| Setting | Default | Notes |
 | --- | --- | --- |
-| `BYPASSARR_BIND` / `BYPASSARR_PORT` | `127.0.0.1` / `8191` | Host address/port published by `compose.yaml` (change bind to `0.0.0.0` only on a trusted LAN) |
-| `LOG_LEVEL` | `info` | Set to `debug` while troubleshooting |
-| `HEADLESS` / `DISABLE_MEDIA` | `true` / `false` | Set `DISABLE_MEDIA=true` to skip loading images, CSS, and fonts |
-| `COOKIE_CACHE_TTL` | `1800` | Seconds to cache `cf_clearance` cookies per site (`0` disables) |
-| `TURNSTILE_CACHE_TTL` | `240` | Seconds to cache solved Turnstile tokens (`0` disables) |
-| `HTTP_PROBE_FIRST` | `false` | Try a plain HTTP request first and skip Chrome when there's no Cloudflare challenge |
-| `MAX_CONCURRENT_SOLVES` | auto (~1 per 3 cores) | Limit how many Chrome instances solve at the same time (`0` disables) |
-| `MAX_SESSIONS` | `8` | Maximum persistent sessions, including browsers starting up. Existing sessions can still be reused at capacity. Set `0` to disable. |
-| `SESSION_MAX_MEMORY_MB` | `2048` | Restart a session browser on Linux if its RAM exceeds this ceiling (`0` disables) |
-| `SESSION_IDLE_TTL_SECONDS` | `1800` | Seconds of inactivity after use before the server closes a session and discards its browser state (`0` disables). The server checks every 60 seconds or once per TTL, whichever is shorter. Busy sessions are skipped. |
-| `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | *(none)* | Default outbound proxy (can still be overridden per request) |
-| `CAPTCHA_SOLVER` / `CAPTCHA_API_KEY` | `none` / *(none)* | Optional `capsolver` or `twocaptcha` fallback for tough challenges |
-| `ALLOW_PRIVATE_URLS` | `false` | Allow local/private network target URLs (enable only on a trusted network) |
-| `IGNORE_CERTIFICATE_ERRORS` | `false` | Setting `true` disables browser certificate checks. Prefer installing a trusted CA. |
-| `PROMETHEUS_ENABLED` / `PROMETHEUS_PORT` | `false` / `8192` | Turn on Prometheus metrics at `/metrics` |
-| `TZ` | `UTC` | Timezone for log timestamps |
-
-*(A few extra advanced variables — `HOST`, `PORT`, `LOG_FILE`, `LOG_HTML`, `SOLVE_WAIT`, and `HTTP_PROBE_TIMEOUT` — are listed in [.env.example](.env.example).)*
+| `WARM_BROWSER` / `WARM_POOL_SIZE` | `true` / `1` | Keeps 1 warm Camoucat browser; extra slots roughly double RAM |
+| `WARM_POOL_ROTATE` | `false` | With two or more slots, switch browsers at periodic memory cleanup boundaries. |
+| `WARM_POOL_SHARE_DRIVER` | `false` | With rotation enabled, use one Playwright driver for the warm browsers. The slots keep separate Firefox processes unless browser sharing is also enabled. Named sessions launch their own browser. A driver outage can interrupt all rotating slots. |
+| `WARM_POOL_SHARE_BROWSER` | `false` | Experimental. Run exactly two rotating windows in one Firefox parent. Requires the shared driver, window adapter and window reuse. A browser failure interrupts both slots. |
+| `WARM_POOL_REUSE_WINDOW` | `false` | Experimental Docker build option for rotating shared drivers. Create a separate tab and context inside the slot's Firefox window only after release. Rebuild when enabling it. |
+| `WARM_PREPARE_DELAY_SECONDS` | `0.75` with rotation, otherwise `0.15` | Start preparing a fresh window after this delay or immediately on release, whichever comes first. Window reuse always waits for release. |
+| `HTTP_PROBE_FIRST` / `HTTP_PROBE_TIMEOUT` | `false` / `5` | Fast-mode `curl_cffi` probe before launching/using a browser |
+| `CAMOUCAT_GPU_PROBE` | *(auto)* | Skips Camoucat's ~6 s throwaway headless GPU probe when no GPU/display exists; set `true` to force |
+| `COOKIE_CACHE_TTL` / `TURNSTILE_CACHE_TTL` | `1800` / `240` | Anonymous cache TTLs in seconds (`0` disables) |
+| `MAX_RESPONSE_CACHE_ENTRIES` / `RESPONSE_CACHE_TTL` | `256` / `1740` | Bounded `OrderedDict` LRU cache for anonymous probe GETs |
+| `MAX_CONCURRENT_SOLVES` / `MAX_SESSIONS` | auto / `8` | Concurrency and persistent session limits |
+| `SESSION_IDLE_TTL_SECONDS` | `1800` | Idle cleanup interval (`0` disables) |
+| `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | *(none)* | Default outbound proxy (per-request proxies also use LRU standbys) |
+| `BYPASSARR_API_TOKEN` | *(unset)* | Optional Bearer / `X-API-Key` auth for `/v1` and `/stats` |
+| `ALLOW_PRIVATE_URLS` | `false` | Blocks loopback/private/metadata URLs unless `true` |
+| `PROMETHEUS_ENABLED` / `PROMETHEUS_HOST` / `PROMETHEUS_PORT` | `false` / `127.0.0.1` / `8192` | Opt-in Prometheus exporter (warns if bound non-loopback) |
+| `CAPTCHA_SOLVER` / `CAPTCHA_API_KEY` / `CAPTCHA_API_URL` | `none` / *(none)* / *(default)* | Optional `capsolver` or `twocaptcha` fallback |
 
 ## Safety basics
 
-- **Keep it private.** Bypassarr has no login or API key requirement. Leave it bound to `127.0.0.1` or inside your Docker network — do not expose port `8191` directly to the internet.
-- **Local network URLs are blocked by default.** Targets that resolve to private, loopback, or cloud-metadata addresses are rejected unless you set `ALLOW_PRIVATE_URLS=true`.
-- **Restrict outbound traffic at the network layer.** Chrome checks intercepted requests on the managed tab, including redirects and subresources. DNS resolution can change between validation and connection. Other browser targets and proxy-side routing may use different paths. Keep internal networks and cloud metadata unreachable from the container. The private URL override disables browser request checks.
-- **Keep secrets out of Git.** Put proxy or captcha API keys in `.env` (never committed). Avoid leaving `LOG_HTML=true` or `LOG_LEVEL=debug` on permanently.
-
-## Troubleshooting
-
-- **Prowlarr says it can't connect:** If both apps are in Docker, `http://127.0.0.1:8191` points to Prowlarr's *own* container, not Bypassarr. Use `http://bypassarr:8191` on the same Docker network instead.
-- **Challenges keep timing out:** Raise **Request Timeout** in Prowlarr (up to 180 s) and check that the container has outbound internet access.
-- **Chrome crashes or fails to start:** Make sure `--shm-size 1g` (or `shm_size: 1gb` in Compose) is set, then run `docker logs bypassarr`.
-- **Port 8191 is already in use:** Change the left side of the port mapping (e.g. `-p 127.0.0.1:8195:8191`) or set `BYPASSARR_PORT=8195` in `.env`.
-- **Requests queue up slowly:** `MAX_CONCURRENT_SOLVES` limits simultaneous browsers; raise it only if you have spare CPU and RAM.
+- Keep port `8191` bound to `127.0.0.1` or a private Docker network, or set `BYPASSARR_API_TOKEN`.
+- Loopback, private, and cloud-metadata targets are blocked by default unless `ALLOW_PRIVATE_URLS=true`.
+- Use network-layer egress controls as a backstop against DNS rebinding or WebSocket/redirect edge cases.
+- Keep secrets in `.env` (untracked; copy from [.env.example](.env.example)).
 
 ## API & developer quick start
 
-Quick test from your terminal:
-
-```bash
-curl -s -X POST http://127.0.0.1:8191/v1 \
-  -H 'Content-Type: application/json' \
-  -d '{"cmd":"request.get","url":"https://example.com","maxTimeout":60000}'
-```
-
-| Endpoint | What it does |
+| Endpoint | Purpose |
 | --- | --- |
 | `POST /v1` | FlareSolverr-compatible command API |
-| `GET /health` | Healthcheck (`{"status": "ok"}`) |
-| `GET /stats` | Web dashboard (add `?format=json` for raw JSON) |
-| `GET /` | Version and detected Chrome User-Agent |
+| `GET /health` | Liveness check (`{"status": "ok"}`) |
+| `GET /ready` | Readiness check (event loop, concurrency, warm pool) |
+| `GET /stats` | HTML dashboard (`?format=json` for JSON) |
+| `GET /` | Version and detected Camoucat engine version / User-Agent |
 | `GET :8192/metrics` | Prometheus metrics (when `PROMETHEUS_ENABLED=true`) |
 
-To run tests locally (Python 3.13):
+Run offline unit tests (Python 3.13):
 
-```bash
-python3.13 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt -r test-requirements.txt
-PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -t .
+```powershell
+$env:PYTHONPATH = 'src'
+C:\Users\oofly\Bypassarr\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
 ```
-
-*(Windows PowerShell: use `py -3.13 -m venv .venv`, `.venv\Scripts\python.exe`, and `$env:PYTHONPATH='src'`.)*
 
 ## Reference
 
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark history, caveats, and reproduction steps.
-- [bench/results/README.md](bench/results/README.md) — sanitized raw benchmark logs.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — latest offline Docker benchmark numbers and comparison table.
 - [docs/TESTING.md](docs/TESTING.md) — offline test inventory and Docker smoke checks.
 - [compose.yaml](compose.yaml) and [.env.example](.env.example) — Compose and environment templates.
-- [docs/UPSTREAM.md](docs/UPSTREAM.md) and [docs/UPSTREAM-CHANGELOG.md](docs/UPSTREAM-CHANGELOG.md) — upstream FlareSolverr background.
-
-## License
-
-MIT for Bypassarr's own code — see [LICENSE](LICENSE).
-
-Dependency note: [nodriver](https://github.com/ultrafunkamsterdam/nodriver) 0.50.x is licensed under AGPL-3.0. If you distribute Bypassarr together with `nodriver`, AGPL obligations apply to the combined distributed work/service.
 
 ## Credits
 
-- [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) by Diego Heras — original project and API shape.
-- [Reclassified/FlareSolverr](https://github.com/Reclassified/FlareSolverr) — `nodriver` fork Bypassarr's solver is derived from.
-- [Byparr](https://github.com/ThePhaseless/Byparr) — related solver in the ecosystem.
-- [nodriver](https://github.com/ultrafunkamsterdam/nodriver) by ultrafunkamsterdam — Chrome DevTools automation.
+- [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) — original API design.
+- [Bypassarr](https://github.com/oOflyeyesOo/Bypassarr) — upstream `nodriver`/Chrome fork this branch diverged from.
+- [Camoucat](https://github.com/daijro/camoufox) / Playwright — Firefox engine and automation layer.
+
+### Optional Linux memory settings
+
+Use `docker compose -f compose.yaml -f compose.memory.yaml up -d` to apply the tested allocator settings to an existing local build. Include `--build` if you are also changing the Firefox window adapter. To return to the base environment, recreate the service with `docker compose -f compose.yaml up -d --force-recreate`.
+
+The overlay sets the glibc arena limit to two, the heap trim threshold to 128 KiB and the Node semi-space limit to 4 MiB. It supplies its own `NODE_OPTIONS` value. Merge any custom Node options before using it. It leaves the browser count and isolation settings alone. These are allocator preferences, not a container memory limit. Keep headroom for browser startup, larger pages and concurrent sessions.
+
+### Experimental Firefox window reuse
+
+To try this on the local fork, set these values in the Compose environment and rebuild the image with `docker compose build` before starting it.
+
+```dotenv
+WARM_POOL_SIZE=2
+WARM_POOL_ROTATE=true
+WARM_POOL_SHARE_DRIVER=true
+WARM_POOL_REUSE_WINDOW=true
+```
+
+For manual Docker builds use `--build-arg FIREFOX_WINDOW_REUSE=true` and set the four runtime variables above. Keep the default off for an unmodified upstream browser. The build step modifies the pinned Firefox TargetRegistry module inside the image and rejects unknown module versions. Review that adapter and rerun the isolation tests when changing Firefox versions. Turning the runtime option off restores the regular handoff path. Rebuild without the flag to restore the original browser archive.
+
+Each anonymous checkout still gets a new Playwright context and tab. The slot attaches its next blank tab only after release, verifies ownership and closes the previous context before handing out the replacement. With independent Firefox processes, every tenth close still precedes refill. Named sessions use separate browsers. Browser-wide state such as CPU and memory is shared, so this is unsuitable as a process boundary between untrusted tenants.
+
+#### Two windows in one Firefox parent
+
+To try the lower-memory mode, add `WARM_POOL_SHARE_BROWSER=true` to the four settings above. Rebuild the image from this checkout, including when upgrading from the original single-window adapter. Use `docker compose -f compose.yaml -f compose.memory.yaml up -d --build` for the tested allocator settings. Set the flag to false and recreate the service to restore separate parents.
+
+Each slot leases a different window. The pinned adapter reads an inert slot label on each new context before opening its first blank page. It checks context ownership and absence of an opener. Shared slots disable closed-tab and closed-window undo history. Each slot replaces its native host every 250 first-page opens. Slot 1 first turns over at open 100 and slot 0 at 225, keeping the two schedules apart. During replacement a third window may briefly coexist until the previous context closes. The pinned adapter removes per-page and per-context shared metadata on disposal. The browser still runs its normal garbage collector. In shared mode the optional adapter requests one heap minimization pass every 40 page closes. Other configurations keep the original full trim every ten closes. Subprocesses still handle web content. Contexts isolate page storage, but a browser outage or memory pressure affects both slots. Named sessions, unmatched proxies and overflow launches remain outside the shared parent.
+
+Run the two-window lifecycle test with the opt-in image.
+
+```sh
+docker run --rm -i --network none --shm-size 1g -e WARM_POOL_SIZE=2 -e WARM_POOL_ROTATE=true -e WARM_POOL_SHARE_DRIVER=true -e WARM_POOL_REUSE_WINDOW=true -e WARM_POOL_SHARE_BROWSER=true fork-test python - < tests/docker_two_windows.py
+```
+
+To check the window count and same-origin storage isolation, run the following with a locally built image tagged `fork-test`.
+
+```sh
+docker run --rm -i --network none --shm-size 1g -e EXPECT_REUSE=1 -e WARM_POOL_REUSE_WINDOW=true fork-test python - < tests/docker_window_reuse.py
+docker run --rm -i --network none --shm-size 1g fork-test python - < tests/docker_window_reuse.py
+```

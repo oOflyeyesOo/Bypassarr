@@ -32,7 +32,7 @@ class GetBrowserLaunchOptionsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lang_maps_to_locale(self):
         kwargs = await self._capture(env={'LANG': 'en_US.UTF-8'})
-        self.assertEqual(kwargs['launch_options']['locale'], 'en_US.UTF-8')
+        self.assertEqual(kwargs['launch_options']['locale'], 'en-US')
 
     async def test_no_lang_omits_locale(self):
         self.assertNotIn('locale', (await self._capture())['launch_options'])
@@ -85,7 +85,7 @@ class GetBrowserLaunchOptionsTests(unittest.IsolatedAsyncioTestCase):
         kwargs = await self._capture(
             env={'LANG': 'en_US.UTF-8'},
             proxy={'url': 'http://proxy.example.com:8080'}, exit_geo=geo)
-        self.assertEqual(kwargs['launch_options']['locale'], 'en_US.UTF-8')
+        self.assertEqual(kwargs['launch_options']['locale'], 'en-US')
         self.assertEqual(kwargs['launch_options']['geoip'], '203.0.113.10')
 
     async def test_proxy_geo_lookup_failure_fails_open(self):

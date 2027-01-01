@@ -24,17 +24,21 @@ REDACTED = "***"
 # those keep the useful, non-secret structure (names, host, form fields) around
 # the secret so the log line stays diagnosable.
 _MASK_KEY_RE = re.compile(
-    r'(password|passwd|pwd|secret|token|api[_-]?key|authorization|credential|bearer)',
+    r'(password|passwd|pwd|secret|token|api[_-]?key|client[_-]?key|authorization|credential|bearer)',
     re.I,
 )
 
 # Free-form text (error messages, stats entries) may embed a URL.
 _URL_RE = re.compile(r'(?<![a-zA-Z0-9+.\-])[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"\'<>\\]+')
 
-# `key=value` / `key:value` secrets that show up inline in error strings.
+# Full Cookie / Set-Cookie header lines (may contain multiple space/semicolon pairs).
+_COOKIE_HDR_RE = re.compile(r'("?)\b(set-cookie|cookie)\1\s*:\s*("?)[^\r\n"]+\3', re.I)
+
+# `key=value`, `key:value`, and JSON `"key": "value"` secrets in error strings
+# (also matches underscore-prefixed names like proxy_password=, access_token=).
 _KV_SECRET_RE = re.compile(
-    r'\b(password|passwd|pwd|api[_-]?key|token|secret|authorization|cf_clearance)'
-    r'\s*[=:]\s*(?:bearer\s+|basic\s+)?([^\s&"\'<>]+)',
+    r'("?)(?<![a-zA-Z0-9])([\w-]*(?:password|passwd|pwd|api[_-]?key|client[_-]?key|token|secret|authorization|proxy-authorization|cf_clearance))\1'
+    r'\s*([=:])\s*("?)(?:bearer\s+|basic\s+)?([^\s&"\'<>},]+)\4',
     re.I,
 )
 
@@ -80,6 +84,8 @@ def redact_url(url):
     netloc = parts.netloc
     if parts.username is not None or parts.password is not None:
         host = parts.hostname or ''
+        if ':' in host:
+            host = '[%s]' % host
         try:
             port = parts.port
         except ValueError:
@@ -174,6 +180,12 @@ def redact_headers(headers):
                 if isinstance(name, str) and _SENSITIVE_HEADERS.search(name):
                     out.append({k: (REDACTED if k in ('value', 'val') else v)
                                 for k, v in header.items()})
+                else:
+                    out.append(header)
+            elif isinstance(header, str) and ':' in header:
+                name, _ = header.split(':', 1)
+                if _SENSITIVE_HEADERS.search(name.strip()):
+                    out.append('%s: %s' % (name.strip(), REDACTED))
                 else:
                     out.append(header)
             else:
@@ -275,4 +287,11 @@ def redact_text(text):
     if not isinstance(text, str) or not text:
         return text
     text = _URL_RE.sub(lambda m: redact_url(m.group(0)), text)
-    return _KV_SECRET_RE.sub(lambda m: '%s=%s' % (m.group(1), REDACTED), text)
+    text = _COOKIE_HDR_RE.sub(
+        lambda m: '%s%s%s: %s%s%s' % (m.group(1), m.group(2), m.group(1), m.group(3), REDACTED, m.group(3)),
+        text,
+    )
+    return _KV_SECRET_RE.sub(
+        lambda m: '%s%s%s%s%s%s%s' % (m.group(1), m.group(2), m.group(1), m.group(3), m.group(4), REDACTED, m.group(4)),
+        text,
+    )

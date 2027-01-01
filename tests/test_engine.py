@@ -580,3 +580,20 @@ class EngineTabSendTests(unittest.IsolatedAsyncioTestCase):
         await element.click()
         self.assertIn(('get_by_text', 'Verify you are human'), tab._page.calls)
         self.assertIn(('click',), tab._page.calls)
+
+    def test_engine_browser_process_pid(self):
+        br = engine_module.EngineBrowser()
+        self.assertIsNone(br._process_pid)
+        proc = SimpleNamespace(pid=4321)
+        br._browser = SimpleNamespace(
+            _impl_obj=SimpleNamespace(
+                _connection=SimpleNamespace(
+                    _transport=SimpleNamespace(_proc=proc)
+                )
+            )
+        )
+        self.assertEqual(br._process_pid, 4321)
+        proc.pid = 0
+        self.assertIsNone(br._process_pid)
+        br._browser = SimpleNamespace()
+        self.assertIsNone(br._process_pid)

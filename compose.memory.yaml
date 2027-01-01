@@ -1,0 +1,8 @@
+# Optional allocator settings for the Linux shared-driver image.
+# Use alongside compose.yaml. Keep the existing rotation and isolation settings.
+services:
+  bypassarr:
+    environment:
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_TRIM_THRESHOLD_: "131072"
+      NODE_OPTIONS: "--max-semi-space-size=4"

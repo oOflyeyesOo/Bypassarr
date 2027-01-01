@@ -19,10 +19,12 @@ _preparing = set()
 STANDBY_WAIT_SECONDS = 2.0
 # Health-check timeout on a warm tab before declaring the browser dead.
 STANDBY_CHECK_TIMEOUT = 2.0
-# Delay background next-context creation so fast clean requests (~45-60ms)
-# finish without fighting Firefox's parent process for new_context().
+CAMOUCAT_PURGE_INTERVAL = 10
+# Opening a page creates a full Firefox window. Give an active rotating
+# request time to finish before launching a competing window.
 # _finish_release() wakes the event immediately once the response is sent.
-PREPARE_DELAY_SECONDS = float(os.environ.get('WARM_PREPARE_DELAY_SECONDS', '0.15'))
+PREPARE_DELAY_SECONDS = float(os.environ.get('WARM_PREPARE_DELAY_SECONDS') or '0.15')
+ROTATION_PREPARE_DELAY_SECONDS = float(os.environ.get('WARM_PREPARE_DELAY_SECONDS') or '0.75')
 
 
 def _pool_recycle_value(name, cast):
@@ -106,6 +108,7 @@ class Standby:
         self.launching = False
         self.handoff = {}
         self.browser_created_at = None
+        self._rotate = False
         self.browser_uses = 0
         self.ready_since = None
         self._stats_browser = None
@@ -151,7 +154,12 @@ class Standby:
         self.busy = False
         self.launching = False
 
-    async def _launch_browser(self):
+    async def _launch_browser(self, *, refill=False):
+        # Direct fallback requests are not window leases. The group may
+        # already have two owners while a failed slot is being retired.
+        if self._rotate and utils.share_rotation_driver() and (
+                refill or os.getenv('WARM_POOL_SHARE_BROWSER', 'false').lower() != 'true'):
+            return await utils.get_browser(self.proxy, shared_driver=True)
         if self.proxy is not None:
             return await utils.get_browser(self.proxy)
         return await utils.get_browser()
@@ -182,7 +190,7 @@ class Standby:
             try:
                 tab = None
                 if self.browser is None or self.browser.stopped:
-                    browser, tab = await asyncio.wait_for(self._launch_browser(), timeout=30)
+                    browser, tab = await asyncio.wait_for(self._launch_browser(refill=True), timeout=30)
                     self.browser = browser
                 if tab is None:
                     tab = await self._new_context_tab()
@@ -268,8 +276,12 @@ class Standby:
 
     async def _prepare(self, browser):
         try:
-            delay = max(0.0, float(PREPARE_DELAY_SECONDS))
-            if delay > 0 and self._prepare_now is not None:
+            delay = max(0.0, ROTATION_PREPARE_DELAY_SECONDS if self._rotate else PREPARE_DELAY_SECONDS)
+            # A new tab becomes selected in the same window. Never change
+            # the active request's focus, even after a long navigation.
+            if getattr(browser, 'reuse_window', False) is True and self._prepare_now is not None:
+                await self._prepare_now.wait()
+            elif delay > 0 and self._prepare_now is not None:
                 try:
                     await asyncio.wait_for(self._prepare_now.wait(), timeout=delay)
                 except asyncio.TimeoutError:
@@ -320,10 +332,13 @@ class Standby:
             lifecycle.mark('browser_start')
             return await self._launch_browser()
         browser, tab = pair
+        lifecycle.record_preparation(tab)
         self.handoff[id(browser)] = {'tab': tab}
         self.busy = True
         self._track_browser(browser)
         self.browser_uses += 1
+        if self._rotate:
+            logging.debug('Rotation checkout slot=%d lease=%d', getattr(self, '_slot_index', 0), self.browser_uses)
         self.ready_since = None
         if self.ready_event is not None:
             self.ready_event.clear()
@@ -339,7 +354,11 @@ class Standby:
                     with contextlib.suppress(Exception):
                         vis = await asyncio.wait_for(tab.evaluate('document.visibilityState'), timeout=0.5)
                         logging.debug('Standby tab visibility=%s', vis)
-                self._start_prepare(browser)
+                # Independent browsers close before refill on purge boundaries.
+                # A shared parent needs both native windows to stay alive.
+                if (not self._rotate or self.browser_uses % CAMOUCAT_PURGE_INTERVAL
+                        or getattr(browser, '_shared_slot', None) in (0, 1)):
+                    self._start_prepare(browser)
                 return pair
         except asyncio.CancelledError:
             self._drop_pool_handoff(browser)
@@ -352,6 +371,48 @@ class Standby:
         _discard(browser)
         lifecycle.mark('browser_start')
         return await self._launch_browser()
+
+    async def borrow_for_session(self):
+        """Detach an immediately ready, healthy browser for permanent session use.
+
+        Returns None without waiting when no warm browser is idle and ready.
+        Triggers a background refill so subsequent requests keep a warm slot.
+        """
+        if self.worker is None or self.busy or self.ready is None:
+            return None
+        if self._should_recycle(self.ready[0], idle=True):
+            browser = self.ready[0]
+            self._drop_pool_handoff(browser)
+            _discard(browser)
+            return None
+        pair = self._take_ready()
+        if pair is None:
+            return None
+        browser, tab = pair
+        self.busy = True
+        if self.ready_event is not None:
+            self.ready_event.clear()
+        lifecycle.mark('standby_check')
+        try:
+            if not browser.stopped and await asyncio.wait_for(
+                tab.evaluate('1'), timeout=STANDBY_CHECK_TIMEOUT
+            ) == 1:
+                self._drop_pool_handoff(browser)
+                self._stats_browser = None
+                self.browser_created_at = None
+                self.browser_uses = 0
+                self.ready_since = None
+                return pair
+        except asyncio.CancelledError:
+            self._drop_pool_handoff(browser)
+            _discard(browser)
+            raise
+        except Exception:
+            pass
+        logging.debug('Discarding unavailable standby browser')
+        self._drop_pool_handoff(browser)
+        _discard(browser)
+        return None
 
     async def _recycle(self, browser, tab, poisoned=False):
         try:
@@ -410,6 +471,14 @@ class Standby:
         if not poisoned and prep_now is not None:
             prep_now.set()
         if not poisoned and self.prepared is None and prep_task is not None and not prep_task.done():
+            # A rotating slot opens a full new Firefox window. Start closing
+            # the old window before publishing the next one so its close
+            # does not compete with the next checkout's health check.
+            # Reuse needs the previous window until the new tab is attached.
+            reuse = getattr(browser, 'reuse_window', False) is True
+            if self._rotate and not reuse and self.browser_uses % CAMOUCAT_PURGE_INTERVAL:
+                _close_tab_bg(tab)
+                tab = None
             # Wait briefly for the in-flight context prepare instead of
             # discarding it and creating a duplicate context.
             try:
@@ -440,9 +509,15 @@ class Standby:
                 if self.ready_event is not None:
                     self.ready_event.set()
                 return
+            if getattr(browser, 'reuse_window', False) is True and tab is not None:
+                # Retire the entire context before publishing or refilling,
+                # including at the tenth close and after failed preparation.
+                await asyncio.wait_for(tab.close(), timeout=STANDBY_WAIT_SECONDS)
+                tab = None
+                if self.worker is None and prepared is not None:
+                    await prepared.close()
+                    return
             if self.browser is browser and not browser.stopped and prepared is not None:
-                # Publish the already-prepared isolated context BEFORE waiting on
-                # the old tab/context close (Firefox context.close() takes ~500-700ms).
                 self.ready = (browser, prepared)
                 self._record_ready(browser)
                 self.busy = False
@@ -451,8 +526,9 @@ class Standby:
                     self.ready_event.set()
                 _close_tab_bg(tab)
                 return
-            with contextlib.suppress(Exception):
-                await tab.close()
+            if tab is not None:
+                with contextlib.suppress(Exception):
+                    await tab.close()
             # Prepared missing/failed or browser lost: fall back.
             if prepared is not None:
                 with contextlib.suppress(Exception):
@@ -528,6 +604,10 @@ class StandbyPool:
         self.proxy = proxy
         self.slots = [Standby(proxy=proxy) for _ in range(max(1, int(size)))]
         self._cursor = 0
+        self._rotate = len(self.slots) > 1 and os.getenv("WARM_POOL_ROTATE", "false").lower() == "true"
+        for index, slot in enumerate(self.slots):
+            slot._rotate = self._rotate
+            slot._slot_index = index
 
     @property
     def worker(self):
@@ -540,8 +620,35 @@ class StandbyPool:
     async def stop(self):
         await asyncio.gather(*(slot.stop() for slot in self.slots), return_exceptions=True)
 
+    def _rotation_cursor(self, idx):
+        # Camoucat 159 TargetRegistry schedules process-wide memory cleanup
+        # on every tenth page close. Count before checkout. Extra pages
+        # can shift that boundary, so this is only a scheduling hint.
+        if self._rotate and (self.slots[idx].browser_uses + 1) % CAMOUCAT_PURGE_INTERVAL:
+            return idx
+        return (idx + 1) % len(self.slots)
+
     async def take(self):
         n = len(self.slots)
+        preferred = self.slots[self._cursor]
+        # If a purge refill wins the race with a regular release, switching
+        # can strand a ninth lease and put both slots into cleanup together.
+        # Keep the refilled window in reserve for the scheduled rotation.
+        remaining = STANDBY_WAIT_SECONDS
+        reserve = (getattr(preferred.browser, 'reuse_window', False) is True
+                   and any(s is not preferred and s.busy and not s.handoff and s.browser_uses
+                           and s.browser_uses % CAMOUCAT_PURGE_INTERVAL == 0 for s in self.slots))
+        if (self._rotate and preferred.busy and not preferred.handoff
+                and preferred.ready_event is not None and preferred.browser_uses % CAMOUCAT_PURGE_INTERVAL
+                and (reserve or any(s.ready is not None and not s.busy for s in self.slots))):
+            started = time.monotonic()
+            lifecycle.mark('preferred_wait')
+            try:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(preferred.ready_event.wait(), timeout=min(0.6, remaining))
+            finally:
+                remaining = max(0.0, remaining - (time.monotonic() - started))
+                lifecycle.mark('browser_start')
         # Fast path: grab the first immediately ready, non-expired slot.
         for offset in range(n):
             idx = (self._cursor + offset) % n
@@ -552,7 +659,7 @@ class StandbyPool:
                     slot._drop_pool_handoff(browser)
                     _discard(browser)
                     continue
-                self._cursor = (idx + 1) % n
+                self._cursor = self._rotation_cursor(idx)
                 return await slot.take()
         # All slots are launching or busy: wait for the FIRST slot to become ready
         # instead of blocking behind one potentially slower slot.
@@ -562,9 +669,10 @@ class StandbyPool:
             if (slot.launching or slot.busy) and slot.ready_event is not None
         ]
         if waiters:
+            lifecycle.mark('pool_wait')
             try:
                 done, pending = await asyncio.wait(
-                    waiters, timeout=STANDBY_WAIT_SECONDS, return_when=asyncio.FIRST_COMPLETED
+                    waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
                 )
                 for task in pending:
                     task.cancel()
@@ -572,11 +680,13 @@ class StandbyPool:
                 for task in waiters:
                     task.cancel()
                 raise
+            finally:
+                lifecycle.mark('browser_start')
             for offset in range(n):
                 idx = (self._cursor + offset) % n
                 slot = self.slots[idx]
                 if slot.ready is not None and not slot.busy:
-                    self._cursor = (idx + 1) % n
+                    self._cursor = self._rotation_cursor(idx)
                     return await slot.take()
         # Pool-level wait timed out (or no waiters): launch directly instead of
         # double-waiting another STANDBY_WAIT_SECONDS inside slot.take().
@@ -588,6 +698,18 @@ class StandbyPool:
             if await slot.release(browser, tab, poisoned=poisoned):
                 return True
         return False
+
+    async def borrow_for_session(self):
+        n = len(self.slots)
+        for offset in range(n):
+            idx = (self._cursor + offset) % n
+            slot = self.slots[idx]
+            if slot.ready is not None and not slot.busy:
+                pair = await slot.borrow_for_session()
+                if pair is not None:
+                    self._cursor = (idx + 1) % n
+                    return pair
+        return None
 
     def status(self):
         stats = [slot.status() for slot in self.slots]
@@ -697,6 +819,33 @@ def acquire(proxy):
     if _proxy_matches(proxy, _global_proxy):
         return pool.take()
     return _acquire_proxy_standby(proxy)
+
+
+def has_ready_for_session(proxy) -> bool:
+    """Cheap sync peek: True when an idle ready standby matches ``proxy``."""
+    pool = _active_pool()
+    if pool.worker is not None and _proxy_matches(proxy, _global_proxy):
+        if isinstance(pool, StandbyPool) and pool._rotate and utils.share_rotation_driver():
+            return False
+        slots = pool.slots if isinstance(pool, StandbyPool) else (pool,)
+        return any(s.worker is not None and not s.busy and s.ready is not None for s in slots)
+    standby = _proxy_standbys.get(_proxy_key(proxy))
+    return bool(standby is not None and standby.worker is not None
+                and not standby.busy and standby.ready is not None)
+
+
+async def acquire_for_session(proxy):
+    """Borrow an idle ready standby browser for a new persistent session, else None."""
+    pool = _active_pool()
+    if pool.worker is not None and _proxy_matches(proxy, _global_proxy):
+        # Named sessions account for their own driver process subtree.
+        if isinstance(pool, StandbyPool) and pool._rotate and utils.share_rotation_driver():
+            return None
+        return await pool.borrow_for_session()
+    standby = _proxy_standbys.get(_proxy_key(proxy))
+    if standby is not None and standby.worker is not None:
+        return await standby.borrow_for_session()
+    return None
 
 
 async def release(browser, tab, poisoned=False):
