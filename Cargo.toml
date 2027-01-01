@@ -1,0 +1,32 @@
+[package]
+name = "bypassarr-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Slim FlareSolverr-compatible Rust service driving Camoufox directly over Juggler (no Python, no Node.js Playwright)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+camoufox = "0.11"
+camoufox-core = "0.11"
+camoufox-juggler = "0.11"
+camoufox-pkgman = "0.11"
+dashmap = "6"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[patch.crates-io]
+camoufox = { path = "vendor/camoufox" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
