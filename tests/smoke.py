@@ -11,8 +11,19 @@ def docker(*args, data=None, timeout=120):
 
 
 def ready(cid):
-    print(docker('exec', cid, 'curl', '--retry', '20', '--retry-delay', '1',
-                 '--retry-connrefused', '-fs', 'http://127.0.0.1:8191/health'))
+    probe = (
+        "import sys, time, urllib.request\n"
+        "for _ in range(21):\n"
+        "    try:\n"
+        "        with urllib.request.urlopen('http://127.0.0.1:8191/health', timeout=2) as r:\n"
+        "            if r.status == 200:\n"
+        "                print(r.read().decode().strip())\n"
+        "                sys.exit(0)\n"
+        "    except Exception:\n"
+        "        time.sleep(1)\n"
+        "sys.exit(1)\n"
+    )
+    print(docker('exec', cid, 'python', '-c', probe))
     assert docker('exec', cid, 'id', '-u') != '0'
 
 
