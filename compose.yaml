@@ -1,0 +1,19 @@
+services:
+  chrome:
+    build: .
+    image: bypassarr-rs-chrome:local
+    ports:
+      - "127.0.0.1:${CHROME_PORT:-8193}:8191"
+    environment:
+      RENDER_ORIGINS: "${RENDER_ORIGINS:?Set trusted origins}"
+      ALLOW_PRIVATE_URLS: "${ALLOW_PRIVATE_URLS:-false}"
+      CHROME_NO_SANDBOX: "${CHROME_NO_SANDBOX:-false}"
+      CHROME_BACKGROUND_UI: "${CHROME_BACKGROUND_UI:-false}"
+      CHROME_PREWARM: "${CHROME_PREWARM:-false}"
+      CHROME_TIMINGS: "${CHROME_TIMINGS:-false}"
+      CHROME_SPARE_RENDERER: "${CHROME_SPARE_RENDERER:-false}"
+      MAX_RESPONSE_BYTES: "${MAX_RESPONSE_BYTES:-3145728}"
+    shm_size: 1gb
+    mem_limit: 1g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
