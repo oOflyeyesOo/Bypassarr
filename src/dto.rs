@@ -7,6 +7,8 @@ pub struct V1Request {
     pub cmd: Option<String>,
     pub url: Option<String>,
     pub session: Option<String>,
+    #[serde(rename = "session_ttl_minutes", alias = "sessionTtlMinutes", default)]
+    pub session_ttl_minutes: Option<u64>,
     #[serde(default)]
     pub max_timeout: Option<u64>,
     pub cookies: Option<Vec<RequestCookie>>,
@@ -15,6 +17,8 @@ pub struct V1Request {
     pub proxy: Option<ProxyConfig>,
     pub return_only_cookies: Option<bool>,
     pub return_screenshot: Option<bool>,
+    #[serde(alias = "disableMedia", default)]
+    pub block_media: Option<bool>,
     pub wait_in_seconds: Option<u64>,
     #[allow(dead_code)] // Accepted for FlareSolverr request.post compatibility
     pub post_data: Option<String>,
@@ -50,6 +54,8 @@ pub struct V1Response {
     pub end_timestamp: u128,
     pub version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Vec<String>>,
 }
 
@@ -61,6 +67,8 @@ pub struct Solution {
     pub headers: HashMap<String, String>,
     pub response: String,
     pub cookies: Vec<ResponseCookie>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
     #[serde(rename = "turnstile_token", skip_serializing_if = "Option::is_none")]
     pub turnstile_token: Option<String>,
     pub user_agent: String,
@@ -84,6 +92,18 @@ pub struct HealthResponse {
     pub status: &'static str,
     pub engine: &'static str,
     pub version: &'static str,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ReadyResponse {
+    pub status: &'static str,
+    pub engine: &'static str,
+    pub version: &'static str,
+    pub warm_pool_ready: usize,
+    pub warm_pool_size: usize,
+    pub active_requests: usize,
+    pub active_sessions: usize,
+    pub max_concurrent_solves: usize,
 }
 
 #[derive(Debug, Serialize)]

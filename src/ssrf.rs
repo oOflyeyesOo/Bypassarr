@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use thiserror::Error;
 use url::Url;
 
@@ -24,7 +24,10 @@ pub fn validate_url(raw: &str, allow_private: bool) -> Result<Url, SsrfError> {
         "http" | "https" => {}
         other => return Err(SsrfError::UnsupportedScheme(other.to_string())),
     }
-    let host = parsed.host_str().ok_or(SsrfError::MissingHost)?;
+    let host = parsed
+        .host_str()
+        .ok_or(SsrfError::MissingHost)?
+        .trim_matches(['[', ']']);
     if allow_private {
         return Ok(parsed);
     }
@@ -49,7 +52,10 @@ pub async fn validate_url_resolved(raw: &str, allow_private: bool) -> Result<Url
     if allow_private {
         return Ok(parsed);
     }
-    let host = parsed.host_str().ok_or(SsrfError::MissingHost)?;
+    let host = parsed
+        .host_str()
+        .ok_or(SsrfError::MissingHost)?
+        .trim_matches(['[', ']']);
     let port = parsed.port_or_known_default().unwrap_or(443);
     let addrs = tokio::net::lookup_host((host, port))
         .await
@@ -76,6 +82,8 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                // "This host on this network" (0.0.0.0/8)
+                || v4.octets()[0] == 0
                 // Carrier-grade NAT (100.64.0.0/10)
                 || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
         }
@@ -87,8 +95,16 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 // Link-local (fe80::/10)
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
-                // IPv4-mapped IPv6
+                // IPv4-mapped IPv6 (::ffff:0:0/96)
                 || v6.to_ipv4_mapped().is_some_and(|v4| is_blocked_ip(IpAddr::V4(v4)))
+                // Deprecated IPv4-compatible IPv6 (::/96)
+                || (v6.segments()[..6] == [0; 6]
+                    && is_blocked_ip(IpAddr::V4(Ipv4Addr::new(
+                        (v6.segments()[6] >> 8) as u8,
+                        v6.segments()[6] as u8,
+                        (v6.segments()[7] >> 8) as u8,
+                        v6.segments()[7] as u8,
+                    ))))
         }
     }
 }
@@ -119,5 +135,35 @@ mod tests {
     #[test]
     fn allows_private_when_flag_enabled() {
         assert!(validate_url("http://127.0.0.1:8080/", true).is_ok());
+    }
+
+    #[test]
+    fn blocks_ipv4_mapped_and_special_ranges() {
+        for url in [
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://224.0.0.1/",
+            "http://[fc00::1]/",
+            "http://[fd00:ec2::254]/",
+            "http://[fe80::1]/",
+            "http://[ff02::1]/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[::ffff:172.16.0.1]/",
+            "http://[::ffff:192.168.1.1]/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:100.64.0.1]/",
+            "http://[::ffff:0.0.0.0]/",
+            "http://[::ffff:224.0.0.1]/",
+            "http://[::127.0.0.1]/",
+        ] {
+            assert!(validate_url(url, false).is_err(), "expected {url} blocked");
+        }
+        assert!(validate_url("http://[::ffff:93.184.216.34]/", false).is_ok());
+        assert!(validate_url("http://[2606:2800:220:1:248:1893:25c8:1946]/", false).is_ok());
     }
 }

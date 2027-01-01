@@ -2,7 +2,7 @@
 
 A standalone renderer for trusted pages. It shares the Rust Camoufox project's basic JSON request and response format. It uses the Chrome DevTools Protocol over private pipes. The runtime contains no Python or Node service.
 
-One warm browser handles one request at a time. Every render gets a fresh browser context. A timeout during rendering or a protocol failure discards the browser. The next health check or render can restart it.
+A warm browser pool (`WARM_POOL_SIZE`, default 1) serves anonymous renders in fresh browser contexts, while named sessions keep isolated persistent contexts until destroyed or idle-expired. A timeout during rendering or a protocol failure discards the browser process cleanly so the next health check or render can restart it.
 
 ## Build and verify locally
 
@@ -31,15 +31,26 @@ $result.solution | Select-Object url, status, response
 docker compose down
 ```
 
-Use a single origin for the example request. The service has no authentication. Keep it private. Startup checks DNS and rejects local and private addresses by default. Only set `ALLOW_PRIVATE_URLS=true` for explicitly trusted internal fixtures. DNS can change after startup. Apply network egress controls independently of the origin checks.
+Use a single origin for the example request. Authentication is optional; set `BYPASSARR_API_TOKEN` to protect `/v1` and `/stats`, and still keep the service private. Startup checks DNS and rejects local and private addresses by default. Only set `ALLOW_PRIVATE_URLS=true` for explicitly trusted internal fixtures. DNS can change after startup. Apply network egress controls independently of the origin checks.
 
-## API limits
+## API overview
 
-- `GET /` reports engine, version and user agent. `GET /health` checks browser availability.
-- `POST /v1` supports anonymous `request.get` and an empty `sessions.list`. The timeout includes queueing and any optional `waitInSeconds`. The default is 60,000 ms and the maximum is 120,000 ms.
-- Inspect `solution.status` for the document's HTTP status, even when the API returns 200. The response contains the final URL and rendered DOM. Cookies and headers are empty.
-- Invalid options or origins return 400. Render errors and oversized documents return 502. Timeouts return 504. `MAX_RESPONSE_BYTES` defaults to 3 MiB and can be set from 1 to 8,388,608 bytes.
-- Persistent sessions, custom headers, proxies, cookie injection, screenshots, POST rendering, challenge solving and clearance replay are outside this build's scope.
+- `GET /` reports engine, version and default user agent (open).
+- `GET /health` checks browser pool availability (open).
+- `GET /ready` reports warm pool readiness/size, active requests, active sessions and concurrency limit (open).
+- `GET /stats` serves a self-contained HTML dashboard (`text/html; charset=utf-8`), or JSON metrics with `?format=json` (protected when `BYPASSARR_API_TOKEN` is set).
+- `GET /metrics` runs on a separate listener when `PROMETHEUS_ENABLED=true` (default `127.0.0.1:8192`), serving Prometheus text format 0.0.4.
+- `POST /v1` (protected when `BYPASSARR_API_TOKEN` is set) supports:
+  - `sessions.create` (optional `session` name, `proxy`, `userAgent`, `session_ttl_minutes`; returns `session`), `sessions.list`, and `sessions.destroy`.
+  - `request.get` and `request.post` (with `postData`, defaulting to `application/x-www-form-urlencoded` unless `Content-Type` is provided).
+  - Custom request `headers`, `userAgent` override, cookie injection (`cookies`), returned `solution.cookies` and `solution.headers`, `returnOnlyCookies`, `returnScreenshot` (base64 PNG), `blockMedia` / `disableMedia`, and per-request or global `proxy` (`http`/`https`/`socks5`/`socks5h`; auth supported for HTTP/HTTPS proxies).
+  - The timeout (`maxTimeout`, default 60,000 ms, range 1–120,000 ms) includes queueing and any optional `waitInSeconds`.
+- Inspect `solution.status` for the document's HTTP status, even when the API returns 200. Invalid options or disallowed origins return 400, unauthorized calls return 401, missing sessions return 404, duplicate sessions return 409, capacity limits return 429, render errors and oversized documents return 502, and timeouts return 504.
+- Optional acceleration and pooling:
+  - Warm browser pool (`WARM_POOL_SIZE`, `MAX_CONCURRENT_SOLVES`) with recycling (`WARM_POOL_RECYCLE_USES`, `WARM_POOL_RECYCLE_SECONDS`, `WARM_POOL_IDLE_TIMEOUT`) and session limits/TTL (`MAX_SESSIONS`, `SESSION_IDLE_TTL_SECONDS`).
+  - Bounded TTL/LRU response cache with singleflight coalescing (`RESPONSE_CACHE_TTL`, `MAX_RESPONSE_CACHE_ENTRIES`, `MAX_RESPONSE_CACHE_BODY_BYTES`) and optional plain HTTP probe first (`HTTP_PROBE_FIRST`, `HTTP_PROBE_TIMEOUT`, `PROBE_MAX_BODY_BYTES`) for eligible anonymous `request.get` calls only.
+  - Optional auth (`BYPASSARR_API_TOKEN`) accepts `Authorization: Bearer <token>` or `X-API-Key: <token>` using constant-time comparison.
+- Challenge solving, Turnstile/CAPTCHA handling, `cf_clearance` replay, and stealth/evasion remain out of scope.
 
 ## Chrome performance settings
 
