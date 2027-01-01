@@ -89,6 +89,7 @@ class PassiveArtifactGraceTest(unittest.TestCase):
              mock.patch.object(svc, '_post_request_async', new=mock.AsyncMock()), \
              mock.patch.object(svc.utils, 'get_config_log_html', return_value=False), \
              mock.patch.object(svc.utils, 'get_config_disable_media', return_value=False), \
+             mock.patch.object(svc.utils, 'get_user_agent', return_value='TestAgent'), \
              mock.patch.object(svc.lifecycle, 'mark', lambda *a, **k: None), \
              mock.patch.object(svc, 'SOLVE_WAIT', 0), \
              mock.patch.object(svc.asyncio, 'sleep', side_effect=fake_sleep):
@@ -111,6 +112,7 @@ class PassiveArtifactGraceTest(unittest.TestCase):
              mock.patch.object(svc, '_has_cf_clearance', new=mock.AsyncMock(return_value=False)), \
              mock.patch.object(svc.utils, 'get_config_log_html', return_value=False), \
              mock.patch.object(svc.utils, 'get_config_disable_media', return_value=False), \
+             mock.patch.object(svc.utils, 'get_user_agent', return_value='TestAgent'), \
              mock.patch.object(svc.lifecycle, 'mark', lambda *a, **k: None), \
              mock.patch.object(svc, 'SOLVE_WAIT', 0):
             res = asyncio.run(svc._evil_logic_async(req, browser, tab, 'GET'))
