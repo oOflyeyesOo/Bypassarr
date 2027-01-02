@@ -131,10 +131,10 @@ impl WarmPool {
                                 last_used_at: ts,
                             });
                         }
-                        _ => eprintln!("Skipping extra warm browser after tab preparation failed"),
+                        _ => tracing::warn!("Skipping extra warm browser after tab preparation failed"),
                     },
                     _ => {
-                        eprintln!("Skipping extra warm browser after launch failed");
+                        tracing::warn!("Skipping extra warm browser after launch failed");
                         break;
                     }
                 }
@@ -296,7 +296,7 @@ impl WarmPool {
                             }
                         }
                     }
-                    _ => eprintln!("Discarding browser after tab preparation failed"),
+                    _ => tracing::warn!("Discarding browser after tab preparation failed"),
                 }
             });
         } else {

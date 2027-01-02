@@ -22,7 +22,7 @@ pub struct V1Request {
     pub wait_in_seconds: Option<u64>,
     #[allow(dead_code)] // Accepted for FlareSolverr request.post compatibility
     pub post_data: Option<String>,
-    #[serde(rename = "tabs_till_verify")]
+    #[serde(rename = "tabs_till_verify", alias = "tabsTillVerify")]
     pub tabs_till_verify: Option<u32>,
 }
 

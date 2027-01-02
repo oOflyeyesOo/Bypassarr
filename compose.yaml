@@ -32,6 +32,7 @@ services:
       # RESPONSE_CACHE_TTL: "300"
       # MAX_RESPONSE_CACHE_ENTRIES: "256"
       # MAX_RESPONSE_CACHE_BODY_BYTES: "3145728"
+      # MAX_RESPONSE_CACHE_TOTAL_BYTES: "67108864"
       # PROXY_URL: ""
       # PROXY_USERNAME: ""
       # PROXY_PASSWORD: ""
@@ -39,6 +40,12 @@ services:
       # PROMETHEUS_HOST: "127.0.0.1"
       # PROMETHEUS_PORT: "8192"
       # LOG_LEVEL: "info"
+      # CAPTCHA_SOLVER: "none"
+      # CAPTCHA_API_KEY: ""
+      # CAPTCHA_API_URL: "https://2captcha.com"
+      # TURNSTILE_CACHE_TTL: "240"
+      # TURNSTILE_CACHE_MAX_ENTRIES: "256"
+      # SOLVE_WAIT: "0"
     shm_size: 1gb
     mem_limit: 1g
     cap_drop: [ALL]

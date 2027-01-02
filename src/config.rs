@@ -1,10 +1,16 @@
-use crate::{dto::ProxyConfig, ssrf};
+use crate::{
+    captcha::{CaptchaConfig, CaptchaSolverKind},
+    dto::ProxyConfig,
+    ssrf,
+};
 use anyhow::{anyhow, bail, ensure, Result};
 use std::{env, fmt};
 use url::Url;
 
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 3_145_728;
 pub const MAX_ALLOWED_RESPONSE_BYTES: usize = 8_388_608;
+/// Default aggregate cap for retained anonymous GET response bodies: 64 MiB.
+pub const DEFAULT_MAX_RESPONSE_CACHE_TOTAL_BYTES: usize = 67_108_864;
 pub const DEFAULT_HTTP_PROBE_TIMEOUT: u64 = 15;
 pub const MAX_HTTP_PROBE_TIMEOUT: u64 = 120;
 
@@ -39,6 +45,7 @@ pub struct Config {
     pub response_cache_ttl: u64,
     pub max_response_cache_entries: usize,
     pub max_response_cache_body_bytes: usize,
+    pub max_response_cache_total_bytes: usize,
     pub proxy_url: Option<String>,
     pub proxy_username: Option<String>,
     pub proxy_password: Option<String>,
@@ -46,6 +53,10 @@ pub struct Config {
     pub prometheus_host: String,
     pub prometheus_port: u16,
     pub log_level: String,
+    pub captcha: CaptchaConfig,
+    pub turnstile_cache_ttl: u64,
+    pub turnstile_cache_max_entries: usize,
+    pub solve_wait_secs: u64,
 }
 
 impl fmt::Debug for Config {
@@ -87,6 +98,10 @@ impl fmt::Debug for Config {
                 &self.max_response_cache_body_bytes,
             )
             .field(
+                "max_response_cache_total_bytes",
+                &self.max_response_cache_total_bytes,
+            )
+            .field(
                 "proxy_url",
                 &self.proxy_url.as_deref().map(redact_url_userinfo),
             )
@@ -102,6 +117,13 @@ impl fmt::Debug for Config {
             .field("prometheus_host", &self.prometheus_host)
             .field("prometheus_port", &self.prometheus_port)
             .field("log_level", &self.log_level)
+            .field("captcha", &self.captcha)
+            .field("turnstile_cache_ttl", &self.turnstile_cache_ttl)
+            .field(
+                "turnstile_cache_max_entries",
+                &self.turnstile_cache_max_entries,
+            )
+            .field("solve_wait_secs", &self.solve_wait_secs)
             .finish()
     }
 }
@@ -197,6 +219,13 @@ impl Config {
             "MAX_RESPONSE_CACHE_BODY_BYTES",
             DEFAULT_MAX_RESPONSE_BYTES,
         )?;
+        // Zero is accepted and disables the response cache; no upper bound is
+        // imposed beyond the platform's `usize` parsing.
+        let max_response_cache_total_bytes = parse_num::<usize>(
+            &get,
+            "MAX_RESPONSE_CACHE_TOTAL_BYTES",
+            DEFAULT_MAX_RESPONSE_CACHE_TOTAL_BYTES,
+        )?;
 
         let proxy_url = parse_opt_trimmed(&get, "PROXY_URL");
         if let Some(ref raw_proxy) = proxy_url {
@@ -210,6 +239,20 @@ impl Config {
         let prometheus_port = parse_num::<u16>(&get, "PROMETHEUS_PORT", 8192)?;
 
         let log_level = parse_string(&get, "LOG_LEVEL", "info").to_ascii_lowercase();
+        ensure!(
+            crate::logging::level_filter(&log_level).is_some(),
+            "Invalid LOG_LEVEL: {log_level:?} (expected error, warn, info, debug, or trace)"
+        );
+        let captcha_solver = CaptchaSolverKind::parse(
+            &get("CAPTCHA_SOLVER").unwrap_or_else(|| "none".to_owned()),
+        )?;
+        let captcha_api_key = parse_opt_trimmed(&get, "CAPTCHA_API_KEY");
+        let captcha_api_url = parse_opt_trimmed(&get, "CAPTCHA_API_URL");
+        let captcha = CaptchaConfig::from_values(captcha_solver, captcha_api_key, captcha_api_url);
+        let turnstile_cache_ttl = parse_num::<u64>(&get, "TURNSTILE_CACHE_TTL", 240)?;
+        let turnstile_cache_max_entries =
+            parse_num::<usize>(&get, "TURNSTILE_CACHE_MAX_ENTRIES", 256)?;
+        let solve_wait_secs = parse_num::<u64>(&get, "SOLVE_WAIT", 0)?;
 
         Ok(Self {
             host,
@@ -241,6 +284,7 @@ impl Config {
             response_cache_ttl,
             max_response_cache_entries,
             max_response_cache_body_bytes,
+            max_response_cache_total_bytes,
             proxy_url,
             proxy_username,
             proxy_password,
@@ -248,6 +292,10 @@ impl Config {
             prometheus_host,
             prometheus_port,
             log_level,
+            captcha,
+            turnstile_cache_ttl,
+            turnstile_cache_max_entries,
+            solve_wait_secs,
         })
     }
 }
@@ -417,11 +465,48 @@ mod tests {
         assert_eq!(cfg.response_cache_ttl, 300);
         assert_eq!(cfg.max_response_cache_entries, 256);
         assert_eq!(cfg.max_response_cache_body_bytes, 3_145_728);
+        assert_eq!(cfg.max_response_cache_total_bytes, 67_108_864);
+        assert_eq!(
+            cfg.max_response_cache_total_bytes,
+            DEFAULT_MAX_RESPONSE_CACHE_TOTAL_BYTES
+        );
         assert!(cfg.default_proxy().is_none());
         assert!(!cfg.prometheus_enabled);
         assert_eq!(cfg.prometheus_host, "127.0.0.1");
         assert_eq!(cfg.prometheus_port, 8192);
         assert_eq!(cfg.log_level, "info");
+        assert_eq!(cfg.captcha.solver, CaptchaSolverKind::None);
+        assert!(cfg.captcha.api_key.is_none());
+        assert_eq!(cfg.captcha.twocaptcha_base_url, "https://2captcha.com");
+        assert_eq!(cfg.captcha.capsolver_base_url, "https://api.capsolver.com");
+        assert_eq!(cfg.turnstile_cache_ttl, 240);
+        assert_eq!(cfg.turnstile_cache_max_entries, 256);
+        assert_eq!(cfg.solve_wait_secs, 0);
+    }
+
+    #[test]
+    fn parses_captcha_and_turnstile_settings() {
+        let cfg = load(&[
+            ("ALLOW_ALL_ORIGINS", "true"),
+            ("CAPTCHA_SOLVER", "twocaptcha"),
+            ("CAPTCHA_API_KEY", " k-123 "),
+            ("CAPTCHA_API_URL", " https://solver.example/api/ "),
+            ("TURNSTILE_CACHE_TTL", "0"),
+            ("TURNSTILE_CACHE_MAX_ENTRIES", "0"),
+            ("SOLVE_WAIT", "2"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.captcha.solver, CaptchaSolverKind::TwoCaptcha);
+        assert_eq!(cfg.captcha.api_key.as_deref(), Some("k-123"));
+        assert_eq!(cfg.captcha.twocaptcha_base_url, "https://solver.example/api");
+        assert_eq!(cfg.turnstile_cache_ttl, 0);
+        assert_eq!(cfg.turnstile_cache_max_entries, 0);
+        assert_eq!(cfg.solve_wait_secs, 2);
+        assert!(load(&[
+            ("ALLOW_ALL_ORIGINS", "true"),
+            ("CAPTCHA_SOLVER", "not-a-solver"),
+        ])
+        .is_err());
     }
 
     #[test]
@@ -441,6 +526,48 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(overridden.probe_max_body_bytes, 2_097_152);
+    }
+
+    #[test]
+    fn parses_response_cache_total_bytes_default_explicit_and_zero() {
+        let defaulted = load(&[("ALLOW_ALL_ORIGINS", "true")]).unwrap();
+        assert_eq!(
+            defaulted.max_response_cache_total_bytes,
+            DEFAULT_MAX_RESPONSE_CACHE_TOTAL_BYTES
+        );
+        assert_eq!(defaulted.max_response_cache_total_bytes, 67_108_864);
+
+        let explicit = load(&[
+            ("ALLOW_ALL_ORIGINS", "true"),
+            ("MAX_RESPONSE_CACHE_TOTAL_BYTES", "1048576"),
+        ])
+        .unwrap();
+        assert_eq!(explicit.max_response_cache_total_bytes, 1_048_576);
+
+        // Zero is accepted: it disables the response cache at runtime.
+        let zero = load(&[
+            ("ALLOW_ALL_ORIGINS", "true"),
+            ("MAX_RESPONSE_CACHE_TOTAL_BYTES", "0"),
+        ])
+        .unwrap();
+        assert_eq!(zero.max_response_cache_total_bytes, 0);
+
+        // Whitespace-only values fall back to the default.
+        let blank = load(&[
+            ("ALLOW_ALL_ORIGINS", "true"),
+            ("MAX_RESPONSE_CACHE_TOTAL_BYTES", "  "),
+        ])
+        .unwrap();
+        assert_eq!(
+            blank.max_response_cache_total_bytes,
+            DEFAULT_MAX_RESPONSE_CACHE_TOTAL_BYTES
+        );
+
+        assert!(load(&[
+            ("ALLOW_ALL_ORIGINS", "true"),
+            ("MAX_RESPONSE_CACHE_TOTAL_BYTES", "not-a-number"),
+        ])
+        .is_err());
     }
 
     #[test]
@@ -514,6 +641,7 @@ mod tests {
         let cfg = load(&[
             ("ALLOW_ALL_ORIGINS", "true"),
             ("BYPASSARR_API_TOKEN", "super-secret-token"),
+            ("CAPTCHA_API_KEY", "captcha-super-secret"),
             ("PROXY_URL", "http://bob:pw@proxy.example.com:8080"),
             ("PROXY_USERNAME", "bob-user"),
             ("PROXY_PASSWORD", "bob-pass"),
@@ -521,6 +649,7 @@ mod tests {
         .unwrap();
         let formatted = format!("{cfg:?}");
         assert!(!formatted.contains("super-secret-token"));
+        assert!(!formatted.contains("captcha-super-secret"));
         assert!(!formatted.contains("bob:pw"));
         assert!(!formatted.contains("bob-user"));
         assert!(!formatted.contains("bob-pass"));

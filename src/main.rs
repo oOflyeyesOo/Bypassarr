@@ -1,11 +1,14 @@
 mod cache;
+mod captcha;
 mod chrome;
 mod config;
 mod dto;
+mod logging;
 mod observability;
 mod pool;
 mod probe;
 mod ssrf;
+mod turnstile;
 
 use anyhow::Result;
 use axum::{
@@ -17,7 +20,8 @@ use axum::{
     Json, Router,
 };
 use cache::{cache_key, AcquireResult, ResponseCache};
-use chrome::{BrowserLaunchConfig, RenderOptions, RequestMethod};
+use captcha::CaptchaSolver;
+use chrome::{BrowserLaunchConfig, ChallengeFailure, RenderOptions, RequestMethod};
 use config::{origin_allowed, Config};
 use dto::{now_millis, HealthResponse, ReadyResponse, RootResponse, Solution, V1Request, V1Response};
 use observability::{
@@ -29,6 +33,7 @@ use pool::{
 };
 use probe::{HttpProbe, ProbeConfig, ProbeError, ProbeMethod, ProbeRequest, DEFAULT_MAX_REDIRECTS};
 use serde::Deserialize;
+use turnstile::{TokenCache, TurnstileRuntime};
 use std::{
     fmt::Write as _,
     fs,
@@ -127,6 +132,7 @@ fn is_cache_and_probe_eligible(req: &V1Request, method: RequestMethod, wait_secs
     }
     if req.session.is_some()
         || req.proxy.is_some()
+        || req.tabs_till_verify.is_some()
         || req.return_only_cookies.unwrap_or(false)
         || req.return_screenshot.unwrap_or(false)
         || req.block_media.unwrap_or(false)
@@ -195,25 +201,40 @@ fn decide_probe_error(
     }
 }
 
-fn map_session_error(err: SessionError) -> (StatusCode, &'static str) {
+fn is_turnstile_anonymous(req: &V1Request) -> bool {
+    req.session.is_none()
+        && req.proxy.is_none()
+        && req.cookies.as_ref().map_or(true, |c| c.is_empty())
+        && req.headers.as_ref().map_or(true, |h| h.is_empty())
+        && req.user_agent.is_none()
+}
+
+fn map_session_error(err: SessionError) -> (StatusCode, String) {
     match err {
-        SessionError::InvalidName => (StatusCode::BAD_REQUEST, "Invalid session id"),
-        SessionError::AlreadyExists => (StatusCode::CONFLICT, "Session already exists"),
-        SessionError::NotFound => (StatusCode::NOT_FOUND, "The session doesn't exist."),
+        SessionError::InvalidName => (StatusCode::BAD_REQUEST, "Invalid session id".to_owned()),
+        SessionError::AlreadyExists => (StatusCode::CONFLICT, "Session already exists".to_owned()),
+        SessionError::NotFound => (
+            StatusCode::NOT_FOUND,
+            "The session doesn't exist.".to_owned(),
+        ),
         SessionError::CapacityReached => (
             StatusCode::TOO_MANY_REQUESTS,
-            "Maximum session limit reached",
+            "Maximum session limit reached".to_owned(),
         ),
         SessionError::ProxyMismatch => (
             StatusCode::BAD_REQUEST,
-            "Requested proxy does not match session proxy",
+            "Requested proxy does not match session proxy".to_owned(),
         ),
         SessionError::Browser(e) => {
-            eprintln!("Session browser error: {e}");
-            (
-                StatusCode::BAD_GATEWAY,
-                "Chrome could not render the requested document",
-            )
+            if e.downcast_ref::<ChallengeFailure>().is_some() {
+                (StatusCode::BAD_GATEWAY, e.to_string())
+            } else {
+                logging::log_error("session_browser", &*e);
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "Chrome could not render the requested document".to_owned(),
+                )
+            }
         }
     }
 }
@@ -519,15 +540,6 @@ async fn handle_render(
     method: RequestMethod,
     start: u128,
 ) -> (StatusCode, Json<V1Response>) {
-    if req.tabs_till_verify.is_some() {
-        return err_reply(
-            start,
-            &state.metrics,
-            StatusCode::BAD_REQUEST,
-            "tabs_till_verify is not supported",
-            "api",
-        );
-    }
     if method == RequestMethod::Get && req.post_data.is_some() {
         return err_reply(
             start,
@@ -624,6 +636,9 @@ async fn handle_render(
         block_media: req.block_media.unwrap_or(state.config.disable_media),
         ignore_cert_errors: state.config.ignore_certificate_errors,
         proxy: req.proxy.clone(),
+        tabs_till_verify: req.tabs_till_verify,
+        deadline: Some(deadline),
+        turnstile_anonymous: is_turnstile_anonymous(&req),
     };
 
     if is_cache_and_probe_eligible(&req, method, wait_secs) {
@@ -685,31 +700,39 @@ async fn handle_render(
             };
             match state.probe.fetch(&probe_req).await {
                 Ok(resp) => {
-                    let sol = Solution {
-                        url: resp.url,
-                        status: resp.status,
-                        headers: resp.headers,
-                        response: resp.body,
-                        cookies: Vec::new(),
-                        screenshot: None,
-                        turnstile_token: None,
-                        user_agent: resp.user_agent,
-                    };
-                    if let Some(guard) = leader_guard {
-                        if sol.status < 500 {
-                            guard.complete(sol.clone());
+                    if turnstile::response_looks_like_challenge(
+                        resp.status,
+                        &resp.body,
+                        &resp.headers,
+                    ) {
+                        tracing::info!("HTTP probe returned a challenge page; falling back to Chrome");
+                    } else {
+                        let sol = Solution {
+                            url: resp.url,
+                            status: resp.status,
+                            headers: resp.headers,
+                            response: resp.body,
+                            cookies: Vec::new(),
+                            screenshot: None,
+                            turnstile_token: None,
+                            user_agent: resp.user_agent,
+                        };
+                        if let Some(guard) = leader_guard {
+                            if sol.status < 500 && sol.turnstile_token.is_none() {
+                                guard.complete(sol.clone());
+                            }
                         }
+                        state.metrics.record_probe_hit();
+                        state.metrics.record_ok();
+                        return v1_reply(
+                            start,
+                            StatusCode::OK,
+                            "Fetched with HTTP probe",
+                            Some(sol),
+                            None,
+                            None,
+                        );
                     }
-                    state.metrics.record_probe_hit();
-                    state.metrics.record_ok();
-                    return v1_reply(
-                        start,
-                        StatusCode::OK,
-                        "Fetched with HTTP probe",
-                        Some(sol),
-                        None,
-                        None,
-                    );
                 }
                 Err(err) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -721,7 +744,7 @@ async fn handle_render(
                     ) {
                         return err_reply(start, &state.metrics, code, msg, url);
                     }
-                    eprintln!("HTTP probe falling back to Chrome: {err}");
+                    logging::log_error("probe", &err);
                 }
             }
         }
@@ -729,7 +752,7 @@ async fn handle_render(
         return match timeout_at(deadline, state.pool.render(&opts)).await {
             Ok(Ok(sol)) => {
                 if let Some(guard) = leader_guard {
-                    if sol.status < 500 {
+                    if sol.status < 500 && sol.turnstile_token.is_none() {
                         guard.complete(sol.clone());
                     }
                 }
@@ -748,12 +771,17 @@ async fn handle_render(
                 )
             }
             Ok(Err(e)) => {
-                eprintln!("Render failed: {e}");
+                let message = if e.downcast_ref::<ChallengeFailure>().is_some() {
+                    e.to_string()
+                } else {
+                    logging::log_error("render", &*e);
+                    "Chrome could not render the requested document".to_owned()
+                };
                 err_reply(
                     start,
                     &state.metrics,
                     StatusCode::BAD_GATEWAY,
-                    "Chrome could not render the requested document",
+                    message,
                     url,
                 )
             }
@@ -822,12 +850,17 @@ async fn handle_render(
                 )
             }
             Ok(Err(e)) => {
-                eprintln!("Render failed: {e}");
+                logging::log_error("render", &*e);
+                let message = if e.downcast_ref::<ChallengeFailure>().is_some() {
+                    e.to_string()
+                } else {
+                    "Chrome could not render the requested document".to_owned()
+                };
                 err_reply(
                     start,
                     &state.metrics,
                     StatusCode::BAD_GATEWAY,
-                    "Chrome could not render the requested document",
+                    message,
                     url,
                 )
             }
@@ -862,6 +895,7 @@ async fn shutdown() {
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Config::from_env()?;
+    logging::init(&config.log_level)?;
     if !config.allow_private_urls {
         for origin in &config.render_origins {
             timeout(
@@ -872,6 +906,14 @@ async fn main() -> Result<()> {
         }
     }
 
+    let turnstile_runtime = TurnstileRuntime::new(
+        CaptchaSolver::new(config.captcha.clone()),
+        TokenCache::new(
+            config.turnstile_cache_ttl,
+            config.turnstile_cache_max_entries,
+        ),
+        config.solve_wait_secs,
+    );
     let launch_config = BrowserLaunchConfig {
         origins: config.render_origins.clone(),
         allow_all_origins: config.allow_all_origins,
@@ -884,6 +926,7 @@ async fn main() -> Result<()> {
         ignore_cert_errors: config.ignore_certificate_errors,
         headless: config.headless,
         default_proxy: config.default_proxy(),
+        turnstile: turnstile_runtime,
     };
     let pool = WarmPool::start(WarmPoolConfig {
         pool_size: config.warm_pool_size,
@@ -909,6 +952,7 @@ async fn main() -> Result<()> {
         config.response_cache_ttl,
         config.max_response_cache_entries,
         config.max_response_cache_body_bytes,
+        config.max_response_cache_total_bytes,
     );
     let probe = HttpProbe::new(ProbeConfig {
         origins: config.render_origins.clone(),
@@ -966,10 +1010,7 @@ async fn main() -> Result<()> {
             state.config.prometheus_port,
         ))
         .await?;
-        eprintln!(
-            "Prometheus metrics listening on {}",
-            prom_listener.local_addr()?
-        );
+        tracing::info!("Prometheus metrics listening");
         let prom_app = Router::new()
             .route("/metrics", get(prometheus_metrics))
             .with_state(state.clone());
@@ -986,7 +1027,7 @@ async fn main() -> Result<()> {
                 .with_graceful_shutdown(prom_shutdown)
                 .await
             {
-                eprintln!("Prometheus listener stopped with error: {err}");
+                logging::log_error("prometheus_listener", &err);
             }
         }))
     } else {
@@ -1010,7 +1051,7 @@ async fn main() -> Result<()> {
 
     let listener =
         tokio::net::TcpListener::bind((state.config.host.as_str(), state.config.port)).await?;
-    eprintln!("Chrome renderer listening on {}", listener.local_addr()?);
+    tracing::info!("Chrome renderer listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())
         .await?;
@@ -1120,6 +1161,10 @@ mod tests {
             },
             V1Request {
                 block_media: Some(true),
+                ..Default::default()
+            },
+            V1Request {
+                tabs_till_verify: Some(1),
                 ..Default::default()
             },
             V1Request {

@@ -3,6 +3,7 @@ param(
     [switch]$Auth,
     [switch]$Probe,
     [switch]$Metrics,
+    [switch]$Turnstile,
     [string]$PythonImage = 'python:3.13-slim'
 )
 $ErrorActionPreference = 'Stop'
@@ -83,4 +84,13 @@ if ($Metrics) {
         'PROMETHEUS_HOST=127.0.0.1',
         'PROMETHEUS_PORT=8192'
     ) -PyArgs @('--metrics-port', '8192')
+}
+
+if ($Turnstile) {
+    Invoke-OfflinePass -Label 'turnstile' -ExtraEnv @(
+        'CAPTCHA_SOLVER=twocaptcha',
+        'CAPTCHA_API_KEY=test-key',
+        'CAPTCHA_API_URL=http://127.0.0.1:9021/solver',
+        'TURNSTILE_CACHE_TTL=60'
+    ) -PyArgs @('--turnstile')
 }
