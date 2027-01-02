@@ -51,6 +51,13 @@ async fn main() -> anyhow::Result<()> {
         client,
     });
 
+    // Start Camoufox during server bind/startup so the first public request does
+    // not pay the full Firefox process + Juggler handshake cost.
+    let warm_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        warm_state.engine.warmup().await;
+    });
+
     let app = Router::new()
         .route("/", get(root_handler))
         .route("/health", get(health_handler))
