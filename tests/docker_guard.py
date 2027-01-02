@@ -66,7 +66,9 @@ async def verify(base):
     socket_link = profile / 'SingletonSocket'
     socket_dir = socket_link.readlink().parent if socket_link.is_symlink() else None
     try:
-        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), patch.object(svc, '_validate_request_url', policy):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+             patch.object(svc, '_try_validate_cached_url', return_value=None), \
+             patch.object(svc, '_validate_request_url', policy):
             await svc._guard_browser_requests(tab)
             await svc._navigate(tab, base + '/page')
             await asyncio.sleep(.3)

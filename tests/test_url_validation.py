@@ -1,4 +1,5 @@
 """Offline tests for URL and proxy validation (SSRF hardening)."""
+import ipaddress
 import socket
 import sys
 import unittest
@@ -74,6 +75,35 @@ class ValidateRequestUrlTest(unittest.TestCase):
         with patch.object(svc, 'ALLOW_PRIVATE_URLS', True):
             svc._validate_request_url('http://127.0.0.1:8191/page')
             svc._validate_request_url('http://localhost/admin')
+
+
+class CachedUrlPolicyTest(unittest.TestCase):
+    def test_public_ip_and_allow_private(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False):
+            self.assertTrue(svc._try_validate_cached_url('https://93.184.216.34/path?q=1'))
+            self.assertFalse(svc._try_validate_cached_url('http://127.0.0.1:8191/page'))
+            self.assertFalse(svc._try_validate_cached_url('http://localhost/admin'))
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', True):
+            self.assertTrue(svc._try_validate_cached_url('http://127.0.0.1:8191/page'))
+
+    def test_uncached_host_returns_none_then_uses_dns_cache(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+             patch.dict(svc._dns_cache, {}, clear=True):
+            self.assertIsNone(svc._try_validate_cached_url('https://example.com/'))
+            svc._dns_cache_put('example.com', (ipaddress.ip_address('93.184.216.34'),), None)
+            self.assertTrue(svc._try_validate_cached_url('https://example.com/'))
+            svc._dns_cache_put('example.com', (ipaddress.ip_address('127.0.0.1'),), None)
+            self.assertFalse(svc._try_validate_cached_url('https://example.com/'))
+            svc._dns_cache_put('example.com', (), 'gaierror')
+            self.assertFalse(svc._try_validate_cached_url('https://example.com/'))
+
+    def test_malformed_urls_return_false(self):
+        with patch.object(svc, 'ALLOW_PRIVATE_URLS', False), \
+             patch.dict(svc._dns_cache, {}, clear=True):
+            for url in (None, 123, 'file:///etc/passwd', 'http://', 'http://bad host',
+                        'https://host:abc', 'http://exa\tmple.com', 'http://exa\\mple.com'):
+                with self.subTest(url=url):
+                    self.assertFalse(svc._try_validate_cached_url(url))
 
 
 class ValidateProxyTest(unittest.TestCase):
