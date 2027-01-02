@@ -15,20 +15,6 @@ pub const DEFAULT_UA: &str =
 const PROBE_JS: &str = r#"(() => {
     const title = (document.title || '').toLowerCase();
     const q = (s) => document.querySelector(s) !== null;
-    const describeEl = (el) => {
-        if (!el || el.nodeType !== 1) return null;
-        const r = el.getBoundingClientRect();
-        return {
-            tag: el.tagName.toLowerCase(),
-            id: el.id || '',
-            cls: String(el.className || '').slice(0, 180),
-            role: el.getAttribute('role') || '',
-            state: el.getAttribute('data-state') || el.getAttribute('data-status') || el.getAttribute('aria-checked') || '',
-            src: (el.getAttribute('src') || '').slice(0, 120),
-            x: Math.round(r.left), y: Math.round(r.top),
-            w: Math.round(r.width), h: Math.round(r.height),
-        };
-    };
     const isInterstitial = (
         title.includes('just a moment') ||
         title.includes('attention required') ||
@@ -37,115 +23,117 @@ const PROBE_JS: &str = r#"(() => {
         q('#challenge-form') ||
         q('#cf-challenge-running')
     );
+    const hasTurnstile = (
+        q('input[name="cf-turnstile-response"]') ||
+        q('textarea[name="cf-turnstile-response"]') ||
+        q('.cf-turnstile') ||
+        q('[data-sitekey]') ||
+        q('iframe[src*="challenges.cloudflare.com"]') ||
+        q('iframe[src*="turnstile"]')
+    );
+    // Cheap per-poll state only: title + a handful of querySelector calls. The
+    // heavy DOM walk (box finder) runs separately and only when a click is due.
+    const token = (() => {
+        const inp = document.querySelector('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
+        if (inp && inp.value && inp.value.length > 0) return inp.value;
+        if (!hasTurnstile) return null;
+        const walk = (root) => {
+            if (!root || !root.querySelectorAll) return '';
+            for (const el of root.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]')) {
+                if (el.value && el.value.length > 0) return el.value;
+            }
+            for (const el of root.querySelectorAll('*')) {
+                if (el.shadowRoot) {
+                    const nested = walk(el.shadowRoot);
+                    if (nested) return nested;
+                }
+            }
+            return '';
+        };
+        return walk(document) || null;
+    })();
+    return { isInterstitial, hasTurnstile, token };
+})()"#;
 
-    const findToken = (root) => {
-        if (!root || !root.querySelectorAll) return '';
-        const inputs = root.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
-        for (const el of inputs) {
-            if (el.value && el.value.length > 0) return el.value;
+/// Locates the real Turnstile checkbox/widget/iframe. Falls back to the
+/// `cf-turnstile-response` input container (and then the challenge form) because
+/// Cloudflare interstitials render their checkbox inside a cross-origin iframe
+/// that the top document cannot traverse; the clickable area is still reachable
+/// through those container rectangles.
+const CLICK_BOX_JS: &str = r#"(() => {
+    const center = (r) => ({ x: r.left + r.width / 2.0, y: r.top + r.height / 2.0 });
+    const leftish = (r) => ({ x: r.left + 30.0, y: r.top + r.height / 2.0 });
+    const debug = {
+        iframes: Array.from(document.querySelectorAll('iframe')).slice(0, 6).map((f) => {
+            const r = f.getBoundingClientRect();
+            return (f.getAttribute('src') || '').slice(0, 50) + '@' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height);
+        }),
+        checkboxes: Array.from(document.querySelectorAll('input[type="checkbox"]')).filter((el) => {
+            const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+        }).length,
+        hasTurnstileInput: !!document.querySelector('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'),
+        hasChallengeDiv: !!document.querySelector('#challenge-running, #cf-challenge-running, #challenge-form'),
+        hasWidget: !!document.querySelector('.cf-turnstile, [data-sitekey]'),
+    };
+    const visit = (root) => {
+        if (!root || !root.querySelectorAll) return null;
+        for (const el of root.querySelectorAll('input[type="checkbox"]')) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.width <= 90 && r.height <= 90) {
+                return { ...center(r), kind: 'checkbox' };
+            }
+        }
+        for (const f of root.querySelectorAll('iframe')) {
+            const src = (f.getAttribute('src') || '').toLowerCase();
+            if (src.includes('challenges.cloudflare.com') || src.includes('turnstile')) {
+                const r = f.getBoundingClientRect();
+                if (r.width >= 100 && r.height >= 40) {
+                    return { ...center(r), kind: 'iframe' };
+                }
+            }
+        }
+        for (const el of root.querySelectorAll('.cf-turnstile, [data-sitekey], #turnstile-wrapper, [id^="cf-chl-widget"]')) {
+            const r = el.getBoundingClientRect();
+            if (r.width >= 100 && r.height >= 40 && r.height <= 300) {
+                return { ...center(r), kind: 'widget' };
+            }
         }
         for (const el of root.querySelectorAll('*')) {
             if (el.shadowRoot) {
-                const nested = findToken(el.shadowRoot);
-                if (nested) return nested;
+                const found = visit(el.shadowRoot);
+                if (found) return found;
             }
         }
-        return '';
+        return null;
     };
-
-    const hasTurnstile = (
-        q('input[name="cf-turnstile-response"]') ||
-        q('.cf-turnstile') ||
-        q('[data-sitekey]') ||
-        q('iframe[src*="challenges.cloudflare.com"]')
-    );
-
-    const findIframes = (root, out) => {
-        if (!root || !root.querySelectorAll) return;
-        for (const f of root.querySelectorAll('iframe')) {
-            const src = (f.getAttribute('src') || f.src || '').toLowerCase();
-            if (src.includes('challenges.cloudflare.com') || src.includes('turnstile')) {
-                const r = f.getBoundingClientRect();
-                if (r.width >= 150 && r.height >= 40) {
-                    out.push({ x: r.left, y: r.top, w: r.width, h: r.height, kind: 'iframe', el: f });
+    let found = visit(document);
+    if (!found) {
+        // Walk up from the response input but only accept a checkbox-height
+        // container (<= 120px). Large page sections (e.g. a 176px `.main-content`)
+        // would otherwise be clicked during early DOM layout and miss the widget.
+        for (const inp of document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]')) {
+            let p = inp.parentElement;
+            for (let i = 0; i < 6 && p; i++) {
+                const r = p.getBoundingClientRect();
+                if (r.width >= 180 && r.height >= 40 && r.height <= 120) {
+                    found = { ...leftish(r), kind: 'parent' };
+                    break;
                 }
+                p = p.parentElement;
+            }
+            if (found) break;
+        }
+    }
+    if (!found) {
+        const form = document.querySelector('#challenge-form, #cf-challenge-running');
+        if (form) {
+            const r = form.getBoundingClientRect();
+            if (r.width >= 180 && r.height >= 40 && r.height <= 160) {
+                found = { ...leftish(r), kind: 'form' };
             }
         }
-        for (const el of root.querySelectorAll('*')) {
-            if (el.shadowRoot) findIframes(el.shadowRoot, out);
-        }
-    };
-
-    const findBox = () => {
-        const candidates = [];
-        findIframes(document, candidates);
-        if (candidates.length === 0) {
-            for (const el of document.querySelectorAll('.cf-turnstile, [data-sitekey], #turnstile-wrapper, [id^="cf-chl-widget"]')) {
-                const r = el.getBoundingClientRect();
-                if (r.width >= 150 && r.height >= 40 && r.height <= 260) {
-                    candidates.push({ x: r.left, y: r.top, w: r.width, h: r.height, kind: 'widget', el });
-                }
-            }
-        }
-        if (candidates.length === 0) {
-            for (const inp of document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]')) {
-                let p = inp.parentElement;
-                for (let i = 0; i < 6 && p; i++) {
-                    const r = p.getBoundingClientRect();
-                    if (r.width >= 180 && r.height >= 40 && r.height <= 220) {
-                        candidates.push({ x: r.left, y: r.top, w: r.width, h: r.height, kind: 'parent', el: p });
-                        break;
-                    }
-                    p = p.parentElement;
-                }
-            }
-        }
-        if (candidates.length === 0) {
-            const form = document.querySelector('#challenge-form, #cf-challenge-running');
-            if (form) {
-                const r = form.getBoundingClientRect();
-                if (r.width >= 180 && r.height >= 40) {
-                    candidates.push({ x: r.left, y: r.top, w: r.width, h: Math.min(r.height, 80), kind: 'form', el: form });
-                }
-            }
-        }
-        if (candidates.length === 0) return null;
-        candidates.sort((a, b) => (b.w * b.h) - (a.w * a.h));
-        const b = candidates[0];
-        return {
-            x: b.x + 30.0,
-            y: b.y + b.h / 2.0,
-            kind: b.kind,
-            candidates: candidates.slice(0, 6).map((c) => ({
-                ...describeEl(c.el),
-                kind: c.kind,
-                x0: Math.round(c.x), y0: Math.round(c.y),
-                w0: Math.round(c.w), h0: Math.round(c.h),
-            })),
-        };
-    };
-
-    const diag = () => {
-        const iframes = Array.from(document.querySelectorAll('iframe')).map(f => {
-            const r = f.getBoundingClientRect();
-            return `${f.src.slice(0,45)}@${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)}`;
-        });
-        const inputs = Array.from(document.querySelectorAll('input[name="cf-turnstile-response"]')).map(el => {
-            const pr = el.parentElement ? el.parentElement.getBoundingClientRect() : null;
-            return pr ? `${el.parentElement.tagName}#${el.parentElement.id}.${el.parentElement.className}@${Math.round(pr.width)}x${Math.round(pr.height)}` : 'noparent';
-        });
-        return `if=${iframes.length}[${iframes.slice(0,2).join('|')}] inp=${inputs.length}[${inputs.slice(0,2).join('|')}]`;
-    };
-
-    const token = findToken(document);
-    const box = findBox();
-    return {
-        isInterstitial,
-        hasTurnstile,
-        token: token || null,
-        box,
-        diag: (!box && (isInterstitial || hasTurnstile)) ? diag() : null,
-    };
+    }
+    return found ? { ...found, debug } : { debug };
 })()"#;
 
 #[derive(Default)]
@@ -153,9 +141,12 @@ struct DomProbe {
     is_interstitial: bool,
     has_turnstile: bool,
     token: Option<String>,
-    click_point: Option<(f64, f64, String)>,
-    box_debug: Option<Value>,
-    diag: Option<String>,
+}
+
+struct ClickBox {
+    x: f64,
+    y: f64,
+    kind: String,
 }
 
 fn parse_probe(val: &Value) -> DomProbe {
@@ -172,31 +163,22 @@ fn parse_probe(val: &Value) -> DomProbe {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let click_box = val.get("box");
-    let click_point = click_box.and_then(|b| {
-        let x = b.get("x")?.as_f64()?;
-        let y = b.get("y")?.as_f64()?;
-        let kind = b
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("box")
-            .to_string();
-        Some((x, y, kind))
-    });
-    let box_debug = click_box.and_then(|b| b.get("candidates")).cloned();
-    let diag = val
-        .get("diag")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     DomProbe {
         is_interstitial,
         has_turnstile,
         token,
-        click_point,
-        box_debug,
-        diag,
     }
+}
+
+fn parse_click_box(val: &Value) -> Option<ClickBox> {
+    let x = val.get("x")?.as_f64()?;
+    let y = val.get("y")?.as_f64()?;
+    let kind = val
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("box")
+        .to_string();
+    Some(ClickBox { x, y, kind })
 }
 
 struct EngineCore {
@@ -233,6 +215,7 @@ impl CamoufoxEngine {
             .os(SupportedOs::Linux)
             .locale("en-US")
             .humanize()
+            .main_world_eval(true)
             .build()
             .context("failed to build Camoufox LaunchOptions")?;
         options.exclude_addons = vec![camoufox_pkgman::DefaultAddon::Ubo];
@@ -355,6 +338,7 @@ impl CamoufoxEngine {
         let mut saw_challenge = probe.is_interstitial || probe.has_turnstile;
         let mut turnstile_token = probe.token.clone();
         let mut clicks: u32 = 0;
+        let mut box_misses: u32 = 0;
         let mut click_ms: u128 = 0;
         let mut next_click_at = Instant::now();
         let mut timed_out = false;
@@ -375,7 +359,6 @@ impl CamoufoxEngine {
                 url,
                 interstitial = probe.is_interstitial,
                 turnstile = probe.has_turnstile,
-                has_box = probe.click_point.is_some(),
                 "Challenge detected"
             );
 
@@ -406,49 +389,53 @@ impl CamoufoxEngine {
                 }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    tracing::warn!(url, clicks, diag = ?probe.diag, "Challenge timed out");
+                    tracing::warn!(url, clicks, "Challenge timed out");
                     break;
                 }
 
+                // Click a real Turnstile widget/checkbox when one can be located. The
+                // box finder prefers the precise checkbox/widget/iframe and only then
+                // falls back to the response-input container, which is how Cloudflare
+                // interstitials expose their otherwise-untraversable checkbox.
                 let challenge_present = probe.is_interstitial || probe.has_turnstile;
-                if clicks < 4
+                if clicks < 3
+                    && box_misses < 3
                     && challenge_present
-                    && probe.click_point.is_some()
                     && Instant::now() >= next_click_at
                     && clearance_seen_at.is_none()
                 {
-                    if let Some((x, y, kind)) = probe.click_point.as_ref() {
-                        clicks += 1;
-                        tracing::info!(
-                            url,
-                            clicks,
-                            x,
-                            y,
-                            kind = %kind,
-                            candidates = ?probe.box_debug,
-                            "Clicking Turnstile checkbox"
-                        );
-                        let click_started = Instant::now();
-                        let click_result = self.smooth_click(page, *x, *y).await;
-                        click_ms += click_started.elapsed().as_millis();
-                        if let Err(err) = click_result {
-                            tracing::warn!(url, clicks, error = %err, "Turnstile click failed");
+                    match self.find_click_box(page).await {
+                        Some(box_) => {
+                            clicks += 1;
+                            tracing::info!(
+                                url,
+                                clicks,
+                                x = box_.x,
+                                y = box_.y,
+                                kind = %box_.kind,
+                                "Clicking Turnstile checkbox"
+                            );
+                            let click_started = Instant::now();
+                            let click_result = self.smooth_click(page, box_.x, box_.y).await;
+                            click_ms += click_started.elapsed().as_millis();
+                            if let Err(err) = click_result {
+                                tracing::warn!(url, clicks, error = %err, "Turnstile click failed");
+                            }
+                            // Clearance cannot appear in the milliseconds around the input
+                            // events; avoid a redundant cookie Juggler call right after.
+                            last_cookie_check = Instant::now();
+                            next_click_at = Instant::now() + Duration::from_millis(3_000);
                         }
-                        // Clearance cannot appear in the milliseconds around the input events;
-                        // avoid a redundant cookie Juggler call immediately after clicking.
-                        last_cookie_check = Instant::now();
-                        let cooldown_ms = match clicks {
-                            1 => 3_500,
-                            2 => 5_500,
-                            _ => 7_500,
-                        };
-                        next_click_at = Instant::now() + Duration::from_millis(cooldown_ms);
+                        None => {
+                            box_misses += 1;
+                            next_click_at = Instant::now() + Duration::from_millis(3_000);
+                        }
                     }
                 }
 
                 if !is_turnstile_only
                     && !logged_cf_wait
-                    && last_cookie_check.elapsed() >= Duration::from_millis(200)
+                    && last_cookie_check.elapsed() >= Duration::from_millis(500)
                 {
                     last_cookie_check = Instant::now();
                     cookie_checks += 1;
@@ -623,6 +610,18 @@ impl CamoufoxEngine {
         }
     }
 
+    async fn find_click_box(&self, page: &JugglerPage) -> Option<ClickBox> {
+        match tokio::time::timeout(Duration::from_millis(2_500), page.evaluate(CLICK_BOX_JS)).await {
+            Ok(Ok(val)) => {
+                if let Some(diag) = val.get("debug") {
+                    tracing::info!(diag = %diag, "Click box scan");
+                }
+                parse_click_box(&val)
+            }
+            _ => None,
+        }
+    }
+
     async fn wait_final_document(&self, page: &JugglerPage, deadline: Instant) {
         const JS: &str = "(() => ({rs: String(document.readyState || '').toLowerCase(), \
             len: document.documentElement ? String(document.documentElement.outerHTML || '').length : 0, \
@@ -638,7 +637,7 @@ impl CamoufoxEngine {
                 let rs = v.get("rs").and_then(Value::as_str).unwrap_or("");
                 let len = v.get("len").and_then(Value::as_u64).unwrap_or(0);
                 let body = v.get("body").and_then(Value::as_u64).unwrap_or(0);
-                if rs == "complete" && body > 0 {
+                if (rs == "complete" || rs == "interactive") && body > 0 {
                     if last == Some((len, body)) {
                         return;
                     }
