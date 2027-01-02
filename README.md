@@ -1,125 +1,114 @@
 # Bypassarr
 
-**A FlareSolverr-compatible browser service for Prowlarr and AIOStreams — now explored across four repository branches and compared against 39 related projects.**
+**A FlareSolverr-compatible browser service for Prowlarr and AIOStreams.** Bypassarr accepts the FlareSolverr `/v1` request format and renders pages in a real browser, so existing clients can fetch pages that sit behind Cloudflare challenges without changes on the client side.
 
-[Branches](#branches--editions) · [Ecosystem Comparison](#ecosystem-comparison) · [Performance](#performance) · [Quick Start](#quick-start) · [Settings](#settings) · [Docs](#documentation) · [Latest release](https://github.com/oOflyeyesOo/Bypassarr/releases/latest)
+![Bypassarr banner: Prowlarr and AIOStreams requests passing through a Cloudflare shield into a real browser](resources/bypassarr-banner.svg)
 
-![Bypassarr banner: Prowlarr and AIOStreams requests passing through a Cloudflare shield into real Chrome via nodriver](resources/bypassarr-banner.svg)
+- **Default edition:** `main` (Python 3.13 + nodriver + Google Chrome), published as `ghcr.io/ooflyeyesoo/bypassarr`.
+- **Other editions:** three further branches explore a Firefox engine and two Rust implementations. See [Branches and editions](#branches-and-editions).
+- **Compatibility:** Prowlarr connects through its FlareSolverr indexer proxy. AIOStreams connects through Prowlarr or through a FlareSolverr base URL. Both use the `/v1` API.
 
-## What's Inside This Repository
+## Contents
 
-Bypassarr started as a `nodriver` + Chrome fork of FlareSolverr targeting Prowlarr and AIOStreams compatibility. Over multiple iterations we have built and tracked **four distinct editions as branches**, measured **14 local Docker images** with `docker image inspect`, catalogued **39 tools, libraries, and reference repos** with live GitHub metadata, and written extensive local rendering, memory, CPU, and soak benchmarks.
+- [Branches and editions](#branches-and-editions)
+- [Performance](#performance)
+- [Quick start](#quick-start)
+- [Connect Prowlarr](#connect-prowlarr)
+- [Connect AIOStreams](#connect-aiostreams)
+- [Stats dashboard](#stats-dashboard)
+- [Settings](#settings)
+- [Safety basics](#safety-basics)
+- [Troubleshooting](#troubleshooting)
+- [API quick start](#api-quick-start)
+- [Ecosystem comparison](#ecosystem-comparison)
+- [Documentation](#documentation)
+- [License and credits](#license-and-credits)
 
-### Key engineering highlights
+## Branches and editions
 
-- **Multiple runtime architectures:** Python 3.13 + `nodriver` + Chrome (`main`), Python 3.13 + `camoucat` Firefox (`camoufox-port`), pure Rust + `camoufox-juggler` (`rs-camoufox`), and pure Rust + Chrome CDP pipes (`rs-chrome`).
-- **Smaller container footprints:**
-  - `main` drops non-English Chrome locales, Widevine, optimization-guide model, and unused assets (**1.22 GB / 1.13 GiB**).
-  - `camoufox-port` strips non-Linux font packs (`M`/`W`/`MW`), Iosevka variants, uBlock addon, ML libraries, and build-time pip (**2.28 GB / 2.13 GiB**).
-  - `rs-camoufox` uses `debian:bookworm-slim` (avoiding `trixie`'s `libLLVM19`/`libgallium`/`libz3` chain) with no Python or Node.js runtime (**1.44 GB / 1.34 GiB**).
-  - `rs-chrome` ships a single Rust binary plus Chrome/Chromium with no Python or Node.js runtime (**1.26 GB / 1.18 GiB**).
-- **Predictable operations & caching:** warm browser pool with optional recycling (`WARM_POOL_SIZE`, `WARM_POOL_RECYCLE_*`, `WARM_POOL_PREWARM_USES`), anonymous response cache with singleflight dedupe, optional persistent `COOKIE_CACHE_FILE`, bounded `PROBE_MAX_BODY_BYTES`, shared redirect timeout budgets, SSRF checks, `/ready`, optional `BYPASSARR_API_TOKEN`, Prometheus `/metrics`, and the built-in `/stats` dashboard.
-- **Measured reliability:** 10,000/10,000 verified local pages in the two-hour soak run, dedicated memory/CPU/window-reuse/DOM-rotation measurements, and offline unit + Docker smoke test suites.
+All four editions live in [`oOflyeyesOo/Bypassarr`](https://github.com/oOflyeyesOo/Bypassarr). Image sizes come from `docker image inspect`; GB is decimal (1e9 bytes) and GiB is binary (1024^3 bytes).
 
----
-
-## Branches & Editions
-
-All four active implementations live as branches in [`oOflyeyesOo/Bypassarr`](https://github.com/oOflyeyesOo/Bypassarr):
-
-| Branch | Runtime | Browser / Engine | API Surface | Arch | Disk (GB / GiB) | Intended Use |
+| Branch | Stack | Browser engine | HTTP endpoints | Architectures | Disk GB (GiB) | Notes |
 | --- | --- | --- | --- | --- | ---: | --- |
-| [`main`](https://github.com/oOflyeyesOo/Bypassarr/tree/main) | Python 3.13 (`trixie-slim`), Bottle/Waitress | Google Chrome Stable (`amd64`) / Debian Chromium (`arm64`) + Xvfb | `/v1`, `/`, `/health`, `/ready`, `/stats` | `amd64` / `arm64` | 1.22 / 1.13 | Default production image for Prowlarr and AIOStreams. |
-| [`camoufox-port`](https://github.com/oOflyeyesOo/Bypassarr/tree/camoufox-port) | Python 3.13 (`trixie-slim`), Bottle/Waitress | Camoucat Firefox (`camoucat[geoip]==0.5.12`) | FlareSolverr `/v1` | `amd64` only | 2.28 / 2.13 | Firefox-engine port sharing the Python service layer. |
-| [`rs-camoufox`](https://github.com/oOflyeyesOo/Bypassarr/tree/rs-camoufox) | Rust 2021 (`debian:bookworm-slim`), Axum/Tokio | Camoufox via `camoufox-juggler` 0.11 (direct pipe) | `/v1`, `/`, `/health` | `amd64` | 1.44 / 1.34 | Pure-Rust orphan branch (no Python or Node.js runtime). |
-| [`rs-chrome`](https://github.com/oOflyeyesOo/Bypassarr/tree/rs-chrome) | Rust 2021 (`debian:trixie-slim`), Axum/Tokio | Google Chrome Stable (`amd64`) / Debian Chromium (`arm64`) via CDP pipes | `/`, `/health`, `/v1` (anonymous `request.get`, empty `sessions.list`) | `amd64` / `arm64` | 1.26 / 1.18 | Standalone trusted-page renderer only; Chrome sandbox on by default in Compose; no challenge solving or clearance replay. |
+| [`main`](https://github.com/oOflyeyesOo/Bypassarr/tree/main) | Python 3.13, Bottle + Waitress, nodriver | Google Chrome Stable (amd64) / Chromium (arm64) under Xvfb | `/`, `/health`, `/ready`, `/stats`, `/v1` | amd64, arm64 | 1.22 (1.13) | Default edition and the published image. Full Cloudflare and Turnstile challenge flow, sessions, warm pool, caches, optional CAPTCHA solver. |
+| [`camoufox-port`](https://github.com/oOflyeyesOo/Bypassarr/tree/camoufox-port) | Python 3.13, Bottle + Waitress, `camoucat[geoip]==0.5.12` | Camoucat (Firefox) | `/`, `/health`, `/ready`, `/stats`, `/v1`, `/metrics` (opt-in) | amd64 only | 2.28 (2.13) | Firefox-engine port of the Python service. Sessions, warm pool, HTTP probe, caches, Prometheus metrics. |
+| [`rs-camoufox`](https://github.com/oOflyeyesOo/Bypassarr/tree/rs-camoufox) | Rust 2021, Axum + Tokio, `camoufox-juggler` 0.11 | Camoufox (Firefox) over a direct Juggler pipe | `/`, `/health`, `/v1` (`request.get`; `sessions.list` returns an empty list) | amd64 | 1.44 (1.34) | Minimal Rust Firefox build with no Python or Node.js runtime. No sessions, `/ready`, `/stats` or `/metrics`. The branch has no README of its own. |
+| [`rs-chrome`](https://github.com/oOflyeyesOo/Bypassarr/tree/rs-chrome) | Rust 2021, Axum + Tokio | Google Chrome Stable (amd64) / Chromium (arm64) over CDP pipes | `/`, `/health`, `/ready`, `/stats`, `/v1`, `/metrics` (separate port, opt-in) | amd64, arm64 | 1.27 (1.18) | Rust Chrome renderer with sessions, POST, headers/cookies, screenshots, a warm pool, response cache, HTTP probe, API token, readiness/stats/metrics endpoints, and Cloudflare/Turnstile challenge solving (`tabs_till_verify`, optional external CAPTCHA solver). Requires an explicit origin allowlist. |
+
+Notes:
+
+- `main` is the default choice for Prowlarr and AIOStreams. Choose another branch only if you want its engine or footprint.
+- All four editions include Turnstile click handling; `main`, `camoufox-port` and `rs-chrome` also support optional external CAPTCHA solver configuration. Keep `RENDER_ORIGINS` restricted to the sites you expect to fetch; allowlisting `https://challenges.cloudflare.com` for subresources is handled internally.
+- `rs-camoufox` runs its Turnstile click path when `tabs_till_verify` is set in the request.
+
+Clone a specific branch:
 
 ```bash
-# Clone a specific branch
+git clone https://github.com/oOflyeyesOo/Bypassarr.git                                # main
 git clone -b camoufox-port https://github.com/oOflyeyesOo/Bypassarr.git bypassarr-camoufox
 git clone -b rs-camoufox   https://github.com/oOflyeyesOo/Bypassarr.git bypassarr-rs
 git clone -b rs-chrome     https://github.com/oOflyeyesOo/Bypassarr.git bypassarr-rs-chrome
 ```
 
-An earlier documentation branch (`docs/solver-footprint`) is also retained on the remote.
-
----
-
-## Ecosystem Comparison
-
-Full searchable spreadsheet (39 rows × 18 columns, renders natively on GitHub and opens in Excel / Google Sheets): **[`docs/tool-comparison.csv`](docs/tool-comparison.csv)** · Detailed breakdown: **[`docs/TOOL-COMPARISON.md`](docs/TOOL-COMPARISON.md)**
-
-> *All disk sizes come from `docker image inspect` (`Size` in bytes; decimal GB = `1e9`, binary GiB = `1024³`). GitHub stars, last-pushed dates, primary languages, archive flags, and SPDX licenses reflect a live `gh api` snapshot taken on 2027-01-01.*
-
-### Measured container images (all 14 local images)
-
-| Project / Image | Category | Language | Engine | Disk (GB / GiB) | Stars | Last Pushed | License | Notes |
-| --- | --- | --- | --- | ---: | ---: | --- | --- | --- |
-| [Lightpanda](https://github.com/lightpanda-io/browser) (`nightly`) | Browser engine | Zig | Lightpanda headless | 0.23 / 0.21 | 44,163 | 2027-01-01 | AGPL-3.0 | Smallest browser container measured locally. |
-| [obscura-solverr](https://github.com/Rhevin/obscura-solverr) | Server | Rust | Obscura headless | 0.26 / 0.25 | 2 | 2026-12-09 | Apache-2.0 | Smallest FlareSolverr-style server image measured. |
-| Bypassarr no-Xvfb (`b981db9336ff`) | Experiment | Python | Chrome (no Xvfb) | 0.96 / 0.90 | — | — | MIT | 2026-12-18 experiment; startup failed without Xvfb, no WebGL; Canvas2D passed. |
-| [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) | Server | Python | Chromium | 1.07 / 1.00 | 16,665 | 2026-10-24 | MIT | Upstream `/v1` compatibility target. |
-| [Reclassified/FlareSolverr](https://github.com/Reclassified/FlareSolverr) | Server | Python | Verify upstream | 1.18 / 1.10 | 2 | 2026-12-23 | MIT | Pulled external FlareSolverr-style container. |
-| Bypassarr `zen-test` | Experiment | Python | Zendriver + Chrome | 1.21 / 1.12 | — | — | MIT | 2026-12-18 experiment; Zendriver later removed. |
-| **Bypassarr (`main`)** | **Local variant** | **Python** | **Chrome / Chromium + Xvfb** | **1.22 / 1.13** | **0** | **2026-12-27\*** | **MIT** | **Primary image (`amd64` / `arm64`).** |
-| **Bypassarr (`rs-chrome`)** | **Local variant** | **Rust** | **Chrome / Chromium (CDP pipes)** | **1.26 / 1.18** | **0** | **2027-01-01** | **MIT** | **Trusted-page renderer only; sandboxed by default.** |
-| **Bypassarr (`rs-camoufox`)** | **Local variant** | **Rust** | **Camoufox (`juggler` 0.11)** | **1.44 / 1.34** | **0** | **2027-01-01** | **MIT** | **Pure Rust (`bookworm-slim`); no Python/Node.** |
-| [GoAndBypassCloudflare](https://github.com/athuld/GoAndBypassCloudflare) | Server | Go | DrissionPage-lineage pool | 1.56 / 1.45 | 411 | 2026-12-29 | MIT | Persistent JSON cookie cache + pooled browsers. |
-| `theyka/turnstile_solver` | Server | Python | Verify upstream | 1.70 / 1.58 | — | — | Verify upstream | No matching GitHub repo (404); local startup timed out at 180 s. |
-| **Bypassarr (`camoufox-port`)** | **Local variant** | **Python** | **Camoucat Firefox** | **2.28 / 2.13** | **0** | **2026-12-27\*** | **MIT** | **`amd64` only; stripped fonts/uBlock/ML libs.** |
-| [Byparr](https://github.com/ThePhaseless/Byparr) | Server | Python | Verify upstream | 3.62 / 3.38 | 2,286 | 2027-01-01 | GPL-3.0 | Largest external server image measured locally. |
-| `bypassarr-camouwolf:spike` | Experiment | Python | Camouwolf | 5.45 / 5.08 | — | — | Verify upstream | Local experimental spike only. |
-
-*\*Pre-push `gh api` snapshot date; `main` and `camoufox-port` were pushed on 2027-01-01 alongside `rs-camoufox` and `rs-chrome`.*
-
-### Libraries, runtimes & surveyed GitHub projects
-
-Summary of the remaining 25 entries in [`docs/tool-comparison.csv`](docs/tool-comparison.csv) (no standalone Docker image measured locally):
-
-- **Browser automation & engines:**
-  - [nodriver](https://github.com/ultrafunkamsterdam/nodriver) (Python `0.50.99`, 5,201★, AGPL-3.0) — powers `main`.
-  - [zendriver](https://github.com/cdpdriver/zendriver) (Python, 1,535★, AGPL-3.0) — evaluated and removed.
-  - [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python) (Python/Playwright, 1,640★, Apache-2.0) — heavier Playwright runtime.
-  - [Camoufox / camoucat](https://github.com/daijro/camoucat) (C/Python, 15,418★, MPL-2.0) — `daijro/camoufox` redirects to `daijro/camoucat`; powers `camoufox-port`.
-  - [Playwright WebKit](https://playwright.dev/) — alternate engine tracked in `bench/stack_bench.py`.
-  - [Scrapling](https://github.com/D4Vinci/Scrapling) (Python, 111,275★, BSD-3-Clause) — high-level scraping library, not a `/v1` server.
-- **HTTP client libraries (no JS/DOM runtime):**
-  - [curl_cffi](https://github.com/lexiforest/curl_cffi) (Python `0.17.1`, 7,074★, MIT) — optional HTTP probe transport in Bypassarr.
-  - [primp](https://github.com/deedy5/primp) (Rust/Python, 655★, MIT), [tls-client](https://github.com/FlorianREGAZ/Python-Tls-Client) (Python, 828★, MIT), [cloudscraper](https://github.com/VeNoMouS/cloudscraper) (Python, 6,848★, MIT), and Python stdlib `urllib` (PSF baseline).
-- **Surveyed reference repositories:**
-  - [B00H0O/cloudflare-solver](https://github.com/B00H0O/cloudflare-solver) (Rust, 44★, MIT), [B00H0O/Cloudflare-challenge](https://github.com/B00H0O/Cloudflare-challenge) (JS, 14★, MIT), [B00H0O/cloudflare-jsd-solver](https://github.com/B00H0O/cloudflare-jsd-solver) (Go, 29★, MIT).
-  - [CloudflareBypassForScraping](https://github.com/sarperavci/CloudflareBypassForScraping) (Python, 2,724★, MIT), [camouflare](https://github.com/mehmetcansahin/camouflare) (Python, 9★, Apache-2.0), [icemellow-me/turnstile-solver](https://github.com/icemellow-me/turnstile-solver) (Python, 1★), [Solverr](https://github.com/unseensnick/Solverr) (Python, 26★, GPL-3.0), [playcha](https://github.com/mjlescano/playcha) (Python, 3★).
-  - [trawl](https://github.com/germondai/trawl) (TypeScript, 1,477★, AGPL-3.0), [Solvearr](https://github.com/nabil-ak/Solvearr) (Python, 40★, **archived**), [go-camoufox](https://github.com/brainplusplus/go-camoufox) (Go, 7★), [browser_oxide](https://github.com/yfedoseev/browser_oxide) (Rust, 152★, `NOASSERTION`), [scrappey_proxy](https://github.com/AnthonyRAFFY/scrappey_proxy) (Python, 20★, GPL-3.0).
-
----
-
 ## Performance
 
-| **41 ms** | **43 ms** | **13.94 pages/s** | **10,000 of 10,000** |
-| :---: | :---: | :---: | :---: |
-| Fastest session request | Median session request | Four workers | Pages verified in two hours |
+All numbers below come from the repository's own benchmark records. They are local loopback or single-run measurements on a shared host, not load tests or guarantees for any particular site. Full methodology and raw logs are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-On local pages, reusing a browser cut the median request time from **866 ms to 43 ms**. Timings come from the published v3.9.3 image; the two-hour run used the release candidate.
+### Headline numbers (published v3.9.3 image, `main`)
 
-### JavaScript rendering on local pages
+| Measurement | Result |
+| --- | --- |
+| Fastest request with a reused browser session | 41 ms |
+| Median request with a reused session (10 samples) | 43 ms, against 866 ms when a fresh browser is launched per request |
+| Four concurrent sessions | 200 of 200 correct pages at 13.94 requests per second |
+| Two-hour stability run (release candidate) | 10,000 of 10,000 pages verified |
 
-Bypassarr had the **lowest median time in all three tests**. Each service rendered the same isolated local pages three times without a named session. Lower is better.
+### Local JavaScript rendering: main against other services
+
+Median of three requests per page, in milliseconds, including browser startup. Services ran one at a time with Docker networking disabled, 2 CPUs, 3 GiB RAM and 1 GiB shared memory. Source: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and `bench/results/2026-12-23-rendering-fresh.jsonl`.
 
 | Service | Render on load | Delayed update | Delayed redirect | Verified |
 | :--- | ---: | ---: | ---: | ---: |
-| **Bypassarr v3.9.3** | **899 ms** | **1,793 ms** | **1,797 ms** | 9 of 9 |
-| FlareSolverr v3.5.2 | 2,247 ms | 3,163 ms | 3,207 ms | 9 of 9 |
-| Byparr | 2,081 ms | 2,634 ms | 4,287 ms | 9 of 9 |
+| **Bypassarr (`main`)** | **320 ms** | **2,287 ms** | **1,301 ms** | 9 of 9 |
+| FlareSolverr (latest) | 2,222 ms | 3,196 ms | 3,260 ms | 9 of 9 |
+| Byparr (latest) | 2,138 ms | 2,700 ms | 2,980 ms | 9 of 9 |
 
-Both delayed tests requested a one-second wait. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for test conditions, raw logs, and historical runs (anti-bot/CAPTCHA bypass benchmarks and evasion tuning details are intentionally excluded from this README overview).
+The delayed tests requested a one-second wait. The Bypassarr run used `ALLOW_PRIVATE_URLS=true` because the fixtures are served on loopback.
 
----
+### Local rendering across editions
 
-## Quick Start
+Each row is one image, run alone with 2 CPUs, 3 GiB RAM and 1 GiB shared memory, against loopback fixtures with 300 measured requests. The Rust runs disabled HTTP probing and clearance replay. Source: [bench/results/rust-comparison.md](bench/results/rust-comparison.md).
 
-### Option 1: Docker (`docker run`)
+| Build | Median (ms) | p95 (ms) | CPU ms per request | Median RAM (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| `rs-chrome` (optimized build) | 313 | 460 | 659 | 113 |
+| `rs-chrome` (earlier build) | 392 | 605 | 803 | 134 |
+| `main` (Python + Chrome) | 488 | 840 | 1,020 | 707 |
+| `camoufox-port` (Python + Camoucat) | 460 | 1,839 | 1,064 | 787 |
+| `rs-camoufox` (Rust + Camoufox) | 1,388 | 1,673 | 943 | 361 |
 
-Starts the published `main` image with shared memory for Chrome (`--shm-size 1g`), bound strictly to loopback (`127.0.0.1:8191`):
+These are rendering-only fixtures. They do not test anti-bot or CAPTCHA behaviour, and they should not be read as a language-level comparison because the browser and feature sets differ.
+
+### Public sites: four-fork benchmark, uncached and cached (2027-01-02)
+
+One fresh container per service per mode, run sequentially, 6 saved public challenge pages, `maxTimeout` 60 s. Uncached mode disables caches and sends one request per site; cached/repeat mode enables each service's default cache settings, sends one warm request per site, then immediately repeats the identical request and reports the second request's time. All four forks passed all six sites in both modes. The table shows the median elapsed time across the sites each fork passed.
+
+| Fork | Sites passed | Uncached median | Cached/repeat median | Cached speedup | Disk GB (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `main` (Python + Chrome) | 6 of 6 | 9.17 s | 0.53 s | 17.4× | 1.22 (1.13) |
+| `camoufox-port` (Python + Camoufox) | 6 of 6 | 9.56 s | 0.44 s | 21.7× | 2.28 (2.13) |
+| `rs-camoufox` (Rust + Camoufox) | 6 of 6 | 4.93 s | 0.19 s | 25.9× | 1.44 (1.34) |
+| `rs-chrome` (Rust + Chrome) | 6 of 6 | 7.08 s | 0.05 s | 153.9× | 1.27 (1.18) |
+
+Per-site details (including 2captcha Turnstile, idle/peak memory, CPU time and image identities), the cached/repeat table, and two additional Camoufox-based projects measured in the same run (TRAWL 4/6 and Solverr 5/6) are in [bench/results/2027-01-02-cross-fork-public-final.md](bench/results/2027-01-02-cross-fork-public-final.md). Public-site results vary with network conditions and site behaviour. Treat one run as a snapshot; the cached median is dominated by cache-hit sites while slow sites such as sannysoft and 2captcha still run a browser.
+
+## Quick start
+
+The default edition is `main`. Pick one of the two options below.
+
+### Option 1: `docker run`
+
+Starts the published image with shared memory for Chrome (`--shm-size 1g`), bound to loopback only:
 
 ```bash
 docker run -d --name bypassarr \
@@ -151,72 +140,117 @@ volumes:
   bypassarr-config:
 ```
 
-To build from source, clone the branch you want, optionally copy `.env.example` to `.env`, and run `docker compose up -d --build`.
+To build from source instead, clone `main`, optionally copy `.env.example` to `.env`, and run `docker compose up -d --build`.
 
-### Which URL should I use?
+### Other branches
 
-- **From your own computer (browser / curl):** `http://127.0.0.1:8191`
-- **From another container on the same Docker network:** `http://bypassarr:8191`
+Build each branch from its own checkout. Tags below are local names.
 
-Open `http://127.0.0.1:8191/stats` in your browser for request counts, cache hits, uptime, and recent errors.
+```bash
+# camoufox-port (amd64 only)
+cd bypassarr-camoufox && docker build -t bypassarr-camoufox:local .
 
----
+# rs-chrome: requires an explicit origin allowlist (see the branch README)
+cd bypassarr-rs-chrome && RENDER_ORIGINS=https://example.org docker compose up -d --build
+```
+
+`rs-chrome` publishes on `127.0.0.1:8193` by default (`CHROME_PORT` changes it) and refuses to start without `RENDER_ORIGINS` or `ALLOW_ALL_ORIGINS=true`.
+
+### Which URL should clients use?
+
+- From your own computer (browser or curl): `http://127.0.0.1:8191`
+- From another container on the same user-defined Docker network: `http://bypassarr:8191` (the Compose service name)
+
+Open `http://127.0.0.1:8191/stats` for request counts, cache hits and recent failures.
 
 ## Connect Prowlarr
 
-1. Go to **Settings → Indexer Proxies → + → FlareSolverr**.
-2. Set **Host** to `http://bypassarr:8191` (same Docker Compose network) or `http://127.0.0.1:8191` (host network).
-3. Add a **Tag**, such as `bypassarr` *(Prowlarr disables any proxy without a tag)*.
-4. Apply that tag to the indexers that should route through Bypassarr.
+1. In Prowlarr, go to **Settings > Indexer Proxies > + > FlareSolverr**.
+2. Set **Host** to `http://bypassarr:8191` (shared Docker network) or `http://127.0.0.1:8191` (host networking).
+3. Add a **Tag**, such as `bypassarr`. Prowlarr only uses a proxy on indexers that carry the same tag.
+4. Apply that tag to each indexer that should route through Bypassarr.
 
-**Request Timeout** controls how long Bypassarr waits per request (default 60 s, Prowlarr max 180 s).
+`BYPASSARR_API_TOKEN` is unset by default so that Prowlarr and AIOStreams work without extra configuration (see the comment in [.env.example](.env.example)). Set it only if your client can send a bearer token or `X-API-Key` header.
 
 ## Connect AIOStreams
 
-For AIOStreams stacks using Prowlarr, configure the FlareSolverr indexer proxy inside Prowlarr. For AIOStreams All Local, set `FLARESOLVERR_URL` to the base URL without `/v1` (`http://bypassarr:8191` on a shared Docker network, or `http://127.0.0.1:8191` on a shared host network namespace).
+For AIOStreams stacks that use Prowlarr, configure the FlareSolverr indexer proxy inside Prowlarr as described above. For AIOStreams setups that set a FlareSolverr URL directly, use the base URL without `/v1`:
 
----
+- Shared Docker network: `http://bypassarr:8191`
+- Shared host network: `http://127.0.0.1:8191`
 
-## Built-in Stats Dashboard
+## Stats dashboard
 
-Open [the local dashboard](http://127.0.0.1:8191/stats) for request counts, cache hits, active browsers, and recent errors, or fetch raw JSON with `GET /stats?format=json`. Keep this endpoint private because it can display target hostnames.
+Open [http://127.0.0.1:8191/stats](http://127.0.0.1:8191/stats) for request counts, cache hits, active browsers, uptime and recent failures. Use `GET /stats?format=json` for the same data as JSON. The dashboard can show target hostnames, so keep it private or set `BYPASSARR_API_TOKEN`.
 
-![Bypassarr dashboard with request counts, cache hits and browser versions](resources/stats-dashboard.png)
-
----
+![Bypassarr stats dashboard with request counts and cache hits](resources/stats-dashboard.png)
 
 ## Settings
 
-Defaults work for most installations. Override via `docker run -e ...`, Compose `environment:`, or `.env` (see [.env.example](.env.example) for the full list including `HOST`, `PORT`, `LOG_FILE`, `LOG_HTML`, `SOLVE_WAIT`, `HTTP_PROBE_TIMEOUT`, and `PROBE_MAX_BODY_BYTES`).
+Defaults suit most installs. Set variables with `docker run -e`, Compose `environment:`, or a `.env` file. [.env.example](.env.example) lists them all with comments. The tables below describe `main`; other branches use their own variable names, which their READMEs document.
+
+### Network and access
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `BYPASSARR_BIND` / `BYPASSARR_PORT` | `127.0.0.1` / `8191` | Host address/port published by `compose.yaml` (bind `0.0.0.0` only on a trusted LAN) |
-| `LOG_LEVEL` | `info` | Set to `debug` while troubleshooting |
-| `HEADLESS` / `DISABLE_MEDIA` | `true` / `false` | `DISABLE_MEDIA=true` skips images, CSS, and fonts (`blockMedia` alias also supported) |
-| `WARM_BROWSER` / `WARM_POOL_SIZE` | `true` / `1` | Keep warm Chrome standby process(es) with a fresh isolated context per request |
-| `WARM_POOL_RECYCLE_USES` / `WARM_POOL_RECYCLE_SECONDS` / `WARM_POOL_IDLE_TIMEOUT` | `0` / `0` / `0` | Optional warm-pool recycling limits to curb long-lived memory growth (`0` disables) |
-| `WARM_POOL_PREWARM_USES` | `0` | Start a replacement this many uses before the recycle limit (temporarily holds memory for two browsers) |
-| `COOKIE_CACHE_TTL` / `COOKIE_CACHE_FILE` | `1800` / *(none)* | Origin-scoped cookie cache TTL (`0` disables) and optional JSON persistence path (e.g. `/config/cookie_cache.json`) |
-| `TURNSTILE_CACHE_TTL` / `TURNSTILE_CACHE_MAX_ENTRIES` | `240` / `256` | TTL and entry cap for isolated anonymous token cache (`0` TTL disables) |
-| `HTTP_PROBE_FIRST` | `false` | Try a plain `curl_cffi` HTTP request before launching Chrome |
-| `CLEARANCE_REPLAY` | `true` | Allow eligible anonymous GETs to reuse cached same-origin credentials; turning it off also disables replay inside `HTTP_PROBE_FIRST` |
-| `RESPONSE_CACHE_TTL` / `MAX_RESPONSE_CACHE_ENTRIES` / `MAX_RESPONSE_CACHE_BODY_BYTES` | `300` / `256` / `3145728` | Bounds for the anonymous-GET HTTP response cache (responses fetched with cached credentials are excluded) |
-| `PROBE_MAX_BODY_BYTES` | `MAX_RESPONSE_CACHE_BODY_BYTES` (3 MiB) | Strict HTTP probe body cap; rejects oversized bodies instead of truncating JSON/XML feeds |
-| `BYPASSARR_API_TOKEN` | *(none)* | Optional bearer / `X-API-Key` token protecting `/v1` and `/stats` (`/health` and `/ready` remain open) |
-| `WAITRESS_THREADS` | auto (`max(16, MAX_CONCURRENT_SOLVES * 4)`) | HTTP server threads so active requests do not starve `/health`, `/ready`, `/stats`, or cache hits |
-| `MAX_CONCURRENT_SOLVES` | auto (~1 per 3 cores) | Limit concurrent browser tasks (`0` disables) |
-| `MAX_SESSIONS` | `8` | Maximum persistent sessions, including starting browsers (`0` disables) |
-| `SESSION_MAX_MEMORY_MB` | `2048` | Restart a session browser on Linux when RAM exceeds this ceiling (`0` disables) |
-| `SESSION_IDLE_TTL_SECONDS` | `1800` | Close inactive sessions after this many seconds (`0` disables); busy sessions are skipped |
-| `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | *(none)* | Default outbound proxy (can be overridden per request) |
-| `CAPTCHA_SOLVER` / `CAPTCHA_API_KEY` / `CAPTCHA_API_URL` | `none` / *(none)* / `https://2captcha.com` | Optional external provider config |
-| `ALLOW_PRIVATE_URLS` | `false` | Allow loopback/private target URLs (trusted networks only) |
-| `IGNORE_CERTIFICATE_ERRORS` | `false` | Disable browser TLS verification (prefer installing a trusted CA) |
-| `PROMETHEUS_ENABLED` / `PROMETHEUS_HOST` / `PROMETHEUS_PORT` | `false` / `127.0.0.1` / `8192` | Expose Prometheus metrics at `/metrics` |
-| `TZ` | `UTC` | Timezone for log timestamps |
+| `BYPASSARR_BIND` / `BYPASSARR_PORT` | `127.0.0.1` / `8191` | Host address and port published by `compose.yaml`. Bind `0.0.0.0` only on a trusted LAN. |
+| `BYPASSARR_API_TOKEN` | *(unset)* | Optional bearer token or `X-API-Key` protecting `/v1` and `/stats`. `/health` and `/ready` stay open. |
+| `ALLOW_PRIVATE_URLS` | `false` | Allow loopback, private and metadata targets. Enable only for trusted internal targets. |
+| `IGNORE_CERTIFICATE_ERRORS` | `false` | Disable browser TLS verification. Prefer installing a trusted CA. |
+| `WAITRESS_THREADS` | `max(16, MAX_CONCURRENT_SOLVES * 4)` | HTTP worker threads, so busy solves do not block `/health`, `/ready` or `/stats`. |
 
-### Optional fast-mode preset
+### Browser and warm pool
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `HEADLESS` | `true` | Run Chrome headless. |
+| `DISABLE_MEDIA` | `false` | Block media loading (images, CSS, fonts) to save bandwidth and time. |
+| `WARM_BROWSER` / `WARM_POOL_SIZE` | `true` / `1` | Keep warm browser processes ready; each request gets a fresh isolated context. |
+| `WARM_POOL_RECYCLE_USES` / `WARM_POOL_RECYCLE_SECONDS` / `WARM_POOL_IDLE_TIMEOUT` | `0` / `0` / `0` | Recycling limits that curb long-lived memory growth (`0` disables). |
+| `WARM_POOL_PREWARM_USES` | `0` | Start a replacement browser this many uses before the recycle limit. Holds memory for two browsers while it runs. |
+| `MAX_CONCURRENT_SOLVES` | auto (by CPU count) | Maximum concurrent browser tasks (`0` disables the limit). Raise it only with spare CPU and RAM. |
+| `SOLVE_WAIT` | `0` | Extra seconds to wait after a challenge is solved before reading the page. |
+
+### Sessions
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `MAX_SESSIONS` | `8` | Maximum persistent sessions, including browsers still starting (`0` disables). |
+| `SESSION_IDLE_TTL_SECONDS` | `1800` | Close inactive sessions after this many seconds (`0` disables). Busy sessions are skipped. |
+| `SESSION_MAX_MEMORY_MB` | `2048` | On Linux, restart a session browser whose process tree exceeds this RAM (`0` disables). |
+
+### Caching and HTTP probe
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `HTTP_PROBE_FIRST` | `false` | Try a plain `curl_cffi` HTTP request before starting Chrome. Pages with no challenge markers are served without a browser. |
+| `HTTP_PROBE_TIMEOUT` | `10` | Seconds allowed for the HTTP probe. |
+| `PROBE_MAX_BODY_BYTES` | `MAX_RESPONSE_CACHE_BODY_BYTES` (3 MiB) | Body size limit for the probe. Oversized bodies are rejected, not truncated. |
+| `CLEARANCE_REPLAY` | `true` | Reuse cached same-origin `cf_clearance` cookies for eligible anonymous GETs. Turning it off also disables replay inside `HTTP_PROBE_FIRST`. |
+| `COOKIE_CACHE_TTL` / `COOKIE_CACHE_FILE` | `1800` / *(unset)* | Origin-scoped cookie cache lifetime (`0` disables) and optional JSON persistence path, e.g. `/config/cookie_cache.json`. |
+| `RESPONSE_CACHE_TTL` | `1740` | Lifetime of the anonymous GET response cache (`0` disables). |
+| `MAX_RESPONSE_CACHE_ENTRIES` / `MAX_RESPONSE_CACHE_BODY_BYTES` | `256` / `3145728` | Entry cap and per-response size cap for the response cache. |
+| `TURNSTILE_CACHE_TTL` / `TURNSTILE_CACHE_MAX_ENTRIES` | `240` / `256` | Lifetime and entry cap for the anonymous Turnstile token cache (`0` TTL disables). |
+
+### CAPTCHA and proxy
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `CAPTCHA_SOLVER` | `none` | External solver fallback: `none`, `capsolver` or `twocaptcha`. |
+| `CAPTCHA_API_KEY` / `CAPTCHA_API_URL` | *(unset)* / `https://2captcha.com` | Provider key and base URL. The URL can point to a self-hosted 2captcha-compatible service. |
+| `PROXY_URL` / `PROXY_USERNAME` / `PROXY_PASSWORD` | *(unset)* | Default outbound proxy. Individual requests can override it. |
+
+### Logging and metrics
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `LOG_LEVEL` | `info` | Set to `debug` only while troubleshooting. |
+| `LOG_FILE` | *(unset)* | Write logs to this path in addition to stdout. |
+| `LOG_HTML` | `false` | Log rendered HTML. Keep off outside debugging. |
+| `PROMETHEUS_ENABLED` / `PROMETHEUS_HOST` / `PROMETHEUS_PORT` | `false` / `127.0.0.1` / `8192` | Expose Prometheus metrics at `/metrics` on the given address. |
+| `TZ` | `UTC` | Timezone for log timestamps. |
+
+### Example fast-mode preset
 
 ```env
 HTTP_PROBE_FIRST=true
@@ -225,28 +259,23 @@ COOKIE_CACHE_FILE=/config/cookie_cache.json
 DISABLE_MEDIA=true
 ```
 
----
+## Safety basics
 
-## Safety Basics
-
-- **Keep it private.** Authentication is opt-in (`BYPASSARR_API_TOKEN`). Leave the service bound to `127.0.0.1` or an internal Docker network rather than exposing port `8191` publicly.
-- **Private/metadata URLs are blocked by default.** Targets resolving to loopback, private, or cloud-metadata ranges are rejected unless `ALLOW_PRIVATE_URLS=true`.
-- **Enforce egress rules at the network layer.** DNS resolution can change between validation and connection, so keep internal subnets and metadata endpoints unreachable from the container.
-- **Keep secrets out of Git.** Store proxy or API keys in `.env` (gitignored), and avoid leaving `LOG_HTML=true` or `LOG_LEVEL=debug` enabled permanently.
-
----
+- **Keep the port private.** Publish only on `127.0.0.1` or an internal Docker network. Set `BYPASSARR_API_TOKEN` if other hosts must reach it.
+- **Private and metadata targets are blocked by default.** Loopback, private and cloud-metadata addresses are rejected unless `ALLOW_PRIVATE_URLS=true`.
+- **Add network-level egress rules.** DNS can change between validation and connection, so keep internal subnets and metadata endpoints unreachable from the container.
+- **Keep secrets out of Git.** Store proxy and API keys in `.env`, which is gitignored. Do not leave `LOG_HTML=true` or `LOG_LEVEL=debug` on permanently.
 
 ## Troubleshooting
 
-- **Prowlarr cannot connect:** Inside Docker, `http://127.0.0.1:8191` refers to Prowlarr's own container. Use `http://bypassarr:8191` on a shared Docker network.
-- **Intermittent rendering delays under a 2-CPU limit:** See [docs/CPU-BENCHMARKS.md](docs/CPU-BENCHMARKS.md) for CPU affinity measurements and an optional Compose override.
-- **Browser crashes or fails to start:** Verify `--shm-size 1g` (`shm_size: 1gb` in Compose) is configured, then check `docker logs bypassarr`.
-- **Port 8191 already in use:** Change the host-side mapping (e.g. `-p 127.0.0.1:8195:8191`) or set `BYPASSARR_PORT=8195`.
-- **Requests queue slowly:** Increase `MAX_CONCURRENT_SOLVES` only if you have spare CPU and RAM.
+- **Prowlarr cannot connect.** Inside a container, `127.0.0.1` means that container itself. Use `http://bypassarr:8191` on a shared Docker network.
+- **Browser crashes or fails to start.** Confirm `--shm-size 1g` (`shm_size: 1gb` in Compose) is set, then check `docker logs bypassarr`.
+- **Port 8191 is already in use.** Change the host-side port (`-p 127.0.0.1:8195:8191`) or set `BYPASSARR_PORT=8195`.
+- **Requests queue slowly.** Raise `MAX_CONCURRENT_SOLVES` only if the host has spare CPU and RAM.
+- **Intermittent delays on a 2-CPU limit.** See [docs/CPU-BENCHMARKS.md](docs/CPU-BENCHMARKS.md) for CPU placement measurements and an optional Compose override.
+- **A challenge fails with a classified error.** Check `/stats` for the failure reason. The reason is reported instead of a generic timeout.
 
----
-
-## API & Developer Quick Start
+## API quick start
 
 ```bash
 curl -s -X POST http://127.0.0.1:8191/v1 \
@@ -256,14 +285,14 @@ curl -s -X POST http://127.0.0.1:8191/v1 \
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /v1` | FlareSolverr-compatible command API |
-| `GET /health` | Basic liveness check (`{"status": "ok"}`) |
-| `GET /ready` | Readiness status (event loop, concurrency, warm pool) without launching a browser |
-| `GET /stats` | Web dashboard (`?format=json` for raw JSON) |
-| `GET /` | Version and detected browser User-Agent |
-| `GET :8192/metrics` | Prometheus metrics (`PROMETHEUS_ENABLED=true`) |
+| `POST /v1` | FlareSolverr-compatible command API (`request.get`, `request.post`, and session commands on `main`). |
+| `GET /health` | Liveness check, returns `{"status": "ok"}`. |
+| `GET /ready` | Readiness (concurrency, warm pool) without launching a browser. Returns 503 when not ready. |
+| `GET /stats` | HTML dashboard. Add `?format=json` for JSON. Protected when `BYPASSARR_API_TOKEN` is set. |
+| `GET /` | Version and detected browser user agent. |
+| `GET :8192/metrics` | Prometheus metrics, when `PROMETHEUS_ENABLED=true`. |
 
-Run the offline unit test suite on `main` (Python 3.13):
+Run the offline unit tests on `main` (Python 3.13):
 
 ```bash
 python3.13 -m venv .venv
@@ -271,35 +300,48 @@ python3.13 -m venv .venv
 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -t .
 ```
 
-*(Windows PowerShell: `py -3.13 -m venv .venv`, `.venv\Scripts\python.exe`, and `$env:PYTHONPATH='src'`.)*
+Windows PowerShell:
 
----
+```powershell
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt -r test-requirements.txt
+$env:PYTHONPATH = 'src'
+.venv\Scripts\python.exe -m unittest discover -s tests -t .
+```
+
+## Ecosystem comparison
+
+[docs/TOOL-COMPARISON.md](docs/TOOL-COMPARISON.md) compares the four editions with the local container images and external FlareSolverr-style projects that were measured or surveyed. The same data is in [docs/tool-comparison.csv](docs/tool-comparison.csv), which renders as a searchable table on GitHub. Disk sizes and GitHub metadata in those files come from local `docker image inspect` and GitHub API snapshots taken on 2027-01-01. Anti-bot pass rates are kept in the benchmark files, not the comparison tables.
 
 ## Documentation
 
 | Document | Contents |
 | --- | --- |
-| [docs/TOOL-COMPARISON.md](docs/TOOL-COMPARISON.md) | Structured comparison of all 4 branches, 14 local Docker images, libraries, and 13 reference repos |
-| [docs/tool-comparison.csv](docs/tool-comparison.csv) | Spreadsheet export (39 rows × 18 columns; renders as a table on GitHub) |
-| [docs/RELATED-PROJECTS.md](docs/RELATED-PROJECTS.md) | Earlier repository evaluation notes and survey log |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) & [bench/results/README.md](bench/results/README.md) | Benchmark history, methodology, and raw logs |
-| [docs/10K-SOAK.md](docs/10K-SOAK.md), [docs/MEMORY-SOAK.md](docs/MEMORY-SOAK.md), [docs/SERIAL-SOAK.md](docs/SERIAL-SOAK.md), [docs/EXTENDED-MEMORY.md](docs/EXTENDED-MEMORY.md) | Long-running stability and memory growth measurements |
-| [docs/CPU-BENCHMARKS.md](docs/CPU-BENCHMARKS.md) & [docs/CONTEXT-BENCHMARKS.md](docs/CONTEXT-BENCHMARKS.md) | CPU placement and browser-context overhead measurements |
-| [docs/WINDOW-REUSE.md](docs/WINDOW-REUSE.md), [docs/DOM-ROTATION.md](docs/DOM-ROTATION.md), [docs/ROTATION-TIMINGS.md](docs/ROTATION-TIMINGS.md) | Window reuse and rotation studies |
-| [docs/SHARED-FIREFOX.md](docs/SHARED-FIREFOX.md) & [docs/FIREFOX-WINDOWS.md](docs/FIREFOX-WINDOWS.md) | Firefox multi-window and memory studies |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Benchmark methodology, historical runs and raw log links |
+| [bench/results/2027-01-02-cross-fork-public-final.md](bench/results/2027-01-02-cross-fork-public-final.md) | Four-fork public-site benchmark (uncached + cached) with TRAWL and Solverr, 2027-01-02 |
+| [bench/results/2027-01-02-cross-fork-public-fixed.md](bench/results/2027-01-02-cross-fork-public-fixed.md) | Earlier four-fork uncached snapshot, 2027-01-02 |
+| [bench/results/README.md](bench/results/README.md) | Index of raw benchmark results |
+| [bench/results/rust-comparison.md](bench/results/rust-comparison.md) | Local rendering comparison across editions |
+| [docs/TOOL-COMPARISON.md](docs/TOOL-COMPARISON.md) and [docs/tool-comparison.csv](docs/tool-comparison.csv) | Edition and ecosystem comparison tables |
+| [docs/RELATED-PROJECTS.md](docs/RELATED-PROJECTS.md) | Earlier repository evaluation notes |
 | [docs/TESTING.md](docs/TESTING.md) | Offline test inventory and Docker smoke checks |
-| [docs/RELEASE.md](docs/RELEASE.md) & [CHANGELOG.md](CHANGELOG.md) | Release process, rollback, and upgrade notes |
-| [docs/UPSTREAM.md](docs/UPSTREAM.md) & [docs/UPSTREAM-CHANGELOG.md](docs/UPSTREAM-CHANGELOG.md) | Upstream FlareSolverr history |
+| [docs/RELEASE.md](docs/RELEASE.md) | Release process, rollback and sizing notes |
+| [docs/10K-SOAK.md](docs/10K-SOAK.md), [docs/SERIAL-SOAK.md](docs/SERIAL-SOAK.md), [docs/MEMORY-SOAK.md](docs/MEMORY-SOAK.md), [docs/EXTENDED-MEMORY.md](docs/EXTENDED-MEMORY.md) | Long-running stability and memory measurements |
+| [docs/CPU-BENCHMARKS.md](docs/CPU-BENCHMARKS.md), [docs/CONTEXT-BENCHMARKS.md](docs/CONTEXT-BENCHMARKS.md) | CPU placement and browser-context overhead |
+| [docs/WINDOW-REUSE.md](docs/WINDOW-REUSE.md), [docs/DOM-ROTATION.md](docs/DOM-ROTATION.md), [docs/ROTATION-TIMINGS.md](docs/ROTATION-TIMINGS.md) | Window reuse and rotation studies |
+| [docs/SHARED-FIREFOX.md](docs/SHARED-FIREFOX.md), [docs/FIREFOX-WINDOWS.md](docs/FIREFOX-WINDOWS.md) | Firefox multi-window and memory studies |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
+| [docs/UPSTREAM.md](docs/UPSTREAM.md), [docs/UPSTREAM-CHANGELOG.md](docs/UPSTREAM-CHANGELOG.md) | Upstream FlareSolverr history |
 
-## License
+## License and credits
 
-MIT for Bypassarr's own code — see [LICENSE](LICENSE).
+Bypassarr's own code is MIT-licensed. See [LICENSE](LICENSE).
 
-Dependency note on `main`: [nodriver](https://github.com/ultrafunkamsterdam/nodriver) 0.50.x is licensed under AGPL-3.0. If you distribute Bypassarr together with `nodriver`, AGPL obligations apply to the combined distributed work/service.
+`main` depends on [nodriver](https://github.com/ultrafunkamsterdam/nodriver) 0.50.x, which is licensed under AGPL-3.0. If you distribute Bypassarr together with nodriver, AGPL obligations apply to the combined distributed work.
 
-## Credits
+Credits:
 
-- [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) by Diego Heras — original project and API shape.
-- [Reclassified/FlareSolverr](https://github.com/Reclassified/FlareSolverr) — `nodriver` fork Bypassarr's solver is derived from.
-- [Byparr](https://github.com/ThePhaseless/Byparr) — related solver in the ecosystem.
-- [nodriver](https://github.com/ultrafunkamsterdam/nodriver) by ultrafunkamsterdam — Chrome DevTools automation.
+- [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr), the original `/v1` API that Bypassarr follows.
+- [nodriver](https://github.com/ultrafunkamsterdam/nodriver), the Chrome DevTools automation library used by `main`.
+- [Camoufox](https://github.com/daijro/camoufox) (Camoucat), the Firefox engine used by `camoufox-port`, and `camoufox-juggler`, used by `rs-camoufox`.
+- [Byparr](https://github.com/ThePhaseless/Byparr) and [Reclassified/FlareSolverr](https://github.com/Reclassified/FlareSolverr), related projects in the FlareSolverr ecosystem that Bypassarr is benchmarked against.

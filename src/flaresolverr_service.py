@@ -2288,6 +2288,43 @@ def _dns_cache_host_known_safe(url: str) -> bool:
     except Exception:
         return False
 
+
+def _try_validate_cached_url(url):
+    """Fast-path URL policy check without thread hopping.
+
+    Returns True (safe), False (blocked), or None (uncached DNS lookup needed).
+    """
+    if not isinstance(url, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    authority = parsed.netloc
+    if not authority or any(ch.isspace() or ch == '\\' for ch in authority):
+        return False
+    if parsed.scheme.lower() not in _NAVIGABLE_SCHEMES or not parsed.hostname:
+        return False
+    if ALLOW_PRIVATE_URLS:
+        return True
+    host = parsed.hostname.rstrip('.').lower()
+    if not host or host in _LOCAL_HOSTS or host.endswith('.localhost'):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return not _is_blocked_ip_address(ip)
+    cached = _dns_cache_get(host)
+    if cached is None:
+        return None
+    resolved, err = cached
+    if err is not None or not resolved:
+        return False
+    return all(not _is_blocked_ip_address(ip) for ip in resolved)
+
 def _assert_safe_hostname(hostname: str, label: str) -> None:
     host = (hostname or '').rstrip('.').lower()
     if not host:
@@ -2726,12 +2763,65 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
                 logging.debug('A used browser instance could not be closed')
 
 
+def _checkbox_point_from_quad(quad):
+    """Checkbox point (left edge, vertically centred) for an iframe quad."""
+    xs, ys = quad[0::2], quad[1::2]
+    return min(xs) + 30, (min(ys) + max(ys)) / 2
+
+
+async def _turnstile_iframe_box_via_frame_tree(tab):
+    """Locate the Turnstile iframe through the frame tree, not the DOM tree.
+
+    ``Page.getFrameTree`` is O(frames) and returns each frame's URL directly;
+    ``DOM.getFrameOwner`` then maps the challenges.cloudflare.com frame to its
+    owning <iframe> backend node, whose box model gives the click point.  This
+    sees closed-shadow-root widgets (the frame is protocol-level, not DOM)
+    without walking the host DOM: a pierced ``DOM.getDocument(depth=-1)`` on
+    a large page returns hundreds of KB and can take seconds under load,
+    which is exactly the 2captcha-demo stall this replaces.
+    """
+    try:
+        tree = await tab.send(cdp_page.get_frame_tree())
+    except Exception:
+        return None
+    frame_ids = []
+    stack = [tree]
+    while stack:
+        item = stack.pop()
+        frame = getattr(item, 'frame', None)
+        url = getattr(frame, 'url', '') or ''
+        if 'challenges.cloudflare.com' in url:
+            frame_ids.append(getattr(frame, 'id_', None))
+        stack.extend(getattr(item, 'child_frames', None) or [])
+    for frame_id in frame_ids:
+        if frame_id is None:
+            continue
+        try:
+            backend_node_id, _node_id = await tab.send(
+                cdp_dom.get_frame_owner(frame_id))
+            box = await tab.send(
+                cdp_dom.get_box_model(backend_node_id=backend_node_id))
+            quad = box.content
+            if quad and len(quad) >= 8:
+                return _checkbox_point_from_quad(quad)
+        except Exception:
+            continue
+    return None
+
+
 async def _turnstile_iframe_box_pierced(tab):
     """Find the Turnstile iframe through shadow roots via the DOM domain.
 
     document.querySelector() cannot see into closed shadow roots; a pierced
     DOM.getDocument can.  Returns (x, y) of the checkbox or None.
+
+    The frame-tree lookup runs first (cheap, protocol-level); the pierced
+    full-DOM walk remains only as a bounded fallback for frames the tree
+    has not reported yet.
     """
+    box = await _turnstile_iframe_box_via_frame_tree(tab)
+    if box is not None:
+        return box
     try:
         root = await tab.send(cdp_dom.get_document(depth=-1, pierce=True))
         stack, iframe_id = [root], None
@@ -2748,10 +2838,8 @@ async def _turnstile_iframe_box_pierced(tab):
                 stack.append(shadow)
         if iframe_id is None:
             return None
-        box = await tab.send(cdp_dom.get_box_model(node_id=iframe_id))
-        quad = box.content
-        xs, ys = quad[0::2], quad[1::2]
-        return min(xs) + 30, (min(ys) + max(ys)) / 2
+        box_model = await tab.send(cdp_dom.get_box_model(node_id=iframe_id))
+        return _checkbox_point_from_quad(box_model.content)
     except Exception:
         return None
 
@@ -2769,9 +2857,14 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
         rect = None
         pierced_box = None
         # The widget iframe loads asynchronously; poll briefly instead of
-        # assuming it exists the moment the response input appears.
+        # assuming it exists the moment the response input appears. Prefer
+        # the frame-tree lookup: it is O(frames) and sees closed-shadow-root
+        # widgets, whereas the pierced full-DOM walk below costs seconds on
+        # large pages. The light-DOM rect is still tried first (it also
+        # scrolls the widget into view) and the pierced walk is only the
+        # last-resort fallback once the fast paths have both missed.
         deadline = time.time() + 2
-        next_pierced_at = 0.0
+        probed_protocol = False
         while time.time() < deadline and not rect:
             raw = await tab.evaluate("""(() => {
                 const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
@@ -2785,16 +2878,12 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
                         dy: window.outerHeight - window.innerHeight});
             })()""")
             rect = json.loads(raw) if raw else None
+            if not rect and not probed_protocol:
+                probed_protocol = True
+                pierced_box = await _turnstile_iframe_box_via_frame_tree(tab)
+                if pierced_box is not None:
+                    break
             if not rect:
-                # Managed widgets live in a closed shadow root where the
-                # light-DOM query above always returns null. Probe the pierced
-                # tree (throttled: it walks the full DOM) but fail fast once
-                # the widget appears instead of burning the full poll window.
-                if time.time() >= next_pierced_at:
-                    pierced_box = await _turnstile_iframe_box_pierced(tab)
-                    if pierced_box is not None:
-                        break
-                    next_pierced_at = time.time() + 0.35
                 await asyncio.sleep(0.1)
         if rect:
             # The checkbox sits at the left edge, vertically centered.
@@ -3000,7 +3089,7 @@ async def _submit_turnstile_owner_form_async(tab, deadline_mono=None, max_wait: 
 def _turnstile_wait_js(wait_ms: int) -> str:
     """JS promise that resolves as soon as the Turnstile input holds a token.
 
-    Polls the *live* DOM node every 200 ms and resolves with its value, or
+    Polls the *live* DOM node every 50 ms and resolves with its value, or
     with '' after wait_ms.  Re-querying matters: widget frameworks (e.g.
     React demos) can replace the response input node, which would orphan a
     setter hook or observer attached to the original element.  No page
@@ -3016,13 +3105,22 @@ def _turnstile_wait_js(wait_ms: int) -> str:
         const timer = setInterval(() => {
             const v = read();
             if (v) { clearInterval(timer); resolve(v); }
-        }, 200);
+        }, 50);
         setTimeout(() => { clearInterval(timer); resolve(read()); }, %d);
     }))()""" % wait_ms
 
 
-async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: float = None, req=None):
-    """Click the Turnstile checkbox until a token appears or the deadline passes."""
+async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: float = None, req=None,
+                                     await_interactive_begin: bool = False):
+    """Click the Turnstile checkbox until a token appears or the deadline passes.
+
+    With ``await_interactive_begin`` (the embedded-widget path), the first
+    click waits for the widget's interactiveBegin lifecycle message instead
+    of clicking the instant the iframe exists: an early click is ignored /
+    recycles the widget, costing a full verification round-trip. A short
+    fallback still clicks if the event never arrives (or no hook is
+    installed), so readiness gating can never stall the solve.
+    """
     sitekey = await tab.evaluate(
         "document.querySelector('.cf-turnstile')?.getAttribute('data-sitekey') || "
         "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
@@ -3038,10 +3136,36 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: fl
     current_value = await _read_turnstile_token(tab)
     verify_clicks = 0
     miss_retries = 0
+    interactive_ready = False
 
     while True:
         budget_left = None if deadline is None else deadline - time.time()
         expired = budget_left is not None and budget_left <= 0
+        if (await_interactive_begin and not interactive_ready
+                and not expired and verify_clicks == 0):
+            # Hold the first click until the widget reports readiness
+            # (interactiveBegin). Poll the hook state in short slices so a
+            # late event still clicks promptly; fall back to clicking once
+            # the widget has had time to initialise when no event arrives.
+            gate_deadline = time.time() + TURNSTILE_INTERACTIVE_FALLBACK_DELAY
+            if deadline is not None:
+                gate_deadline = min(gate_deadline, deadline)
+            while time.time() < gate_deadline:
+                event_state = await _turnstile_event_state(tab)
+                if event_state and event_state.get('begin'):
+                    interactive_ready = True
+                    logging.debug("Turnstile interactiveBegin received; click ready")
+                    break
+                token_value = await _read_turnstile_token(tab)
+                if token_value and token_value != current_value:
+                    logging.debug("Turnstile token acquired (%d chars)",
+                                   len(token_value or ""))
+                    _turnstile_cache_put(sitekey, url, token_value, req=req)
+                    return token_value
+                await asyncio.sleep(0.1)
+            interactive_ready = True
+            budget_left = None if deadline is None else deadline - time.time()
+            expired = budget_left is not None and budget_left <= 0
         if not expired and verify_clicks < 4 and miss_retries < 8:
             did_click = False
             try:
@@ -3065,9 +3189,10 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: fl
 
         # Wait for the widget to publish a token instead of reading once and
         # sleeping a fixed second: the promise resolves the moment the
-        # response input changes, bounded by the remaining budget. When a real
-        # checkbox click landed, give verification room (3.5s -> 7s); when the
-        # iframe was not ready yet (did_click=False), retry quickly (350ms).
+        # response input changes, bounded by the remaining budget. A click
+        # that landed gets a verification window; a miss retries quickly.
+        # The in-page predicate re-checks every 50 ms (was 200 ms) so a fast
+        # verification is not rounded up to the next 200 ms tick.
         if did_click:
             cap_ms = 3500 if verify_clicks == 1 else 7000
         else:
@@ -3088,16 +3213,6 @@ async def _get_turnstile_token_async(tab, tabs: int, url: str = '', deadline: fl
                 "acquired within the time budget.")
 
         logging.debug("Failed to extract token, possibly click failed")
-
-        # Reset focus
-        await tab.evaluate("""
-            let el = document.createElement('button');
-            el.style.position='fixed';
-            el.style.top='0';
-            el.style.left='0';
-            document.body.prepend(el);
-            el.focus();
-        """)
 
 
 _TURNSTILE_SELECTOR_JS = r"""(() => {
@@ -3192,28 +3307,41 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
     if req.tabs_till_verify is not None:
         logging.debug('Navigating to... %s in order to pass the turnstile challenge',
                      log_redact.redact_url(req.url))
-        await _navigate(tab, req.url)
+        turnstile_event_script_id = None
+        tab._block_heavy_media = True
+        try:
+            await _navigate(tab, req.url)
+            await _ensure_tab_focus_async(tab)
 
-        turnstile_challenge_found = False
-        # The widget script loads asynchronously; poll briefly instead of
-        # checking once right after navigation.
-        poll_deadline = time.time() + 10
-        if deadline is not None:
-            # Never poll past the request budget.
-            poll_deadline = min(poll_deadline, deadline)
-        while time.time() < poll_deadline and not turnstile_challenge_found:
-            selector = await _turnstile_selector_match(tab)
-            if selector is not None:
-                turnstile_challenge_found = True
-                logging.info("Turnstile challenge detected. Selector found: " + selector)
-            if not turnstile_challenge_found:
-                await asyncio.sleep(0.15)
+            turnstile_challenge_found = False
+            # The widget script loads asynchronously; poll briefly instead of
+            # checking once right after navigation. A widget already present
+            # in the frame tree counts as found even before its light-DOM
+            # container renders (closed shadow roots have no selector).
+            poll_deadline = time.time() + 10
+            if deadline is not None:
+                # Never poll past the request budget.
+                poll_deadline = min(poll_deadline, deadline)
+            while time.time() < poll_deadline and not turnstile_challenge_found:
+                selector = await _turnstile_selector_match(tab)
+                if selector is not None:
+                    turnstile_challenge_found = True
+                    logging.info("Turnstile challenge detected. Selector found: " + selector)
+                elif await _turnstile_iframe_box_via_frame_tree(tab) is not None:
+                    turnstile_challenge_found = True
+                    logging.info("Turnstile challenge detected. Frame found")
+                if not turnstile_challenge_found:
+                    await asyncio.sleep(0.15)
 
-        if turnstile_challenge_found:
-            turnstile_token = await _get_turnstile_token_async(
-                tab=tab, tabs=req.tabs_till_verify, url=req.url, deadline=deadline, req=req)
-        else:
-            logging.debug('Turnstile challenge not found')
+            if turnstile_challenge_found:
+                turnstile_token = await _get_turnstile_token_async(
+                    tab=tab, tabs=req.tabs_till_verify, url=req.url, deadline=deadline, req=req)
+            else:
+                logging.debug('Turnstile challenge not found')
+        finally:
+            tab._block_heavy_media = False
+            if turnstile_event_script_id is not None:
+                await _remove_turnstile_event_hook(tab, turnstile_event_script_id)
 
     return turnstile_token
 
@@ -3766,9 +3894,27 @@ async def _guard_browser_requests(tab):
         return
     if '_request_guard' not in vars(tab):
         async def check(event):
-            try:
-                await asyncio.to_thread(_validate_request_url, event.request.url)
-            except Exception:
+            request_url = event.request.url
+            if (getattr(tab, '_block_heavy_media', False)
+                    and 'challenges.cloudflare.com' not in request_url
+                    and event.resource_type in (
+                        cdp_network.ResourceType.IMAGE,
+                        cdp_network.ResourceType.FONT,
+                        cdp_network.ResourceType.MEDIA,
+                    )):
+                allowed = False
+            else:
+                verdict = _try_validate_cached_url(request_url)
+                if verdict is None:
+                    try:
+                        await asyncio.to_thread(_validate_request_url, request_url)
+                    except Exception:
+                        allowed = False
+                    else:
+                        allowed = True
+                else:
+                    allowed = verdict
+            if not allowed:
                 if (event.resource_type == cdp_network.ResourceType.DOCUMENT
                         and event.frame_id == tab._main_frame):
                     tab._blocked_document = True
@@ -4147,6 +4293,10 @@ async def _evil_logic_impl(req: V1RequestBase, browser, tab, method: str) -> Cha
             title_is_challenge = any(
                 title.lower() == (current_title or '').lower() for title in CHALLENGE_TITLES)
             if not title_is_challenge:
+                # A token already resolved on the embedded-widget path (above) is
+                # already in the page; keep it without spending another evaluate.
+                if turnstile_token:
+                    break
                 token_value = await _read_turnstile_token(tab)
                 if token_value:
                     turnstile_token = token_value

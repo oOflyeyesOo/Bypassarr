@@ -87,7 +87,7 @@ def counters(cid):
         int(stats[key]) for key in ("usage_usec", "user_usec", "system_usec")]
 
 
-def measure(name, count, target=None, pause_ms=0, idle=False):
+def measure(name, count, target=None, pause_ms=0, idle=False, background_ui=False):
     image = IMAGES[name]
     digest = docker("image", "inspect", "--format", "{{.Id}}", image)
     options = ["ALLOW_PRIVATE_URLS=true", "HTTP_PROBE_FIRST=false", "CLEARANCE_REPLAY=false",
@@ -97,6 +97,8 @@ def measure(name, count, target=None, pause_ms=0, idle=False):
         options += ["CHROME_SPARE_RENDERER=" + ("true" if target == "spare" else "false"),
                     "CHROME_PREWARM=" + ("true" if target == "prepared" else "false"),
                     "CHROME_TIMINGS=true"]
+    if name == "rust-chrome":
+        options.append("CHROME_BACKGROUND_UI=" + str(background_ui).lower())
     cid = docker("run", "-d", "--network", "none", "--cpus", "2", "--memory", "3g",
                  "--shm-size", "1g", *[a for opt in options for a in ("-e", opt)], digest)
     try:
@@ -145,6 +147,7 @@ def measure(name, count, target=None, pause_ms=0, idle=False):
                 print({k: statistics.median(s[k] for s in stages)/1000
                        for k in stages[0] if k != "prebuilt"})
             return dict(name=name, image=image, digest=digest, warm=warm, samples=samples,
+                        background_ui=background_ui if name == "rust-chrome" else None,
                         target=target, pause_ms=pause_ms, stages_us=stages,
                         idle_samples=idle_samples, rows=rows, summary=summary)
     except Exception:
@@ -161,6 +164,8 @@ if __name__ == "__main__":
     parser.add_argument("--targets", nargs="+", choices=["spare", "optimized", "prepared"])
     parser.add_argument("--pause-ms", type=int, default=0)
     parser.add_argument("--idle", action="store_true", help="sample settled memory after workload")
+    parser.add_argument("--background-ui", action="store_true",
+                        help="restore Chrome's bundled background pages and address-bar UI")
     parser.add_argument("--builds", choices=list(IMAGES), nargs="+", default=list(IMAGES))
     args = parser.parse_args()
     if args.pause_ms < 0:
@@ -170,4 +175,5 @@ if __name__ == "__main__":
     with args.output.open("x", encoding="utf-8") as output:
         for build in args.builds:
             for target in (args.targets if build == "rust-chrome" and args.targets else [None]):
-                print(json.dumps(measure(build, args.count, target, args.pause_ms, args.idle)), file=output, flush=True)
+                result = measure(build, args.count, target, args.pause_ms, args.idle, args.background_ui)
+                print(json.dumps(result), file=output, flush=True)

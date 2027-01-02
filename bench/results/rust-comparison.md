@@ -1,6 +1,42 @@
 # Rust and Python browser rendering
 
-## Follow-up on Chrome tab preparation
+## Chrome background pages and idle memory
+
+Chrome 159 started bundled background pages and a separate address-bar popup even for a blank headless window. The Rust Chrome build now skips those by default. Set `CHROME_BACKGROUND_UI=true` to restore them. The browser still creates one fresh context per anonymous request. Preparing the next tab is optional.
+
+### Same-image comparison
+
+Image `bf6cc43ba9ce` from Rust commit `0d47995` ran 120 continuous requests per configuration and 90 prewarmed requests per configuration with a 500 ms pause after each response. Only the background UI setting changed within each pair. The default is off.
+
+| Traffic | Prewarm | Background UI | Median ms | p95 ms | CPU ms/request | Idle MiB | Peak MiB |
+|---|---|---|---:|---:|---:|---:|---:|
+| Continuous | Off | On | 306 | 503 | 667 | 114.8 | 209.3 |
+| Continuous | Off | Off | 139 | 210 | 298 | 102.9 | 142.6 |
+| Continuous | On | On | 307 | 452 | 640 | 152.6 | 203.8 |
+| Continuous | On | Off | 128 | 208 | 282 | 117.4 | 141.4 |
+| Spaced | On | On | 51 | 128 | 699 | 150.2 | 202.7 |
+| Spaced | On | Off | 56 | 138 | 371 | 115.1 | 140.9 |
+
+For continuous prewarmed traffic CPU fell 56%. User time fell from 327 to 154 core-ms per request and system time fell from 313 to 128. The extra settled memory for prewarming fell from 37.8 to 14.5 MiB. Spaced median latency increased by 5 ms in this pair and stayed below the earlier 61 ms target.
+
+[Original UI continuous](chrome-current-original-continuous.jsonl) · [Original UI spaced](chrome-current-original-spaced.jsonl) · [Default continuous](chrome-current-trimmed-continuous.jsonl) · [Default spaced](chrome-current-trimmed-spaced.jsonl)
+
+### Extended run
+
+Image `018986238eb5` had the same executable SHA-256 as the rebuild. Each continuous mode rendered 300 requests. Prewarming used 318 core-ms per request at a 146 ms median and 249 ms p95. On demand used 315 core-ms at a 149 ms median and 258 ms p95. Settled memory was 120.3 and 107.3 MiB respectively. A further 120 spaced prewarmed requests had a 54 ms median and 166 ms p95. All measured requests passed the fixture checks.
+
+[Extended continuous](chrome-lean-continuous.jsonl) · [Extended spaced](chrome-lean-spaced.jsonl) · [Earlier image continuous](chrome-control-continuous.jsonl) · [Earlier image spaced](chrome-control-spaced.jsonl)
+
+Idle memory is the median of seven cgroup readings starting about four seconds after the last batch, one second apart. The earlier 68 MiB observation below used batch boundaries, which can capture unfinished work. CPU counters now include total, user and system microseconds after the two memory fields. Each run used the offline fixtures described below. These sequential runs on a shared host measure local rendering only.
+
+```powershell
+.venv/Scripts/python.exe bench/rust_compare.py bench/results/ui-repeat.jsonl --builds rust-chrome --targets optimized prepared --count 120 --idle --background-ui
+.venv/Scripts/python.exe bench/rust_compare.py bench/results/default-repeat.jsonl --builds rust-chrome --targets optimized prepared --count 120 --idle
+```
+
+Use `--targets prepared --count 90 --pause-ms 500` in both commands for intermittent traffic. Choose unused output names for each run.
+
+## Earlier Chrome tab preparation measurements
 
 The same image (`86cbff9942bd`) ran both modes. On demand remains the default. Set `CHROME_PREWARM=true` for intermittent traffic when the additional idle memory is acceptable. Every prepared tab serves one request in a fresh context.
 

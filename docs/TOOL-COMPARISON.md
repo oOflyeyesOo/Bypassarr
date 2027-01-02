@@ -4,26 +4,26 @@ Spreadsheet export: [tool-comparison.csv](tool-comparison.csv) (renders as a sea
 
 > **Scope:** This document records architecture, runtime dependencies, API surface, container disk footprint (measured locally via `docker image inspect` on 2027-01-01), and public GitHub metadata (`gh api` snapshot on 2027-01-01: stars, last pushed date, primary language, archive status, and SPDX license). Anti-bot/CAPTCHA bypass pass rates, Turnstile solving benchmarks, and evasion tuning details are intentionally excluded.
 
-## Summary of Measured Local Container Images
+## Summary of Measured Local Container Images & Local Speed Tests
 
-Sizes come from `docker image inspect` (`Size` field in bytes). Decimal GB uses `1e9` bytes; binary GiB uses `1024^3` bytes.
+Sizes come from `docker image inspect` (`Size` field in bytes). Decimal GB uses `1e9` bytes; binary GiB uses `1024^3` bytes. Local rendering speed, CPU, and RAM numbers come from isolated loopback benchmarks in [BENCHMARKS.md](BENCHMARKS.md) and [rust-comparison.md](../bench/results/rust-comparison.md) (no anti-bot/CAPTCHA bypass tests).
 
-| Image | Bytes | Decimal GB | Binary GiB | Built (UTC) | Role |
-|---|---:|---:|---:|---|---|
-| `lightpanda/browser:nightly` | 226,275,325 | 0.23 GB | 0.21 GiB | 2026-12-17 | Headless browser engine |
-| `ghcr.io/rhevin/obscura-solverr:latest` | 264,493,730 | 0.26 GB | 0.25 GiB | 2026-08-25 | External FlareSolverr-style server |
-| `bypassarr-measure-20261219-1:latest` | 961,729,235 | 0.96 GB | 0.90 GiB | 2026-12-19 | No-Xvfb size experiment (not production-ready) |
-| `flaresolverr/flaresolverr:latest` | 1,069,715,575 | 1.07 GB | 1.00 GiB | 2026-09-12 | Upstream FlareSolverr API target |
-| `ghcr.io/reclassified/flaresolverr:latest` | 1,178,931,573 | 1.18 GB | 1.10 GiB | 2026-12-08 | External FlareSolverr-style server |
-| `bypassarr:zen-test` | 1,207,331,868 | 1.21 GB | 1.12 GiB | 2026-12-19 | Removed Zendriver experiment |
-| `bypassarr:latest` | 1,215,292,011 | 1.22 GB | 1.13 GiB | 2027-01-01 | Primary local Bypassarr (`nodriver`) |
-| `bypassarr-rs-chrome:local` | 1,262,291,379 | 1.26 GB | 1.18 GiB | 2027-01-01 | Local Rust + Chrome trusted-page renderer |
-| `bypassarr-rs:latest` | 1,443,840,862 | 1.44 GB | 1.34 GiB | 2027-01-01 | Local Rust + Camoufox (`bookworm-slim`) |
-| `ghcr.io/athuld/goandbypasscloudflare:latest` | 1,555,588,719 | 1.56 GB | 1.45 GiB | 2026-12-29 | External Go server |
-| `theyka/turnstile_solver:latest` | 1,697,979,030 | 1.70 GB | 1.58 GiB | 2025-02-22 | External Python server |
-| `bypassarr-camoufox:perf` | 2,284,414,139 | 2.28 GB | 2.13 GiB | 2027-01-01 | Local Python + Camoucat Firefox (`amd64` only) |
-| `ghcr.io/thephaseless/byparr:latest` | 3,624,522,123 | 3.62 GB | 3.38 GiB | 2026-11-05 | External FlareSolverr-style server |
-| `bypassarr-camouwolf:spike` | 5,452,451,758 | 5.45 GB | 5.08 GiB | 2026-12-25 | Local experimental spike |
+| Image | Disk (GB / GiB) | Local JS Render (ms) | p95 (ms) | CPU ms/req | Median / Peak RAM (MiB) | `example.com` (ms) | Role |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `lightpanda/browser:nightly` | 0.23 / 0.21 | — | — | — | — | — | Headless browser engine |
+| `ghcr.io/rhevin/obscura-solverr:latest` | 0.26 / 0.25 | — | — | — | — | — | External FlareSolverr-style server |
+| `bypassarr-measure-20261219-1:latest` | 0.96 / 0.90 | — | — | — | — | — | No-Xvfb size experiment (not production-ready) |
+| `flaresolverr/flaresolverr:latest` | 1.07 / 1.00 | 2,222 (Dec 23) | — | — | — | 1,141 | Upstream FlareSolverr API target |
+| `ghcr.io/reclassified/flaresolverr:latest` | 1.18 / 1.10 | — | — | — | — | — | External FlareSolverr-style server |
+| `bypassarr:zen-test` | 1.21 / 1.12 | — | — | — | — | — | Removed Zendriver experiment |
+| **`bypassarr:latest`** (`main`) | **1.22 / 1.13** | **488** (300-req) / **320** (Dec 23) | **840** | **1,020** | **707 / 801** | **442** | Primary local Bypassarr (`nodriver`) |
+| **`bypassarr-rs-chrome:local`** (`rs-chrome`) | **1.27 / 1.18** | **313** (on-demand) / **61** (prewarm) | **460 / 195** | **659** | **113 / 203** | — | Local Rust + Chrome (`1,267,143,201` bytes) |
+| **`bypassarr-rs:latest`** (`rs-camoufox`) | **1.44 / 1.34** | **1,388** (300-req) | **1,673** | **943** | **361 / 524** | — | Local Rust + Camoufox (`bookworm-slim`) |
+| `ghcr.io/athuld/goandbypasscloudflare:latest` | 1.56 / 1.45 | — | — | — | — | — | External Go server |
+| `theyka/turnstile_solver:latest` | 1.70 / 1.58 | — | — | — | — | — | External Python server |
+| **`bypassarr-camoufox:perf`** (`camoufox-port`) | **2.28 / 2.13** | **460** (300-req) | **1,839** | **1,064** | **787 / 887** | — | Local Python + Camoucat Firefox (`amd64` only) |
+| `ghcr.io/thephaseless/byparr:latest` | 3.62 / 3.38 | 2,138 (Dec 23) | — | — | — | 2,934 | External FlareSolverr-style server |
+| `bypassarr-camouwolf:spike` | 5.45 / 5.08 | — | — | — | — | — | Local experimental spike |
 
 ## 1. Local Variants & Experiments
 

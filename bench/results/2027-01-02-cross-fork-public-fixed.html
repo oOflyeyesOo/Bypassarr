@@ -1,0 +1,66 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cross-fork public-site benchmark (fixed forks)</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:0;padding:28px;line-height:1.55;background:#0f1419;color:#e6edf3}
+h1{font-size:22px;margin:0 0 12px}h2{font-size:17px;margin-top:28px;border-bottom:1px solid #30363d;padding-bottom:6px}h3{font-size:15px}
+p,li{font-size:13.5px;color:#c9d1d9}code{background:#161b22;padding:1px 5px;border-radius:4px}
+.table-wrap{overflow-x:auto;border:1px solid #30363d;border-radius:8px;margin:16px 0}
+table{border-collapse:collapse;width:100%;font-size:12px;white-space:nowrap}
+th,td{padding:8px 10px;border-bottom:1px solid #21262d;text-align:left}
+th{background:#161b22;color:#f0f6fc;position:sticky;top:0}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:#161b22}
+ul{padding-left:20px}
+</style></head><body>
+<h1>Cross-fork and related-project public-site benchmark (fixed forks) · 2027-01-02</h1>
+<p>Fork rows refreshed after the challenge-flow fixes; related-project rows from the same host/methodology run. One fresh container per service, sequential runs, 6 saved public URLs, one request per site. Metrics: image disk size, cgroup idle/peak RAM, container CPU, and per-site solve result/time.</p>
+<h2>Results</h2>
+<div class='table-wrap'><table>
+<thead><tr><th>Service</th><th>Kind</th><th>Language · Engine</th><th>Disk GB (GiB)</th><th>Idle MiB</th><th>Peak MiB</th><th>CPU s</th><th>Solved</th><th>Median pass</th><th>sc CF challenge</th><th>nopecha CF</th><th>sc CF login</th><th>2captcha Turnstile</th><th>sc Antibot</th><th>sannysoft</th></tr></thead><tbody>
+<tr><td>Bypassarr (Python + Chrome)</td><td>fork</td><td>Python 3.13 · Chrome 159 / nodriver</td><td>1.22 (1.13)</td><td>418.5</td><td>1262.5</td><td>72.73</td><td>6/6</td><td>6.28s</td><td>PASS 6.3s</td><td>PASS 6.2s</td><td>PASS 6.5s</td><td>PASS 18.7s</td><td>PASS 5.9s</td><td>PASS 2.8s (30/31)</td></tr>
+<tr><td>Bypassarr Camoufox (Python + Camoufox)</td><td>fork</td><td>Python 3.13 · Camoufox/Camoucat (Firefox)</td><td>2.28 (2.13)</td><td>525.0</td><td>1096.7</td><td>52.18</td><td>6/6</td><td>9.67s</td><td>PASS 9.8s</td><td>PASS 10.2s</td><td>PASS 9.7s</td><td>PASS 3.7s</td><td>PASS 9.7s</td><td>PASS 2.8s (28/31)</td></tr>
+<tr><td>Bypassarr-rs (Rust + Camoufox)</td><td>fork</td><td>Rust · Camoufox via Juggler (Firefox)</td><td>1.44 (1.34)</td><td>3.0</td><td>710.3</td><td>44.64</td><td>6/6</td><td>5.47s</td><td>PASS 7.3s</td><td>PASS 7.8s</td><td>PASS 5.2s</td><td>PASS 5.8s</td><td>PASS 4.8s</td><td>PASS 4.6s (28/31)</td></tr>
+<tr><td>Bypassarr-rs Chrome (Rust + Chrome)</td><td>fork</td><td>Rust · Chrome via CDP</td><td>1.27 (1.18)</td><td>248.9</td><td>1018.6</td><td>69.09</td><td>6/6</td><td>5.82s</td><td>PASS 6.0s</td><td>PASS 5.7s</td><td>PASS 5.6s</td><td>PASS 19.6s</td><td>PASS 5.9s</td><td>PASS 2.8s (30/31)</td></tr>
+<tr><td>FlareSolverr (upstream)</td><td>related</td><td>Python · Chrome / undetected-chromedriver</td><td>1.07 (1.00)</td><td>394.8</td><td>1322.7</td><td>187.92</td><td>1/6</td><td>7.03s</td><td>FAIL 67.2s (HTTP 500 timeout)</td><td>FAIL 66.6s (HTTP 500 timeout)</td><td>FAIL 61.4s (HTTP 500 timeout)</td><td>FAIL 12.0s (no token)</td><td>FAIL 67.1s (HTTP 500 timeout)</td><td>PASS 7.0s (30/31)</td></tr>
+<tr><td>Reclassified FlareSolverr</td><td>related</td><td>Python · Chrome / nodriver</td><td>1.18 (1.10)</td><td>65.1</td><td>924.1</td><td>139.97</td><td>3/6</td><td>12.99s</td><td>FAIL 60.9s (HTTP 500 timeout)</td><td>FAIL 60.8s (HTTP 500 timeout)</td><td>FAIL 2.2s (no marker)</td><td>PASS 15.7s</td><td>PASS 13.0s</td><td>PASS 3.7s (29/31)</td></tr>
+<tr><td>Byparr</td><td>related</td><td>Python · Chromium / Invisible Playwright + playwright-captcha</td><td>3.62 (3.38)</td><td>304.6</td><td>1383.4</td><td>162.51</td><td>5/6</td><td>19.72s</td><td>PASS 19.7s</td><td>PASS 22.3s</td><td>PASS 19.7s</td><td>FAIL 10.0s (no token)</td><td>PASS 20.9s</td><td>PASS 6.0s (30/31)</td></tr>
+<tr><td>GoAndBypassCloudflare</td><td>related</td><td>Go · Camoufox browser pool</td><td>1.56 (1.45)</td><td>426.9</td><td>900.3</td><td>40.09</td><td>5/6</td><td>5.30s</td><td>PASS 5.7s</td><td>PASS 6.6s</td><td>PASS 5.3s</td><td>FAIL 2.5s (no token)</td><td>PASS 5.0s</td><td>PASS 3.4s (28/31)</td></tr>
+<tr><td>Obscura-solverr</td><td>related</td><td>Rust · Obscura 1.1.0 headless engine</td><td>0.26 (0.25)</td><td>3.4</td><td>198.9</td><td>20.47</td><td>1/6</td><td>1.77s</td><td>FAIL 61.5s (solver error)</td><td>FAIL 61.1s (solver error)</td><td>FAIL 61.4s (solver error)</td><td>FAIL 60.7s (no token / solver error)</td><td>FAIL 60.7s (solver error)</td><td>PASS 1.8s (25/27)</td></tr>
+</tbody></table></div>
+<h2>Saved public sites (from `bench/results/challenges/2026-12-30-public-5rounds.jsonl`)</h2>
+<ul>
+<li><code>sc-cloudflare-challenge</code> — https://www.scrapingcourse.com/cloudflare-challenge</li>
+<li><code>nopecha-cf-demo</code> — https://nopecha.com/demo/cloudflare</li>
+<li><code>sc-cf-antibot</code> — https://www.scrapingcourse.com/login/cf-antibot</li>
+<li><code>2captcha-turnstile</code> — https://2captcha.com/demo/cloudflare-turnstile (<code>tabs_till_verify: 1</code>)</li>
+<li><code>sc-antibot-challenge</code> — https://www.scrapingcourse.com/antibot-challenge</li>
+<li><code>bot.sannysoft.com</code> — https://bot.sannysoft.com/ (<code>waitInSeconds: 2</code>)</li>
+</ul>
+<h2>Method and notes</h2>
+<ul>
+<li><strong>Runtime:</strong> Linux Docker containers limited to 2 CPUs, 3 GiB RAM, 1 GiB shared memory; one fresh container per service; services run sequentially. Client requests originate on the host on 2027-01-02 UTC against the 6 saved public URLs (one GET per site, <code>maxTimeout: 60000</code>, client timeout 80 s).</li>
+<li><strong>Caches:</strong> disabled where configurable (Bypassarr/Bypassarr-camoufox: <code>COOKIE_CACHE_TTL=0</code>, <code>RESPONSE_CACHE_TTL=0</code>, <code>CLEARANCE_REPLAY=false</code>, <code>HTTP_PROBE_FIRST=false</code>, <code>TURNSTILE_CACHE_TTL=0</code>; Bypassarr-rs and Reclassified: cache TTLs 0; GoAndBypassCloudflare: <code>CF_CACHE_ENABLED=false</code>, <code>CF_BROWSERS=1</code>; rs-chrome: cache/TTL 0, <code>ALLOW_ALL_ORIGINS=true</code>).</li>
+<li><strong>PASS rule:</strong> API status <code>ok</code> + <code>solution.status</code> 200 + no challenge/block marker + site-specific positive marker. <code>2captcha</code> Turnstile requires a Turnstile token (solution field or rendered hidden input value); <code>bot.sannysoft.com</code> requires at least 24 passed checks (render count shown in cell).</li>
+<li><strong>Idle architecture:</strong> Bypassarr, Bypassarr-camoufox and rs-chrome have a warm browser ready after <code>/ready</code>; Bypassarr-rs launches Camoufox lazily on the first request; FlareSolverr/Reclassified/Byparr/Obscura idle is the API process only (browsers start per request).</li>
+<li><strong>Idle MiB:</strong> median of 5 cgroup v2 <code>memory.current</code> samples ~8–13 s after <code>/ready</code>/HTTP readiness (warm pools were allowed to become ready first). <strong>Peak MiB:</strong> cgroup v2 <code>memory.peak</code> high-water mark after the site run (includes idle + browser startup + requests). <strong>CPU s:</strong> cgroup <code>cpu.stat</code> <code>usage_usec</code> delta over the site run. Client container/host is outside the measured cgroup.</li>
+<li><strong>Disk size:</strong> local Docker image size from <code>docker image inspect</code> (<code>Size</code> bytes); GB = 1e9 bytes, GiB = 2^30 bytes.</li>
+<li><strong>Median pass:</strong> median of the per-site elapsed times that passed; services with few/no passes have a noisy or absent median — use the per-site cells.</li>
+<li><strong>Fork fixes in this refresh:</strong> Camoufox forks now wait for the final document after clearance (and refocus the active tab after preparing the next context), and bound Playwright evaluation/locator waits during navigation; rs-chrome now matches Chrome launch-level UA/client hints and screen metrics, waits for DomContentLoaded, tolerates lone-surrogate cookie JSON in CDP, and bounds post-solve navigation. All four forks pass all 6 sites.</li>
+<li><strong>Single pass per site on a shared host; public-site network behavior varies. Not a load test.</strong></li>
+<li><strong>Not benchmarked:</strong> <code>lightpanda/browser:nightly</code> (browser/CDP engine, not a solver API) and <code>theyka/turnstile_solver:latest</code> (XRDP desktop Turnstile Solver app, no HTTP solver API). <code>Bypassarr-clean:latest</code> is an older snapshot copy of Bypassarr.</li>
+</ul>
+<h3>Image identities</h3>
+<ul>
+<li><strong>Bypassarr (Python + Chrome)</strong> — <code>bypassarr:latest</code> (<code>sha256:432ae9781292</code>, built 2027-01-01T16:02:43.92229463Z)</li>
+<li><strong>Bypassarr Camoufox (Python + Camoufox)</strong> — <code>bypassarr-camoufox:perf</code> (<code>sha256:70bf3c747052</code>, built 2027-01-02T03:48:50.804526308Z)</li>
+<li><strong>Bypassarr-rs (Rust + Camoufox)</strong> — <code>bypassarr-rs:latest</code> (<code>sha256:caf1aaefe469</code>, built 2027-01-02T02:00:32.48599427Z)</li>
+<li><strong>Bypassarr-rs Chrome (Rust + Chrome)</strong> — <code>bypassarr-rs-chrome:local</code> (<code>sha256:fad66ced3b4f</code>, built 2027-01-02T03:15:33.836482274Z)</li>
+<li><strong>FlareSolverr (upstream)</strong> — <code>flaresolverr/flaresolverr:latest</code> (<code>sha256:c80ae007ce2c</code>, built 2026-09-12T01:25:17.172725816Z)</li>
+<li><strong>Reclassified FlareSolverr</strong> — <code>ghcr.io/reclassified/flaresolverr:latest</code> (<code>sha256:586e9790eb5b</code>, built 2026-12-08T00:37:19.651733325Z)</li>
+<li><strong>Byparr</strong> — <code>ghcr.io/thephaseless/byparr:latest</code> (<code>sha256:c66fa161187b</code>, built 2026-11-05T16:18:19.619861335Z)</li>
+<li><strong>GoAndBypassCloudflare</strong> — <code>ghcr.io/athuld/goandbypasscloudflare:latest</code> (<code>sha256:13ca1d0df6d5</code>, built 2026-12-29T11:30:48.61431681Z)</li>
+<li><strong>Obscura-solverr</strong> — <code>ghcr.io/rhevin/obscura-solverr:latest</code> (<code>sha256:01f88428c639</code>, built 2026-08-25T09:33:23.390305666Z)</li>
+</ul>
+</body></html>
