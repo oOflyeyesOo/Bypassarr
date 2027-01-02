@@ -2176,74 +2176,51 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
     try:
         win_geo = None
         x = y = None
+        use_xdotool = bool(os.environ.get('DISPLAY') and shutil.which('xdotool'))
         # Prefer the real checkbox element inside the Turnstile frame: it
         # reaches closed-shadow-root and cross-origin widgets that page JS
         # queries cannot see, and clicks the control itself.
         checkbox_center = getattr(tab, 'turnstile_checkbox_center', None)
         if checkbox_center is not None:
             try:
-                center = await asyncio.wait_for(checkbox_center(), timeout=2.0)
+                center = await asyncio.wait_for(checkbox_center(), timeout=1.5)
             except Exception:
                 center = None
             if center:
                 x = float(center[0]) + random.uniform(-2, 2)
                 y = float(center[1]) + random.uniform(-1, 1)
-                try:
-                    raw_win = await tab.evaluate("""JSON.stringify({
-                        sx: window.screenX, sy: window.screenY,
-                        dx: window.outerWidth - window.innerWidth,
-                        dy: window.outerHeight - window.innerHeight})""")
-                    win_geo = json.loads(raw_win) if raw_win else None
-                except Exception:
-                    win_geo = None
         if x is None:
-            rect = None
-            # The widget iframe loads asynchronously; poll briefly instead of
-            # assuming it exists the moment the response input appears.
-            deadline = time.time() + 2
-            while time.time() < deadline and not rect:
-                raw = await tab.evaluate("""(() => {
-                    const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                    if (!f) return null;
-                    f.scrollIntoView({block: 'center'});
-                    const r = f.getBoundingClientRect();
-                    if (!r.width || !r.height) return null;
-                    return JSON.stringify({x: r.x, y: r.y, w: r.width, h: r.height,
-                            sx: window.screenX, sy: window.screenY,
-                            dx: window.outerWidth - window.innerWidth,
-                            dy: window.outerHeight - window.innerHeight});
-                })()""")
-                rect = json.loads(raw) if raw else None
-                if not rect:
-                    await asyncio.sleep(0.1)
-            if rect:
-                # The checkbox sits at the left edge, vertically centered.
-                x = float(rect['x']) + 30 + random.uniform(-2, 2)
-                y = float(rect['y']) + float(rect['h']) / 2 + random.uniform(-1, 1)
-                win_geo = rect
-            else:
-                # The iframe may live in a closed shadow root where page JS
-                # cannot see it; walk the pierced DOM tree instead.
+            # Wait for the Turnstile frame to attach to the frame tree, then
+            # click the checkbox's expected position. The frame tree reaches
+            # both plain and closed-shadow-root embeds; a document.querySelector
+            # for the iframe never finds Cloudflare's shadow-root widget and is
+            # a dead ~2s poll, so poll the frame tree directly instead.
+            deadline = time.time() + 3.5
+            while time.time() < deadline and x is None:
                 box = await _turnstile_iframe_box_pierced(tab)
-                if not box:
-                    return False
-                x, y = box
-                x += random.uniform(-2, 2)
-                y += random.uniform(-1, 1)
-                # Still query window geometry so closed-shadow-root widgets get
-                # a real X11 xdotool click instead of falling back to CDP events.
-                try:
-                    raw_win = await tab.evaluate("""JSON.stringify({
-                        sx: window.screenX, sy: window.screenY,
-                        dx: window.outerWidth - window.innerWidth,
-                        dy: window.outerHeight - window.innerHeight})""")
-                    win_geo = json.loads(raw_win) if raw_win else None
-                except Exception:
-                    win_geo = None
+                if box:
+                    x, y = box
+                    break
+                await asyncio.sleep(0.1)
+            if x is None:
+                return False
+            x += random.uniform(-2, 2)
+            y += random.uniform(-1, 1)
+        # Only pay for window-geometry JS when we can actually use xdotool:
+        # CDP-dispatched clicks need no window coordinates.
+        if use_xdotool:
+            try:
+                raw_win = await tab.evaluate("""JSON.stringify({
+                    sx: window.screenX, sy: window.screenY,
+                    dx: window.outerWidth - window.innerWidth,
+                    dy: window.outerHeight - window.innerHeight})""")
+                win_geo = json.loads(raw_win) if raw_win else None
+            except Exception:
+                win_geo = None
         # Prefer a real OS-level click: CDP-dispatched clicks carry
         # iframe-relative screenX/screenY, which Turnstile treats as a bot
         # signal. xdotool sends real X11 events with true screen coordinates.
-        if win_geo and os.environ.get('DISPLAY') and shutil.which('xdotool'):
+        if use_xdotool and win_geo:
             try:
                 sx = int(float(win_geo['sx']) + float(win_geo['dx']) + x)
                 sy = int(float(win_geo['sy']) + float(win_geo['dy']) + y)
@@ -2258,19 +2235,19 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
                     return True
             except Exception:
                 pass
-                # Approach along a quadratic Bezier with a random control point
-        # instead of teleporting the cursor onto the checkbox.
+        # Approach along a quadratic Bezier with a random control point instead
+        # of teleporting the cursor onto the checkbox.
         start_x = x - random.uniform(40, 90)
         start_y = y + random.uniform(-25, 25)
         ctrl_x = (start_x + x) / 2 + random.uniform(-15, 15)
         ctrl_y = (start_y + y) / 2 + random.uniform(-20, 20)
-        for step in range(1, 7):
-            t = step / 6
+        for step in range(1, 4):
+            t = step / 3
             mx = (1 - t) ** 2 * start_x + 2 * (1 - t) * t * ctrl_x + t * t * x
             my = (1 - t) ** 2 * start_y + 2 * (1 - t) * t * ctrl_y + t * t * y
             await tab.send(cdp_input.dispatch_mouse_event(
                 type_='mouseMoved', x=mx, y=my))
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.02)
         await tab.send(cdp_input.dispatch_mouse_event(
             type_='mousePressed', x=x, y=y, button=cdp_input.MouseButton.LEFT, click_count=1))
         await tab.send(cdp_input.dispatch_mouse_event(
@@ -2310,13 +2287,15 @@ async def click_verify_async(tab, num_tabs: int = 1) -> bool:
         except Exception:
             logging.debug("Cloudflare verify checkbox not found on the page.")
 
-    # Try to find and click the "Verify you are human" button
+    # Try to find and click the "Verify you are human" button. Keep this a
+    # short, bounded probe: it only matches a legacy block page and must not
+    # stall the Turnstile retry loop for two seconds when absent.
     try:
         logging.debug("Try to find the Cloudflare 'Verify you are human' button...")
         button = await asyncio.wait_for(
-            tab.find("Verify you are human", best_match=True, timeout=1), timeout=2.0)
+            tab.find("Verify you are human", best_match=True, timeout=0.5), timeout=0.6)
         if button:
-            await asyncio.wait_for(button.click(), timeout=2.0)
+            await asyncio.wait_for(button.click(), timeout=0.5)
             logging.debug("The Cloudflare 'Verify you are human' button found and clicked!")
     except Exception:
         logging.debug("The Cloudflare 'Verify you are human' button not found on the page.")
@@ -2601,19 +2580,27 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
     return turnstile_token
 
 
+_CLASSIFY_TURNSTILE_JS = (
+    '(() => { for (const s of ["iframe[src*=\\"challenges.cloudflare.com\\"]",'
+    ' "#turnstile-wrapper", ".cf-turnstile"]) '
+    '{ try { if (document.querySelector(s)) return s; } catch (e) {} } return null; })()'
+)
+
+
 async def _classify_challenge(tab, page_title) -> str:
     """Best-effort label for the challenge currently on the page (diagnostics only,
     never used for the solved/not-solved decision)."""
     if page_title and page_title.strip().lower() == 'ddos-guard':
         return CHALLENGE_TYPE_DDOS_GUARD
     # A blocking Turnstile widget (iframe / wrapper) — not the response input,
-    # which lingers after a solve.
-    for selector in ('iframe[src*="challenges.cloudflare.com"]', '#turnstile-wrapper', '.cf-turnstile'):
-        try:
-            if await tab.query_selector(selector):
-                return CHALLENGE_TYPE_TURNSTILE
-        except Exception:
-            continue
+    # which lingers after a solve. One evaluate avoids three sequential locator
+    # lookups (each of which can wait for a detached/loading page).
+    try:
+        matched = await tab.evaluate(_CLASSIFY_TURNSTILE_JS)
+        if matched:
+            return CHALLENGE_TYPE_TURNSTILE
+    except Exception:
+        pass
     return CHALLENGE_TYPE_JS
 
 
@@ -3310,11 +3297,13 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         deadline = request_start + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
         last_click_at = 0.0
         verify_clicks = 0
+        first_click_pending = True
         # Snapshot any pre-existing clearance: only a cookie minted during
         # this solve may serve as the clearance exit signal below.
         clearance_at_start = await _has_cf_clearance(browser, req.url, tab=tab)
         clearance_persist_since = None
         stale_clearance_reload_done = False
+        last_clearance_check = 0.0
         await _wait_page_ready(tab, deadline, max_wait=1.0)
         while True:
             attempt += 1
@@ -3361,10 +3350,12 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 break
             # Stale-clearance recovery (GET only): if clearance is present but
             # the challenge page persists ~5s, reload the tab ONCE within the
-            # existing deadline (never extend it) and continue.
+            # existing deadline (never extend it) and continue. A cookie
+            # round-trip every poll is needless: re-check at most every 2s.
             if not title_is_challenge or method == 'POST':
                 clearance_persist_since = None
-            else:
+            elif time.monotonic() - last_clearance_check >= 2.0:
+                last_clearance_check = time.monotonic()
                 try:
                     has_clearance = await _has_cf_clearance(browser, req.url, tab=tab)
                 except Exception:
@@ -3460,15 +3451,26 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             elif now - last_click_at >= cooldown:
                 # Never let one click cycle run past the solve deadline into the outer maxTimeout.
                 try:
+                    if first_click_pending:
+                        # The widget iframe mounts a beat after the challenge
+                        # title; clicking before it arms is ignored and then
+                        # the cooldown delays the effective retry. Wait once.
+                        first_click_pending = False
+                        arm_wait = min(0.8, max(0.0, deadline - time.time()))
+                        if arm_wait > 0:
+                            await asyncio.sleep(arm_wait)
                     did_click = await asyncio.wait_for(
                         click_verify_async(tab),
                         timeout=max(0.1, deadline - time.time()))
                     if did_click:
-                        last_click_at = now
+                        # Stamp completion time, not the pre-click `now`: a slow
+                        # click must not let the next iteration click again
+                        # immediately and waste the widget's solve time.
+                        last_click_at = time.time()
                         verify_clicks += 1
                     else:
                         # No iframe yet: retry quickly without burning the 4-click budget.
-                        last_click_at = now - max(0, cooldown - 0.5)
+                        last_click_at = time.time() - max(0, cooldown - 0.5)
                 except asyncio.TimeoutError:
                     last_click_at = now
                     logging.debug("Verify click cycle cut short by the deadline")

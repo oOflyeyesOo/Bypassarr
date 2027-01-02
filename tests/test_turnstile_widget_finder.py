@@ -82,8 +82,8 @@ class WidgetFinderTest(unittest.TestCase):
                 mock.patch.object(svc.time, 'time', new=lambda: next(clock, 100.0)):
             self.assertTrue(asyncio.run(svc._click_turnstile_checkbox_async(tab)))
         self.assertIn('GetBoxModelParams', tab.sent)
-        # 6 Bezier mouseMoved steps + mousePressed + mouseReleased
-        self.assertEqual(tab.sent.count('Input'), 8)
+        # 3 Bezier mouseMoved steps + mousePressed + mouseReleased
+        self.assertEqual(tab.sent.count('Input'), 5)
 
     def test_uses_frame_element_rect_when_available(self):
         class FrameTab(FakeTab):
@@ -111,7 +111,7 @@ class WidgetFinderTest(unittest.TestCase):
             self.assertTrue(asyncio.run(svc._click_turnstile_checkbox_async(tab)))
         self.assertNotIn('GetDocumentParams', tab.sent)
         self.assertNotIn('GetBoxModelParams', tab.sent)
-        self.assertEqual(tab.sent.count('Input'), 8)
+        self.assertEqual(tab.sent.count('Input'), 5)
 
 
 if __name__ == '__main__':
