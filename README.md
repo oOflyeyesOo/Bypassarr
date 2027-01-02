@@ -28,11 +28,50 @@ Fresh container per edition per mode, six saved public challenge pages, `maxTime
 | **`rs-camoufox`** | Rust + Camoufox | **6/6** | **4.93 s** | 0.19 s | 25.9× | 1.44 (1.34) |
 | **`rs-chrome`** | Rust + Chrome | **6/6** | **7.08 s** | **0.05 s** | **153.9×** | 1.27 (1.18) |
 
-All four editions cleared **6/6 in both modes** — the only services in the full 11-service run to pass every challenge. Related projects measured in the same run included GoAndBypassCloudflare 5/6, Solverr 5/6, TRAWL 4/6, Byparr 5/6 and upstream FlareSolverr 1/6.
+All four editions cleared **6/6 in both modes** — the only services in the full 11-service run to pass every challenge. Here is how the rest of the field did in the same run:
 
-More local proof points for `main`: **43 ms** median reused-session request, **320 ms** JavaScript render (vs 2,222 ms FlareSolverr / 2,138 ms Byparr), **13.94 req/s** across four workers with 200/200 verified pages, and **10,000/10,000** pages verified in a two-hour soak.
+| Project | Engine | Uncached | Uncached median | Cached/repeat | Disk GB (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Bypassarr (4 editions)** | Chrome + Camoufox | **6/6 each** | **4.93–9.56 s** | **6/6 · 0.05–0.53 s** | 1.22–2.28 |
+| GoAndBypassCloudflare | Go + Camoufox | 5/6 | 5.30 s | 4/6 · 0.01 s | 1.56 (1.45) |
+| Solverr | Python + Camoufox/Chrome | 5/6 | 15.79 s | 5/6 · 15.00 s | 3.10 (2.89) |
+| Byparr | Python + Chromium | 5/6 | 19.72 s | — | 3.62 (3.38) |
+| TRAWL | TypeScript + Camoufox | 4/6 | 6.22 s | 4/6 · 1.07 s | 3.55 (3.30) |
+| Reclassified FlareSolverr | Python + Chrome | 3/6 | 12.99 s | — | 1.18 (1.10) |
+| FlareSolverr (upstream) | Python + Chrome | 1/6 | 7.03 s | — | 1.07 (1.00) |
+| Obscura-solverr | Rust + Obscura | 1/6 | 1.77 s | — | 0.26 (0.25) |
 
-Full per-site results, cached table, methodology, memory/CPU figures and raw data are in [bench/results/2027-01-02-cross-fork-public-final.md](bench/results/2027-01-02-cross-fork-public-final.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Public challenge timings vary with network conditions and site behavior; treat single runs as snapshots.
+### Local JavaScript rendering (median ms, includes browser startup)
+
+Three local fixtures, median of three requests per fixture, services run one at a time with Docker networking disabled and 2 CPUs / 3 GiB RAM:
+
+| Service | Render on load | Delayed update | Delayed redirect | Verified |
+| --- | ---: | ---: | ---: | ---: |
+| **Bypassarr (`main`)** | **320 ms** | **2,287 ms** | **1,301 ms** | **9 of 9** |
+| FlareSolverr (latest) | 2,222 ms | 3,196 ms | 3,260 ms | 9 of 9 |
+| Byparr (latest) | 2,138 ms | 2,700 ms | 2,980 ms | 9 of 9 |
+
+### Local rendering across editions (300 measured requests per build)
+
+Each image run alone against loopback rendering fixtures; Rust runs disabled HTTP probing and clearance replay. Rendering-only results — they do not cover anti-bot or CAPTCHA behavior.
+
+| Build | Median | p95 | CPU ms/request | Median RAM (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| `rs-chrome` (optimized) | **313 ms** | **460 ms** | **659** | **113** |
+| `rs-chrome` (earlier build) | 392 ms | 605 ms | 803 | 134 |
+| `main` (Python + Chrome) | 488 ms | 840 ms | 1,020 | 707 |
+| `camoufox-port` (Python + Camoufox) | 460 ms | 1,839 ms | 1,064 | 787 |
+| `rs-camoufox` (Rust + Camoufox) | 1,388 ms | 1,673 ms | 943 | 361 |
+
+### Local service benchmarks (`main`)
+
+| Measurement | Result |
+| --- | --- |
+| Reused-session request (median) | **43 ms** (fastest 41 ms) vs 866 ms launching a browser per request |
+| Four concurrent sessions | **200/200** verified pages at **13.94 req/s** |
+| Two-hour stability soak | **10,000/10,000** pages verified |
+
+Full per-site results, cached table, methodology, memory/CPU figures and raw data are in [bench/results/2027-01-02-cross-fork-public-final.md](bench/results/2027-01-02-cross-fork-public-final.md), [bench/results/rust-comparison.md](bench/results/rust-comparison.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Public challenge timings vary with network conditions and site behavior; treat single runs as snapshots.
 
 ## Pick your edition
 
