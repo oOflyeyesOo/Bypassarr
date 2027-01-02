@@ -274,7 +274,7 @@ class Standby:
             if self.ready_event is not None:
                 self.ready_event.set()
 
-    async def _prepare(self, browser):
+    async def _prepare(self, browser, active_tab=None):
         try:
             delay = max(0.0, ROTATION_PREPARE_DELAY_SECONDS if self._rotate else PREPARE_DELAY_SECONDS)
             # A new tab becomes selected in the same window. Never change
@@ -289,6 +289,12 @@ class Standby:
             if self.browser is not browser or browser.stopped or self.worker is None or not self.busy:
                 return
             tab = await self._new_context_tab()
+            if active_tab is not None and self.browser is browser and not browser.stopped:
+                # Opening the next context/window can take foreground from the
+                # active request's window; restore focus so page scripts (e.g.
+                # async fingerprint work) do not stall while the request runs.
+                with contextlib.suppress(Exception):
+                    await active_tab.send(page.bring_to_front())
             if self.browser is not browser or self.worker is None or not self.busy or self.prepared is not None:
                 with contextlib.suppress(Exception):
                     await tab.close()
@@ -302,9 +308,11 @@ class Standby:
             if self._prepare_task is asyncio.current_task():
                 self._prepare_task = None
 
-    def _start_prepare(self, browser):
+    def _start_prepare(self, browser, active_tab=None):
+        if active_tab is None:
+            active_tab = getattr(self, '_active_tab', None)
         self._prepare_now = asyncio.Event()
-        task = asyncio.ensure_future(self._prepare(browser))
+        task = asyncio.ensure_future(self._prepare(browser, active_tab))
         self._prepare_task = task
         _preparing.add(task)
         task.add_done_callback(_preparing.discard)
@@ -358,6 +366,7 @@ class Standby:
                 # A shared parent needs both native windows to stay alive.
                 if (not self._rotate or self.browser_uses % CAMOUCAT_PURGE_INTERVAL
                         or getattr(browser, '_shared_slot', None) in (0, 1)):
+                    self._active_tab = tab
                     self._start_prepare(browser)
                 return pair
         except asyncio.CancelledError:

@@ -112,13 +112,14 @@ class EngineTab:
         return None
 
     async def evaluate(self, expression, await_promise=False):
-        return await self._page.evaluate(expression)
+        timeout = 9.0 if await_promise else 3.0
+        return await asyncio.wait_for(self._page.evaluate(expression), timeout=timeout)
 
     async def query_selector(self, selector):
-        return await self._page.query_selector(selector)
+        return await asyncio.wait_for(self._page.query_selector(selector), timeout=3.0)
 
     async def get_content(self):
-        return await self._page.content()
+        return await asyncio.wait_for(self._page.content(), timeout=5.0)
 
     async def close(self):
         context = self.context

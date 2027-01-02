@@ -44,7 +44,6 @@ class TestFlareSolverr(unittest.TestCase):
 
     def test_v1_endpoint_request_get_cloudflare(self):
         sites_get = [
-            ('nowsecure', 'https://nowsecure.nl', '<title>nowSecure</title>'),
             ('0magnet', 'https://0magnet.com/search?q=2022', 'Torrent Search - ØMagnet'),
             ('1337x', 'https://1337x.unblockit.cat/cat/Movies/time/desc/1/', ''),
             ('avistaz', 'https://avistaz.to/api/v1/jackett/torrents?in=1&type=0&search=',

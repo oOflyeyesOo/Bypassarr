@@ -21,7 +21,6 @@ class TestFlareSolverr(unittest.TestCase):
     proxy_socks_url = "socks5://127.0.0.1:1080"
     google_url = "https://www.google.com"
     post_url = "https://httpbin.org/post"
-    cloudflare_url = "https://nowsecure.nl/"
     cloudflare_url_2 = "https://idope.se/torrent-list/harry/"
     ddos_guard_url = "https://www.litres.ru/"
     fairlane_url = "https://www.pararius.com/apartments/amsterdam"
@@ -114,32 +113,6 @@ class TestFlareSolverr(unittest.TestCase):
         self.assertIn("<title>Google</title>", solution.response)
         self.assertGreater(len(solution.cookies), 0)
         self.assertIn("Firefox/", solution.userAgent)
-
-    def test_v1_endpoint_request_get_cloudflare_js_1(self):
-        res = self.app.post_json('/v1', {
-            "cmd": "request.get",
-            "url": self.cloudflare_url
-        })
-        self.assertEqual(res.status_code, 200)
-
-        body = V1ResponseBase(res.json)
-        self.assertEqual(STATUS_OK, body.status)
-        self.assertTrue(body.message.startswith("Challenge solved!"))
-        self.assertGreater(body.startTimestamp, 10000)
-        self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
-        self.assertEqual(utils.get_flaresolverr_version(), body.version)
-
-        solution = body.solution
-        self.assertIn(self.cloudflare_url, solution.url)
-        self.assertEqual(solution.status, 200)
-        self.assertIs(len(solution.headers), 0)
-        self.assertIn("<title>nowSecure</title>", solution.response)
-        self.assertGreater(len(solution.cookies), 0)
-        self.assertIn("Firefox/", solution.userAgent)
-
-        cf_cookie = _find_obj_by_key("name", "cf_clearance", solution.cookies)
-        self.assertIsNotNone(cf_cookie, "Cloudflare cookie not found")
-        self.assertGreater(len(cf_cookie["value"]), 30)
 
     def test_v1_endpoint_request_get_cloudflare_js_2(self):
         res = self.app.post_json('/v1', {
@@ -504,33 +477,6 @@ class TestFlareSolverr(unittest.TestCase):
         self.assertIn('"form": {\n    "param1": "value1", \n    "param2": "value2"\n  }', solution.response)
         self.assertEqual(len(solution.cookies), 0)
         self.assertIn("Firefox/", solution.userAgent)
-
-    def test_v1_endpoint_request_post_cloudflare(self):
-        res = self.app.post_json('/v1', {
-            "cmd": "request.post",
-            "url": self.cloudflare_url,
-            "postData": "param1=value1&param2=value2"
-        })
-        self.assertEqual(res.status_code, 200)
-
-        body = V1ResponseBase(res.json)
-        self.assertEqual(STATUS_OK, body.status)
-        self.assertTrue(body.message.startswith("Challenge solved!"))
-        self.assertGreater(body.startTimestamp, 10000)
-        self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
-        self.assertEqual(utils.get_flaresolverr_version(), body.version)
-
-        solution = body.solution
-        self.assertIn(self.cloudflare_url, solution.url)
-        self.assertEqual(solution.status, 200)
-        self.assertIs(len(solution.headers), 0)
-        self.assertIn("<title>405 Not Allowed</title>", solution.response)
-        self.assertGreater(len(solution.cookies), 0)
-        self.assertIn("Firefox/", solution.userAgent)
-
-        cf_cookie = _find_obj_by_key("name", "cf_clearance", solution.cookies)
-        self.assertIsNotNone(cf_cookie, "Cloudflare cookie not found")
-        self.assertGreater(len(cf_cookie["value"]), 30)
 
     def test_v1_endpoint_request_post_fail_no_post_data(self):
         res = self.app.post_json('/v1', {

@@ -2137,7 +2137,7 @@ async def _turnstile_iframe_box_pierced(tab):
     try:
         frame_rect = getattr(tab, 'turnstile_iframe_rect', None)
         if frame_rect is not None:
-            rect = await frame_rect()
+            rect = await asyncio.wait_for(frame_rect(), timeout=2.0)
             if rect is not None:
                 x, y, _, height = rect
                 return x + 30, y + height / 2
@@ -2182,7 +2182,7 @@ async def _click_turnstile_checkbox_async(tab) -> bool:
         checkbox_center = getattr(tab, 'turnstile_checkbox_center', None)
         if checkbox_center is not None:
             try:
-                center = await checkbox_center()
+                center = await asyncio.wait_for(checkbox_center(), timeout=2.0)
             except Exception:
                 center = None
             if center:
@@ -2313,9 +2313,10 @@ async def click_verify_async(tab, num_tabs: int = 1) -> bool:
     # Try to find and click the "Verify you are human" button
     try:
         logging.debug("Try to find the Cloudflare 'Verify you are human' button...")
-        button = await tab.find("Verify you are human", best_match=True, timeout=1)
+        button = await asyncio.wait_for(
+            tab.find("Verify you are human", best_match=True, timeout=1), timeout=2.0)
         if button:
-            await button.click()
+            await asyncio.wait_for(button.click(), timeout=2.0)
             logging.debug("The Cloudflare 'Verify you are human' button found and clicked!")
     except Exception:
         logging.debug("The Cloudflare 'Verify you are human' button not found on the page.")
@@ -2560,6 +2561,10 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
         logging.debug('Navigating to... %s in order to pass the turnstile challenge',
                      log_redact.redact_url(req.url))
         await _navigate(tab, req.url)
+        try:
+            await tab.send(cdp_page.bring_to_front())
+        except Exception:
+            pass
 
         turnstile_challenge_found = False
         # The widget script loads asynchronously; poll briefly instead of
@@ -2582,6 +2587,11 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab,
                 await asyncio.sleep(0.5)
 
         if turnstile_challenge_found:
+            # The iframe/container can mount before the widget finishes its
+            # interactive handshake; clicking too early is ignored. Focus the
+            # tab and give the widget a short beat to arm before the first click.
+            if deadline is None or time.time() + 0.8 < deadline:
+                await asyncio.sleep(0.8)
             turnstile_token = await _get_turnstile_token_async(
                 tab=tab, tabs=req.tabs_till_verify, url=req.url, deadline=deadline,
                 use_cache=allow_cache)
@@ -3017,7 +3027,7 @@ async def _wait_page_ready(tab, deadline, max_wait=2.0):
         if remaining <= 0:
             return
         try:
-            state = await tab.evaluate(r"""(() => {
+            state = await asyncio.wait_for(tab.evaluate(r"""(() => {
                 const rs = String(document.readyState || '');
                 const title = String(document.title || '');
                 const raw = document.documentElement ? String(document.documentElement.outerHTML || '') : '';
@@ -3030,7 +3040,7 @@ async def _wait_page_ready(tab, deadline, max_wait=2.0):
                 const titleLow = title.toLowerCase();
                 const hasMarker = markers.some(m => s.includes(m) || titleLow.includes(m));
                 return JSON.stringify({rs, title, len: raw.length, hasMarker});
-            })()""")
+            })()"""), timeout=1.5)
         except Exception:
             return
         # Back-compat: fake/legacy tabs may return a plain readyState string.
@@ -3071,6 +3081,56 @@ def _is_target_detached_error(error) -> bool:
         'navigated or closed' in msg
         or 'most likely because of a navigation' in msg
     )
+
+
+async def _wait_document_complete(tab, deadline, max_wait=2.0):
+    """Bounded wait for the post-solve document to finish loading.
+
+    Cloudflare's interstitial can hand off to the final HTTP 200 document whose
+    title and cf_clearance are already visible while the HTML body is still
+    streaming. Capturing page.content() at that moment returns a head-only
+    fragment, so wait until readyState is complete and the document size is
+    stable before snapshotting.
+    """
+    try:
+        limit = min(max_wait, max(0.0, float(deadline) - time.monotonic()))
+    except Exception:
+        limit = max_wait
+    if limit <= 0:
+        return
+    end = time.monotonic() + limit
+    stable_rounds = 0
+    last_len = None
+    while time.monotonic() < end:
+        try:
+            state = await asyncio.wait_for(tab.evaluate(r"""(() => {
+                const rs = String(document.readyState || '').toLowerCase();
+                const raw = document.documentElement
+                    ? String(document.documentElement.outerHTML || '') : '';
+                return JSON.stringify({rs, len: raw.length});
+            })()"""), timeout=1.5)
+            info = json.loads(state) if isinstance(state, str) else (state or {})
+        except Exception:
+            info = {}
+        rs = str((info or {}).get('rs') or '').lower()
+        cur_len = (info or {}).get('len')
+        if rs == 'complete':
+            if isinstance(cur_len, (int, float)) and cur_len == last_len:
+                stable_rounds += 1
+                if stable_rounds >= 1:
+                    return
+            else:
+                stable_rounds = 0
+                last_len = cur_len if isinstance(cur_len, (int, float)) else last_len
+        else:
+            stable_rounds = 0
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            await asyncio.sleep(min(0.1, remaining))
+        except Exception:
+            return
 
 
 _INSPECT_PAGE_JS = (
@@ -3255,13 +3315,14 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         clearance_at_start = await _has_cf_clearance(browser, req.url, tab=tab)
         clearance_persist_since = None
         stale_clearance_reload_done = False
-        await _wait_page_ready(tab, deadline)
+        await _wait_page_ready(tab, deadline, max_wait=1.0)
         while True:
             attempt += 1
 
             # Read title once per iteration for Turnstile, clearance, and block checks.
             try:
-                current_title = await tab.evaluate("document.title")
+                current_title = await asyncio.wait_for(
+                    tab.evaluate("document.title"), timeout=1.0)
                 title_is_challenge = any(
                     title.lower() == (current_title or '').lower() for title in CHALLENGE_TITLES)
                 if any((current_title or '').startswith(t) for t in ACCESS_DENIED_TITLES):
@@ -3319,7 +3380,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         logging.debug("cf_clearance present but challenge persists; reloading once")
                         try:
                             await _navigate(tab, req.url)
-                            await _wait_page_ready(tab, deadline, max_wait=2.0)
+                            await _wait_page_ready(tab, deadline, max_wait=1.0)
                         except Exception:
                             pass
                         continue
@@ -3329,7 +3390,9 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             # Timed out without clearing -> raise a specific, tagged reason
             if time.time() >= deadline:
                 try:
-                    final_type = await _classify_challenge(tab, await tab.evaluate("document.title"))
+                    final_title = await asyncio.wait_for(
+                        tab.evaluate("document.title"), timeout=1.0)
+                    final_type = await _classify_challenge(tab, final_title)
                 except Exception as e:
                     if not _is_target_detached_error(e):
                         raise
@@ -3340,11 +3403,15 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
             # Poll briskly early so cleared interstitials return promptly
             # while still keeping click rate limiting below.
-            await asyncio.sleep(0.15 if attempt <= 12 else 0.4)
+            await asyncio.sleep(0.1 if attempt <= 12 else 0.3)
 
             # Check if title has changed
             try:
-                current_title = await tab.evaluate("document.title")
+                current_title = await asyncio.wait_for(
+                    tab.evaluate("document.title"), timeout=1.0)
+            except asyncio.TimeoutError:
+                await asyncio.sleep(0.1)
+                continue
             except Exception as e:
                 if not _is_target_detached_error(e):
                     raise
@@ -3387,7 +3454,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             # thereafter (up to 4 clicks per solve) so we never interrupt an
             # in-flight verification.
             now = time.time()
-            cooldown = 4 if verify_clicks == 1 else 8
+            cooldown = 3 if verify_clicks == 1 else 6
             if verify_clicks >= 4:
                 logging.debug("Skipping verify click (click budget spent)")
             elif now - last_click_at >= cooldown:
@@ -3445,7 +3512,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         if method != 'POST' and not (challenge_type == CHALLENGE_TYPE_TURNSTILE and turnstile_token):
             still_challenge = await _page_is_challenge(tab)
             if still_challenge:
-                settle_deadline = time.monotonic() + min(0.35, max(0.0, deadline - time.time()))
+                settle_deadline = time.monotonic() + min(0.2, max(0.0, deadline - time.time()))
                 while time.monotonic() < settle_deadline:
                     await asyncio.sleep(0.05)
                     still_challenge = await _page_is_challenge(tab)
@@ -3467,6 +3534,8 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                     final_title = ''
                 final_type = await _classify_challenge(tab, final_title)
                 _raise_unsolved(final_type, has_solver)
+
+        await _wait_document_complete(tab, deadline, max_wait=1.0)
 
         # Post-solve wait
         if SOLVE_WAIT > 0:
